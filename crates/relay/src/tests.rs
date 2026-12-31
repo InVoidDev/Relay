@@ -320,9 +320,10 @@ fn a_restored_remote_preview_waits_for_its_content() {
     let mut a = start(d.path());
     let tab = a.tab().unwrap().id;
     for _ in 0..5 { frame(&mut a); }
-    assert_eq!(a.previews.height(tab), None);
+    assert!(a.previews.height(tab).is_none() && !a.previews.web.contains_key(&tab));
     a.join(&id);
-    until(&mut a, "the preview", |a| a.previews.height(tab).is_some_and(|h| h >= 3000.0));
+    until(&mut a, "the preview", |a| a.previews.height(tab).is_some_and(|h| h >= 3000.0) || a.previews.web.get(&tab).is_some_and(|w| w.pixels.is_some()));
+    a.shutdown();
 }
 
 #[test]
@@ -1130,4 +1131,99 @@ fn deleting_a_workspace_names_what_will_end() {
     let text = painted(&mut a).join(" ");
     assert!(text.contains("1 running terminal will be ended"), "{text}");
     assert!(a.rooms.contains_key(&first), "nothing happens before the answer");
+}
+
+/// Whether a page shows this colour somewhere.
+fn coloured(a: &App, tab: u64, c: [u8; 3]) -> bool { a.previews.web.get(&tab).and_then(|w| w.pixels.as_ref()).is_some_and(|p| p.pixels().iter().any(|x| [x.r(), x.g(), x.b()] == c)) }
+/// Its area in the window.
+fn page_rect(a: &App, tab: u64) -> egui::Rect { a.ctx.read_response(egui::Id::unique(("web", tab))).unwrap().rect }
+fn key(a: &mut App, key: egui::Key, modifiers: egui::Modifiers, text: Option<&str>) {
+    let mut e = vec![egui::Event::ModifiersChanged(modifiers)];
+    e.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+    e.extend(text.map(|t| egui::Event::Text(t.into())));
+    e.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+    e.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    input(a, e);
+}
+
+const PAGE: &str = "<!DOCTYPE html><style>body{margin:0;background:#fff}*{box-sizing:border-box}button,input,select,#o{display:block;width:200px;height:40px;margin:0;border:0;background:#fff}</style>\
+<button onclick=\"document.getElementById('o').style.background='#f00'\">inline</button><button id=e>external</button><input id=i oninput=\"document.getElementById('o').textContent=this.value;if(this.value==='ab')document.getElementById('o').style.background='#0f0'\">\
+<button onclick=\"document.getElementById('o').style.background=confirm('Sure?')?'#ff0':'#0ff'\">ask</button><div id=o></div><script src=app.js></script>";
+const SCRIPT: &str = "document.getElementById('e').addEventListener('click', () => { document.getElementById('o').style.background = '#00f'; });";
+
+#[test]
+fn html_previews_are_interactive() {
+    if relay_preview::web::find("").is_empty() { eprintln!("skipped: no Chromium-family browser"); return; }
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    let local = d.path().join("site");
+    std::fs::create_dir(&local).unwrap();
+    a.join(&id);
+    until(&mut a, "the server", |a| a.engine.state(&id).online());
+    let none = egui::Modifiers::NONE;
+    let ctrl = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
+    // The same on this computer and on a server.
+    for (dir, machine) in [(std::fs::canonicalize(&local).unwrap(), MachineId::local()), (home, id.clone())] {
+        std::fs::write(dir.join("page.html"), PAGE).unwrap();
+        std::fs::write(dir.join("app.js"), SCRIPT).unwrap();
+        let l = Location::new(machine, dir.join("page.html").to_str().unwrap());
+        a.open(l.clone());
+        until(&mut a, "the source", |a| a.doc().is_some_and(|d| d.d.location.as_ref() == Some(&l) && !d.d.buffer.is_empty()));
+        commands::run(&mut a, Cmd::TogglePreview);
+        let tab = a.tab().unwrap().id;
+        until(&mut a, "the page", |a| coloured(a, tab, [255; 3]));
+        let at = page_rect(&a, tab).min;
+        let on = |row: f32| at + egui::vec2(60.0, 40.0 * row + 20.0);
+        click(&mut a, on(0.0), none);
+        until(&mut a, "the inline handler", |a| coloured(a, tab, [255, 0, 0]));
+        click(&mut a, on(1.0), none);
+        until(&mut a, "the external script", |a| coloured(a, tab, [0, 0, 255]));
+        // Typing goes to the page, and so does undoing it.
+        click(&mut a, on(2.0), none);
+        let before = a.doc().unwrap().d.buffer.version;
+        for (k, t) in [(egui::Key::A, "a"), (egui::Key::B, "b")] { key(&mut a, k, none, Some(t)); }
+        until(&mut a, "the typed text", |a| coloured(a, tab, [0, 255, 0]));
+        key(&mut a, egui::Key::Z, ctrl, None);
+        for _ in 0..5 { frame(&mut a); }
+        assert_eq!(a.doc().unwrap().d.buffer.version, before, "the source is untouched");
+        // A question of the page waits for its answer.
+        for (enter, colour) in [(true, [255, 255, 0]), (false, [0, 255, 255])] {
+            click(&mut a, on(3.0), none);
+            until(&mut a, "the question", |a| !a.dialogs.is_empty());
+            for _ in 0..2 { frame(&mut a); }
+            let shown = painted(&mut a);
+            assert!(shown.iter().any(|t| t == "Sure?") && shown.iter().any(|t| t.contains("previewed page")), "{shown:?}");
+            key(&mut a, if enter { egui::Key::Enter } else { egui::Key::Escape }, none, None);
+            until(&mut a, "the answer", |a| a.dialogs.is_empty() && coloured(a, tab, colour));
+        }
+        // An edit shows without saving, and an edited script once it is saved.
+        a.edit(|b| { let t = b.text().replace("background:#fff}</style>", "background:#f0f}</style>"); b.set_text(&t); });
+        until(&mut a, "the edit", |a| coloured(a, tab, [255, 0, 255]));
+        // Another workspace leaves the page as it is.
+        click(&mut a, on(0.0), none);
+        until(&mut a, "the click", |a| coloured(a, tab, [255, 0, 0]));
+        let first = a.ws.id.clone();
+        a.create_workspace("Other".into());
+        for _ in 0..3 { frame(&mut a); }
+        a.previews.web.get_mut(&tab).unwrap().pixels = None;
+        a.switch_to(&first);
+        until(&mut a, "the page again", |a| coloured(a, tab, [255, 0, 0]));
+    }
+    a.shutdown();
+    assert!(a.previews.web.is_empty());
+}
+
+#[test]
+fn html_without_a_browser_is_still_shown() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    a.settings.preview_browser = "/nowhere/browser".into();
+    a.open_here(files(&d.path().join("p"), &["x.html"]));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
+    commands::run(&mut a, Cmd::TogglePreview);
+    let tab = a.tab().unwrap().id;
+    until(&mut a, "the plain preview", |a| a.previews.height(tab).is_some());
+    assert!(painted(&mut a).iter().any(|t| t.starts_with("Scripts do not run")));
 }

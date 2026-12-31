@@ -17,6 +17,8 @@ pub enum Dialog {
     Confirm { title: String, text: String, buttons: Vec<Button> },
     Input { title: String, label: String, value: String, ok: Option<Box<dyn FnOnce(&mut App, String) + Send>>, fresh: bool },
     Ask { host: String, question: Question, answers: Vec<String>, reply: Option<oneshot::Sender<Option<Vec<Secret>>>>, fresh: bool },
+    /// A message or question of a previewed page; `value` is there for `prompt`.
+    Page { text: String, value: Option<String>, cancel: bool, answer: Option<Box<dyn FnOnce(Option<String>) + Send>>, fresh: bool },
     Browse(Browse),
     Vault(VaultPrompt),
     Servers(Box<ServersUi>),
@@ -123,7 +125,10 @@ pub fn show(a: &mut App) {
     if keep { a.dialogs.insert(depth.min(a.dialogs.len()), d); } else if a.dialogs.is_empty() { crate::commands::focus_editor(a); }
 }
 
-fn cancel(d: &mut Dialog) { if let Dialog::Ask { reply, .. } = d && let Some(r) = reply.take() { let _ = r.send(None); } }
+fn cancel(d: &mut Dialog) {
+    if let Dialog::Page { answer, .. } = d && let Some(f) = answer.take() { f(None); }
+    if let Dialog::Ask { reply, .. } = d && let Some(r) = reply.take() { let _ = r.send(None); }
+}
 
 pub fn heading(ui: &mut egui::Ui, s: &str) { ui.label(RichText::new(s).size(15.0).strong()); ui.add_space(6.0); }
 
@@ -179,6 +184,17 @@ fn body(a: &mut App, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
                 Some(1) if !value.trim().is_empty() => { ok.take().unwrap()(a, value.trim().to_owned()); false }
                 Some(0) => false,
                 _ => true,
+            }
+        }
+        Dialog::Page { text, value, cancel, answer, fresh } => {
+            // Says who is asking, so that no page can pass for Relay.
+            heading(ui, "Message from the previewed page");
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| ui.label(text.as_str()));
+            if let Some(v) = value { ui.add_space(6.0); let e = ui.add(TextEdit::singleline(v).desired_width(f32::INFINITY)); if std::mem::take(fresh) { e.request_focus(); } }
+            let labels: &[&str] = if *cancel { &["Cancel", "OK"] } else { &["OK"] };
+            match buttons(ui, labels).or(enter.then_some(labels.len() - 1)) {
+                Some(i) => { let ok = i + 1 == labels.len(); if let Some(f) = answer.take() { f(ok.then(|| value.take().unwrap_or_default())); } false }
+                None => true,
             }
         }
         Dialog::Ask { host, question, answers, reply, fresh } => {

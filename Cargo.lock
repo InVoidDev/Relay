@@ -5325,6 +5325,7 @@ dependencies = [
  "anyrender",
  "anyrender_svg",
  "anyrender_vello_cpu",
+ "base64 0.22.1",
  "blitz-dom",
  "blitz-html",
  "blitz-paint",
@@ -5332,7 +5333,10 @@ dependencies = [
  "fontique 0.14.0",
  "hayro",
  "image",
+ "log",
  "pulldown-cmark",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

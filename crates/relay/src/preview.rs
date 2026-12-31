@@ -1,4 +1,7 @@
 //! Live Markdown and HTML previews beside their source.
+//!
+//! HTML runs in an installed browser (`web_view.rs`); without one, and for
+//! Markdown, a small engine without scripts draws the page.
 
 use crate::app::{App, DocId};
 use egui::{Color32, Rect, RichText, Sense, Ui, Vec2};
@@ -23,7 +26,7 @@ struct Live {
 
 /// Running previews by tab.
 #[derive(Default)]
-pub struct Previews { live: HashMap<u64, Live>, pub svg: HashMap<u64, crate::picture::SvgLive> }
+pub struct Previews { live: HashMap<u64, Live>, pub web: HashMap<u64, crate::web_view::Web>, /** The setting with which no browser was found. */ pub missing: Option<String>, pub svg: HashMap<u64, crate::picture::SvgLive> }
 
 const MAX_RESOURCE: u64 = 32 << 20;
 
@@ -37,13 +40,15 @@ impl Previews {
     #[cfg(test)]
     pub fn height(&self, tab: u64) -> Option<f32> { self.live.get(&tab).filter(|l| l.frame.is_some()).map(|l| l.content.y) }
     /// Resources may have changed: load everything again.
-    pub fn invalidate(&mut self) { for l in self.live.values_mut() { l.loaded = None; } }
+    pub fn invalidate(&mut self) { for l in self.live.values_mut() { l.loaded = None; } for w in self.web.values_mut() { w.loaded = None; } }
+    /// Ends all browsers and waits until their files are gone.
+    pub fn end(&mut self) { for (_, w) in self.web.drain() { w.page.end(); } }
     /// Ends previews whose tab no longer shows one.
-    pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.svg.retain(|k, _| tabs.contains(k)); }
+    pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.web.retain(|k, w| { w.pace(); tabs.contains(k) }); self.svg.retain(|k, _| tabs.contains(k)); }
 }
 
 /// Reads files of the document's own machine, inside its folder only.
-fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fetch {
+pub fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fetch {
     Arc::new(move |p, reply| {
         let (m, root) = (m.clone(), root.clone());
         rt.spawn(async move {
@@ -62,9 +67,18 @@ fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fet
 pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
     if a.docs.get(&doc).is_some_and(|d| crate::latex::is_latex(&d.d)) { return crate::latex::show(a, ui, tab, doc); }
     if a.docs.get(&doc).is_some_and(|d| is_svg(&d.d)) { return if a.is_placeholder(doc) { } else { crate::picture::show_svg(a, ui, tab, doc) }; }
-    let t = a.theme.clone();
     // A restored tab may still be waiting for its content.
     if a.is_placeholder(doc) { return; }
+    let html = a.docs.get(&doc).is_some_and(|d| is_html(&d.d) && !is_markdown(&d.d));
+    if html && a.previews.missing.as_ref() != Some(&a.settings.preview_browser) { return crate::web_view::show(a, ui, tab, doc); }
+    let t = a.theme.clone();
+    if html {
+        let f = ui.available_rect_before_wrap();
+        let (note, rest) = f.split_top_bottom_at_y(f.min.y + 24.0);
+        crate::viewer::bar(ui, note, |ui| { ui.label(RichText::new("Scripts do not run: no Chromium, Chrome, Edge or Brave was found. One can be chosen in the settings.").size(11.5).color(t.modified)); });
+        ui.advance_cursor_after_rect(note);
+        ui.set_clip_rect(rest);
+    }
     let hex = |c: Color32| format!("rgb({},{},{})", c.r(), c.g(), c.b());
     let style = Style { background: hex(t.editor), text: hex(t.text), muted: hex(t.muted), accent: hex(t.style("link")), raised: hex(if t.dark { t.raised } else { t.sidebar }), border: hex(t.border.lerp_to_gamma(t.muted, 0.3)), dark: t.dark };
     let Some(d) = a.docs.get(&doc) else { return };

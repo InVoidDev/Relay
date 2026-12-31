@@ -96,7 +96,7 @@ impl App {
     fn enter(&mut self, mut r: Room, fresh: bool) {
         self.save_session();
         self.tree.pause();
-        (self.hunk_popup, self.drag, self.term_focus) = (None, None, false);
+        (self.hunk_popup, self.drag, self.term_focus, self.web_focus) = (None, None, false, false);
         egui::DragAndDrop::clear_payload(&self.ctx);
         self.swap(&mut r);
         self.rooms.insert(r.ws.id.clone(), r);

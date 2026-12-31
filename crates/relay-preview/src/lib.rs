@@ -1,10 +1,12 @@
 //! Renders Markdown and HTML to images, on a thread of its own.
 //!
-//! The engine runs no scripts and has no network or file access: every resource
+//! Pages with scripts are shown by an installed browser, see `web`. The engine
+//! here runs no scripts and has no network or file access: every resource
 //! goes through the `Fetch` callback, which only ever sees plain paths.
 
 pub mod pdf;
 pub mod picture;
+pub mod web;
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;

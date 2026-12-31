@@ -157,6 +157,8 @@ pub struct App {
     pub terms: Vec<TermTab>,
     pub term_active: usize,
     pub term_focus: bool,
+    /// The keyboard belongs to a previewed page.
+    pub web_focus: bool,
     pub build: Option<Build>,
     pub build_choice: HashMap<String, String>,
     pub palette: Option<Palette>,
@@ -216,7 +218,7 @@ impl App {
             ctx, engine, tx, rx, highlighter, settings, themes, theme, keymap, store, recovery, history, global, ws, rooms: HashMap::new(), spaces, rooms_changed: false,
             docs: BTreeMap::new(), panes: vec![Pane::default()], pane: 0, next_id: 1, untitled: 0, closed: vec![],
             opening: HashMap::new(), peek: None, queued: vec![], tree: Tree::default(), git: HashMap::new(), metrics: HashMap::new(),
-            terms: vec![], term_active: 0, term_focus: false, build: None, build_choice: HashMap::new(), palette: None,
+            terms: vec![], term_active: 0, term_focus: false, web_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), latex: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
             last_activity: now, quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
@@ -1203,6 +1205,7 @@ impl App {
         self.save_session();
         let engine = self.engine.clone();
         self.latex.shutdown(&engine);
+        self.previews.end();
         for h in self.engine.hosts() { self.engine.disconnect(&MachineId(h.id)); }
     }
 
@@ -1279,13 +1282,13 @@ fn tidy(b: &mut relay_core::buffer::Buffer, trim: bool, eof: bool) {
 /// Dispatches keyboard shortcuts before any widget sees them.
 pub fn shortcuts(a: &mut App) {
     if a.dialogs.iter().any(|d| d.is_modal()) { return; }
-    let (map, terminal) = (&a.keymap, a.term_focus);
-    let run = a.ctx.input_mut(|i| take_shortcuts(&mut i.events, map, terminal));
+    let (map, terminal, page) = (&a.keymap, a.term_focus, a.web_focus);
+    let run = a.ctx.input_mut(|i| take_shortcuts(&mut i.events, map, terminal, page));
     for c in run { crate::commands::run(a, c); }
 }
 
 /// Removes shortcuts from the events and returns their commands.
-fn take_shortcuts(events: &mut Vec<egui::Event>, map: &Keymap, terminal: bool) -> Vec<Cmd> {
+fn take_shortcuts(events: &mut Vec<egui::Event>, map: &Keymap, terminal: bool, page: bool) -> Vec<Cmd> {
     let (mut run, mut eaten) = (Vec::new(), false);
     events.retain(|e| {
         let (key, physical_key, modifiers) = match e {
@@ -1304,6 +1307,8 @@ fn take_shortcuts(events: &mut Vec<egui::Event>, map: &Keymap, terminal: bool) -
             Some(_) if clipboard => false,
             // Shells need most control characters themselves.
             Some(c) if terminal && !m.shift && !matches!(c, Cmd::ToggleTerminal | Cmd::NextTab | Cmd::PrevTab | Cmd::QuickOpen | Cmd::Settings) && !(cfg!(target_os = "macos")) => false,
+            // Undo and the like are meant for the field with the caret, not for the source beside it.
+            Some(c) if page && c != Cmd::FindInFiles && (c.title().starts_with("Edit:") || c.title().starts_with("Selection:")) => false,
             Some(c) => { run.push(c); true }
             None => false,
         };
@@ -1327,7 +1332,7 @@ mod tests {
         // As sent by a US and by a French keyboard, followed by ordinary typing.
         for (k, t) in [(Key::Num2, "@"), (Key::Num2, "2")] {
             let mut e = vec![key(k, Key::Num2, alt), Event::Text(t.into()), key(Key::X, Key::X, Modifiers::NONE), Event::Text("x".into())];
-            assert_eq!(take_shortcuts(&mut e, &map, false), [Cmd::SplitRight]);
+            assert_eq!(take_shortcuts(&mut e, &map, false, false), [Cmd::SplitRight]);
             assert_eq!(e.len(), 2);
             assert!(matches!(&e[1], Event::Text(t) if t == "x"));
         }
@@ -1335,8 +1340,8 @@ mod tests {
         if cfg!(target_os = "macos") { return; }
         for k in [Key::C, Key::V] {
             let mut e = vec![key(k, k, Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND)];
-            assert_eq!((take_shortcuts(&mut e, &map, true).len(), e.len()), (0, 1));
-            assert_eq!(take_shortcuts(&mut e, &map, false).len(), 1);
+            assert_eq!((take_shortcuts(&mut e, &map, true, false).len(), e.len()), (0, 1));
+            assert_eq!(take_shortcuts(&mut e, &map, false, false).len(), 1);
         }
     }
 }

@@ -16,6 +16,7 @@ pub fn show(a: &mut App, ui: &mut Ui) {
     let t = a.theme.clone();
     let modal = !a.dialogs.is_empty();
     if ui.input(|i| i.pointer.any_pressed()) || modal { a.term_focus = false; }
+    a.web_focus = false;
     let flat = |c: Color32| egui::Frame::new().fill(c);
     Panel::top("menu").frame(flat(t.chrome).inner_margin(egui::Margin::symmetric(6, 2))).show_separator_line(false).show(ui, |ui| menu(a, ui));
     Panel::bottom("status").frame(flat(t.chrome)).exact_size(23.0).show_separator_line(false).show(ui, |ui| status(a, ui, &t));

@@ -52,6 +52,8 @@ pub struct Settings {
     /// Minutes of inactivity before the vault locks; 0 never locks.
     pub vault_lock_minutes: u64,
     pub vault_keychain: bool,
+    /// Program that runs HTML previews; empty to look for one.
+    pub preview_browser: String,
     /// Command name to shortcut, overriding the defaults.
     pub keys: BTreeMap<String, String>,
     pub build_systems: Vec<crate::build::BuildSystem>,
@@ -80,7 +82,7 @@ impl Default for Settings {
             exclude: [".git", "node_modules", "target", "__pycache__", ".venv", ".svn", ".hg", ".cache", "dist"].map(String::from).into(),
             terminal_shell: String::new(), terminal_font_size: 13.0, terminal_scrollback: 10_000,
             monitoring: true, monitor_interval_s: 5, history_versions: 50, history_days: 30, max_file_mb: 256,
-            vault_lock_minutes: 0, vault_keychain: false, keys: BTreeMap::new(), build_systems: Vec::new(),
+            vault_lock_minutes: 0, vault_keychain: false, preview_browser: String::new(), keys: BTreeMap::new(), build_systems: Vec::new(),
             snippets: vec![
                 sn("Rust", "fn", "fn ${1:name}($2) {\n\t$0\n}"),
                 sn("Rust", "test", "#[test]\nfn ${1:name}() {\n\t$0\n}"),

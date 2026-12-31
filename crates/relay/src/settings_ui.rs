@@ -53,6 +53,7 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
                     row(ui, "Encoding of new files", |ui| { ComboBox::from_id_salt("enc").selected_text(&s.default_encoding).show_ui(ui, |ui| for e in relay_core::text::ENCODINGS { ui.selectable_value(&mut s.default_encoding, e.to_string(), *e); }); });
                     row(ui, "Remove trailing spaces on save", |ui| { ui.checkbox(&mut s.trim_on_save, ""); });
                     row(ui, "End files with a newline", |ui| { ui.checkbox(&mut s.final_newline, ""); });
+                    row(ui, "Browser for HTML previews", |ui| { ui.add(TextEdit::singleline(&mut s.preview_browser).hint_text("Found automatically: Chromium, Chrome, Edge, Brave").desired_width(300.0)); });
                     row(ui, "Largest file to open (MB)", |ui| { ui.add(DragValue::new(&mut s.max_file_mb).range(1..=2048)); });
                     row(ui, "Local history: versions per file", |ui| { ui.add(DragValue::new(&mut s.history_versions).range(1..=1000)); });
                     row(ui, "Local history: days", |ui| { ui.add(DragValue::new(&mut s.history_days).range(1..=3650)); });

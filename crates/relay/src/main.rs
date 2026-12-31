@@ -30,6 +30,7 @@ mod tests;
 mod theme;
 mod ui;
 mod viewer;
+mod web_view;
 
 use relay_core::persist::Dirs;
 use std::time::Instant;
