@@ -16,7 +16,7 @@ pub fn run(a: &mut App, c: Cmd) {
     use Cmd::*;
     match c {
         NewFile => a.new_file(),
-        OpenFile => { let d = here(a); a.dialogs.push(Dialog::Browse(Browse::new(Purpose::File, d, Box::new(|a, l| a.open(l))))); a.browse_refresh(); }
+        OpenFile => { let d = here(a); a.dialogs.push(Dialog::Browse(Browse::many(Purpose::File, d, Box::new(|a, l| a.open_here(l))))); a.browse_refresh(); }
         AddFolder => { let d = here(a); a.browse_folder(d); }
         Save => if let Some(d) = a.doc_id() { a.save(d) },
         SaveAs => if let Some(d) = a.doc_id() { a.save_as(d) },

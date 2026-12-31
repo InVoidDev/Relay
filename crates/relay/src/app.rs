@@ -63,14 +63,40 @@ pub struct Doc {
 
 pub enum TabKind { Doc(DocId), Diff(Box<DiffTab>), Search(Box<SearchTab>) }
 
-pub struct Tab { pub id: u64, pub kind: TabKind, pub view: View, pub preview: bool }
+pub struct Tab {
+    pub id: u64,
+    pub kind: TabKind,
+    pub view: View,
+    pub preview: bool,
+    /// Opened for a look: the next such file replaces it.
+    pub temporary: bool,
+}
 
 impl Tab {
     pub fn doc(&self) -> Option<DocId> { if let TabKind::Doc(d) = self.kind { Some(d) } else { None } }
 }
 
-#[derive(Default)]
-pub struct Pane { pub tabs: Vec<Tab>, pub active: usize }
+/// Indices of panes change when others close; `id` does not.
+pub struct Pane { pub id: u64, pub tabs: Vec<Tab>, pub active: usize }
+
+impl Default for Pane {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), tabs: vec![], active: 0 }
+    }
+}
+
+/// How a file is opened.
+#[derive(Clone, Copy, Default)]
+pub struct How {
+    pub line: Option<usize>,
+    /// Only for a look, see `Tab::temporary`.
+    pub temporary: bool,
+    /// In the pane itself, even if another one already shows the file.
+    pub here: bool,
+    /// The pane to use; without it, the one with the focus.
+    pub pane: Option<u64>,
+}
 
 pub struct Toast { pub text: String, pub error: bool, pub until: Instant }
 pub struct Transfer { pub id: u64, pub label: String, pub progress: Arc<Progress> }
@@ -100,9 +126,11 @@ pub struct App {
     next_id: u64,
     untitled: usize,
     closed: Vec<Location>,
-    opening: HashSet<Location>,
+    opening: HashMap<Location, How>,
+    /// The file last asked for only to look at; earlier ones are not shown any more.
+    peek: Option<Location>,
     /// Opens waiting for a connection.
-    queued: Vec<(Location, Option<usize>)>,
+    queued: Vec<(Location, How)>,
     pub tree: Tree,
     pub git: HashMap<Location, RepoStatus>,
     pub metrics: HashMap<MachineId, Metrics>,
@@ -163,7 +191,7 @@ impl App {
         let mut a = Self {
             ctx, engine, tx, rx, highlighter, settings, themes, theme, keymap, store, recovery, history, global, ws,
             docs: BTreeMap::new(), panes: vec![Pane::default()], pane: 0, next_id: 1, untitled: 0, closed: vec![],
-            opening: HashSet::new(), queued: vec![], tree: Tree::default(), git: HashMap::new(), metrics: HashMap::new(),
+            opening: HashMap::new(), peek: None, queued: vec![], tree: Tree::default(), git: HashMap::new(), metrics: HashMap::new(),
             terms: vec![], term_active: 0, term_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), latex: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
@@ -315,9 +343,9 @@ impl App {
                 self.refresh_tree(Some(&id));
                 crate::terminal_view::reattach(self, &id);
                 if self.status.as_ref().is_some_and(|s| s.0.ends_with("Reconnecting…")) { self.status = None; }
-                for (l, line) in std::mem::take(&mut self.queued) {
-                    if l.machine == id { self.open_at(l, line); } else { self.queued.push((l, line)); }
-                }
+                let (now, later) = std::mem::take(&mut self.queued).into_iter().partition(|q: &(Location, How)| q.0.machine == id);
+                self.queued = later;
+                self.open_all(now);
                 let docs: Vec<DocId> = self.docs.iter().filter(|d| d.1.d.location.as_ref().is_some_and(|l| l.machine == id)).map(|d| *d.0).collect();
                 for d in docs { if self.is_placeholder(d) { self.fill_placeholder(d); } else { self.check(d, true); self.refresh_doc_git(d); } }
             }
@@ -385,7 +413,7 @@ impl App {
         if !dir && !l.machine.is_local() { self.join(&l.machine); }
         match stat {
             Ok(_) if dir => self.add_root(l),
-            Ok(_) => self.open_at(l, line),
+            Ok(_) => self.open_with(l, How { line, ..Default::default() }),
             Err(FsError::NotFound) => { let id = self.add_doc(Document::for_new_file(l)); self.show_doc(id); }
             Err(e) => { let d = self.describe(&l); self.error(format!("{d}: {e}")); }
         }
@@ -413,39 +441,63 @@ impl App {
 
     pub fn open(&mut self, l: Location) { self.open_at(l, None); }
 
-    pub fn open_at(&mut self, l: Location, line: Option<usize>) {
-        if let Some(d) = self.find_doc(&l) {
-            self.show_doc(d);
-            if let Some(n) = line { self.goto_line(n); }
-            return;
-        }
-        if !self.engine.state(&l.machine).online() {
-            let id = l.machine.clone();
-            let n = format!("Connecting to {}…", self.engine.title(&id));
-            self.note(n);
-            if !self.queued.iter().any(|q| q.0 == l) { self.queued.push((l, line)); }
-            return self.connect(&id);
-        }
-        if !self.opening.insert(l.clone()) { return; }
-        let n = format!("Opening {}…", l.name());
-        self.note(n);
-        let (m, limit, p) = (self.engine.machine(&l.machine), self.settings.max_file_mb << 20, l.path.clone());
-        self.task(async move { sync::load(&*m, &p, limit).await }, move |a, r| {
-            a.opening.remove(&l);
-            a.status = None;
-            let opened = r.map_err(|e| e.to_string()).and_then(|x| Document::from_loaded(l.clone(), x, None).map_err(|e| e.to_string()));
-            match opened {
-                Ok(d) => {
-                    a.global.recent.retain(|r| *r != l);
-                    a.global.recent.insert(0, l);
-                    a.global.recent.truncate(20);
-                    let id = a.add_doc(d);
-                    a.show_doc(id);
-                    if let Some(n) = line { a.goto_line(n); }
-                }
-                Err(e) => { let d = a.describe(&l); a.error(format!("Cannot open {d}: {e}")); }
+    pub fn open_at(&mut self, l: Location, line: Option<usize>) { self.open_with(l, How { line, ..Default::default() }); }
+    pub fn open_with(&mut self, l: Location, how: How) { self.open_all(vec![(l, how)]); }
+    /// Opens files in the focused pane, each in a tab of its own.
+    pub fn open_here(&mut self, l: Vec<Location>) { self.open_all(l.into_iter().map(|l| (l, How { here: true, ..Default::default() })).collect()); }
+
+    /// Opens files together, so that their tabs keep the given order.
+    fn open_all(&mut self, list: Vec<(Location, How)>) {
+        let mut load = Vec::new();
+        for (l, mut how) in list {
+            self.peek = how.temporary.then(|| l.clone());
+            how.pane = how.pane.or(Some(self.panes[self.pane].id));
+            if self.find_doc(&l).is_some() { load.push((l, how, false)); continue; }
+            if !self.engine.state(&l.machine).online() {
+                let id = l.machine.clone();
+                let n = format!("Connecting to {}…", self.engine.title(&id));
+                self.note(n);
+                match self.queued.iter_mut().find(|q| q.0 == l) { Some(q) => { how.temporary &= q.1.temporary; q.1 = how; } None => self.queued.push((l, how)) }
+                self.connect(&id);
+                continue;
             }
+            // The second click of a double click arrives while the file is loading.
+            if let Some(h) = self.opening.get_mut(&l) { how.temporary &= h.temporary; how.line = how.line.or(h.line); *h = how; continue; }
+            self.opening.insert(l.clone(), how);
+            load.push((l, how, true));
+        }
+        if load.iter().all(|l| !l.2) { for (l, how, _) in load { self.show_open(&l, how); } return; }
+        let n = match &load[..] { [(l, ..)] => format!("Opening {}…", l.name()), v => format!("Opening {} files…", v.len()) };
+        self.note(n);
+        let jobs: Vec<_> = load.into_iter().map(|(l, how, needed)| (self.engine.machine(&l.machine), self.settings.max_file_mb << 20, l, how, needed)).collect();
+        self.task(async move {
+            futures::future::join_all(jobs.into_iter().map(|(m, limit, l, how, needed)| async move { let r = if needed { Some(sync::load(&*m, &l.path, limit).await) } else { None }; (l, how, r) })).await
+        }, |a, done| {
+            a.status = None;
+            for (l, how, r) in done { match r { Some(r) => a.loaded(l, r), None => a.show_open(&l, how) } }
         });
+    }
+    fn loaded(&mut self, l: Location, r: relay_core::FsResult<sync::Loaded>) {
+        let how = self.opening.remove(&l).unwrap_or_default();
+        // Something else was looked at in the meantime.
+        if how.temporary && self.peek.as_ref() != Some(&l) { return; }
+        if self.find_doc(&l).is_some() { return self.show_open(&l, how); }
+        match r.map_err(|e| e.to_string()).and_then(|x| Document::from_loaded(l.clone(), x, None).map_err(|e| e.to_string())) {
+            Ok(d) => { self.add_doc(d); self.show_open(&l, how); }
+            Err(e) => { let d = self.describe(&l); self.error(format!("Cannot open {d}: {e}")); }
+        }
+    }
+    /// Shows a file that has been loaded.
+    fn show_open(&mut self, l: &Location, how: How) {
+        let Some(id) = self.find_doc(l) else { return };
+        if !how.temporary { self.remember(l); }
+        self.place_doc(id, how);
+        if let Some(n) = how.line { self.goto_line(n); }
+    }
+    fn remember(&mut self, l: &Location) {
+        self.global.recent.retain(|r| r != l);
+        self.global.recent.insert(0, l.clone());
+        self.global.recent.truncate(20);
     }
     pub fn recent(&self) -> &[Location] { &self.global.recent }
 
@@ -482,7 +534,7 @@ impl App {
     pub fn new_tab(&mut self, kind: TabKind) -> Tab {
         let mut view = View::default();
         view.want_focus = true;
-        Tab { id: self.id(), kind, view, preview: false }
+        Tab { id: self.id(), kind, view, preview: false, temporary: false }
     }
     pub fn push_tab(&mut self, t: Tab) {
         let p = &mut self.panes[self.pane];
@@ -492,18 +544,37 @@ impl App {
         self.on_tab_shown();
     }
     /// Activates the tab showing a document, or creates one.
-    pub fn show_doc(&mut self, id: DocId) {
+    pub fn show_doc(&mut self, id: DocId) { self.place_doc(id, How::default()); }
+    fn place_doc(&mut self, id: DocId, how: How) {
+        if let Some(p) = how.pane.and_then(|id| self.panes.iter().position(|p| p.id == id)) { self.pane = p; }
         let here = self.panes[self.pane].tabs.iter().position(|t| t.doc() == Some(id)).map(|i| (self.pane, i));
-        let found = here.or_else(|| self.panes.iter().enumerate().find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.doc() == Some(id))?))));
+        let found = here.or_else(|| self.panes.iter().enumerate().filter(|_| !how.here).find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.doc() == Some(id))?))));
         if let Some((p, i)) = found {
             self.pane = p;
             self.panes[p].active = i;
-            self.panes[p].tabs[i].view.want_focus = true;
+            let t = &mut self.panes[p].tabs[i];
+            t.view.want_focus = true;
+            t.temporary &= how.temporary;
             self.on_tab_shown();
         } else {
-            let t = self.new_tab(TabKind::Doc(id));
-            self.push_tab(t);
+            let mut t = self.new_tab(TabKind::Doc(id));
+            t.temporary = how.temporary;
+            // One temporary tab per pane: the new one takes its place.
+            let old = self.panes[self.pane].tabs.iter().position(|t| t.temporary).filter(|_| how.temporary);
+            let Some(i) = old else { return self.push_tab(t) };
+            let (gone, p) = (self.panes[self.pane].tabs[i].id, &mut self.panes[self.pane]);
+            p.tabs.insert(i + 1, t);
+            p.active = i + 1;
+            // Nothing unsaved is ever replaced.
+            let busy = p.tabs[i].doc().and_then(|d| self.docs.get(&d)).is_some_and(|d| d.d.dirty() || d.d.saving || d.merge.is_some());
+            if busy { p.tabs[i].temporary = false; self.on_tab_shown(); } else { self.drop_tab(gone); }
         }
+    }
+    /// Turns the temporary tabs of a document into ordinary ones.
+    pub fn keep_doc(&mut self, id: DocId) {
+        let mut kept = false;
+        for t in self.panes.iter_mut().flat_map(|p| &mut p.tabs).filter(|t| t.temporary && t.doc() == Some(id)) { t.temporary = false; kept = true; }
+        if kept && let Some(l) = self.docs.get(&id).and_then(|d| d.d.location.clone()) { self.remember(&l); }
     }
     pub fn on_tab_shown(&mut self) {
         self.tree.reveal = self.doc().and_then(|d| d.d.location.clone());
@@ -532,6 +603,7 @@ impl App {
     // ---- saving ---------------------------------------------------------
 
     pub fn save(&mut self, id: DocId) {
+        self.keep_doc(id);
         let Some(d) = self.docs.get_mut(&id) else { return };
         if d.d.saving { d.resave = true; return; }
         if d.merge.is_some() { return self.info("Resolve or postpone the merge first."); }
@@ -735,7 +807,7 @@ impl App {
         if let Some(t) = pane.tabs.get_mut(pane.active) { t.view.want_focus = true; }
         if let Some(id) = t.doc() && !self.panes.iter().flat_map(|p| &p.tabs).any(|t| t.doc() == Some(id)) {
             if let Some(d) = self.docs.remove(&id) {
-                if let Some(l) = d.d.location { self.closed.push(l); }
+                if let Some(l) = d.d.location.filter(|_| !t.temporary) { self.closed.push(l); }
                 self.recovery.clear(&d.d.key);
             }
             let _ = self.highlighter.send(highlight::Msg::Forget(id));
@@ -751,7 +823,7 @@ impl App {
             let keep: Vec<(usize, TabState)> = p.tabs.iter().enumerate().filter_map(|(i, t)| {
                 let d = self.docs.get(&t.doc()?)?;
                 (d.d.location.is_some() || !d.d.buffer.is_empty()).then(|| (i, TabState {
-                    key: d.d.key.clone(), location: d.d.location.clone(), cursor: if d.d.base.is_none() && d.d.buffer.is_empty() { d.restore_cursor } else { d.d.buffer.main().head }, scroll_line: t.view.scroll.y as usize, preview: t.preview,
+                    key: d.d.key.clone(), location: d.d.location.clone(), cursor: if d.d.base.is_none() && d.d.buffer.is_empty() { d.restore_cursor } else { d.d.buffer.main().head }, scroll_line: t.view.scroll.y as usize, preview: t.preview, temporary: t.temporary,
                 }))
             }).collect();
             PaneState { active: keep.iter().position(|k| k.0 >= p.active).unwrap_or(keep.len().saturating_sub(1)), tabs: keep.into_iter().map(|k| k.1).collect() }
@@ -797,7 +869,7 @@ impl App {
                 b.set_sels(vec![relay_core::buffer::Sel::caret(t.cursor.min(b.len()))]);
                 let mut tab = self.new_tab(TabKind::Doc(doc));
                 tab.view.scroll.y = t.scroll_line as f32;
-                tab.preview = t.preview;
+                (tab.preview, tab.temporary) = (t.preview, t.temporary);
                 tab.view.want_focus = ti == p.active && pi == layout.active_pane;
                 self.panes[pi].tabs.push(tab);
                 if self.docs[&doc].d.base.is_none() && self.docs[&doc].d.location.is_some() && !self.docs[&doc].has_recovery {
@@ -948,10 +1020,11 @@ impl App {
         d.changed_at = Some(Instant::now());
         d.hunks_stale = true;
         d.recover = true;
+        let edited = d.d.dirty();
         for v in self.panes.iter_mut().flat_map(|p| &mut p.tabs).filter(|t| t.doc() == Some(id)) { for c in &changes { v.view.on_change(c); } }
         if let Some(f) = &mut self.find { f.stale = true; }
         self.highlight(id, from);
-        self.previews.touched(id);
+        if edited { self.keep_doc(id); }
     }
 
     pub fn logic(&mut self) {

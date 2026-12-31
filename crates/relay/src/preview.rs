@@ -33,11 +33,10 @@ fn is_markdown(d: &Document) -> bool { matches!(ext(d).as_str(), "md" | "markdow
 fn is_html(d: &Document) -> bool { matches!(ext(d).as_str(), "html" | "htm" | "xhtml") || d.syntax == "HTML" }
 
 impl Previews {
-    /// Resources may have changed: load everything again.
     #[cfg(test)]
     pub fn height(&self, tab: u64) -> Option<f32> { self.live.get(&tab).filter(|l| l.frame.is_some()).map(|l| l.content.y) }
+    /// Resources may have changed: load everything again.
     pub fn invalidate(&mut self) { for l in self.live.values_mut() { l.loaded = None; } }
-    pub fn touched(&mut self, _doc: DocId) {}
     /// Ends previews whose tab no longer shows one.
     pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); }
 }

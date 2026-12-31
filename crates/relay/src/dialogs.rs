@@ -45,14 +45,21 @@ pub struct Browse {
     dir: String,
     typed: String,
     entries: Result<Vec<Entry>, String>,
-    selected: Option<String>,
+    /// Names in the order they were chosen; several only when opening files.
+    selected: Vec<String>,
+    /// Where a range chosen with Shift begins.
+    anchor: Option<String>,
     loading: bool,
-    ok: Option<Box<dyn FnOnce(&mut App, Location) + Send>>,
+    ok: Option<Box<dyn FnOnce(&mut App, Vec<Location>) + Send>>,
 }
 impl Browse {
     pub fn new(purpose: Purpose, at: Option<Location>, ok: Box<dyn FnOnce(&mut App, Location) + Send>) -> Self {
+        Self::many(purpose, at, Box::new(|a, l| if let Some(l) = l.into_iter().next() { ok(a, l) }))
+    }
+    /// Like `new`, for one or more files.
+    pub fn many(purpose: Purpose, at: Option<Location>, ok: Box<dyn FnOnce(&mut App, Vec<Location>) + Send>) -> Self {
         let l = at.unwrap_or_else(|| Location::local(""));
-        Self { purpose, machine: l.machine, typed: l.path.clone(), dir: l.path, entries: Ok(vec![]), selected: None, loading: false, ok: Some(ok) }
+        Self { purpose, machine: l.machine, typed: l.path.clone(), dir: l.path, entries: Ok(vec![]), selected: vec![], anchor: None, loading: false, ok: Some(ok) }
     }
 }
 
@@ -80,7 +87,7 @@ impl App {
         let Some(Dialog::Browse(b)) = self.dialogs.last_mut() else { return };
         let (id, dir) = (b.machine.clone(), b.dir.clone());
         b.loading = true;
-        b.selected = None;
+        (b.selected, b.anchor) = (vec![], None);
         if !self.engine.state(&id).online() { b.loading = false; b.entries = Err("Not connected".into()); return; }
         let m = self.engine.machine(&id);
         self.task(async move {
@@ -254,12 +261,12 @@ fn body(a: &mut App, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
 
 fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
     let t = a.theme.clone();
-    let title = match &b.purpose { Purpose::File => "Open File".into(), Purpose::Folder => "Add Folder to Workspace".into(), Purpose::CopyTo(n) => format!("Copy “{n}” to…"), Purpose::Save(_) => "Save As".to_owned() };
+    let title = match &b.purpose { Purpose::File => "Open Files".into(), Purpose::Folder => "Add Folder to Workspace".into(), Purpose::CopyTo(n) => format!("Copy “{n}” to…"), Purpose::Save(_) => "Save As".to_owned() };
     heading(ui, &title);
     let folder = matches!(b.purpose, Purpose::Folder | Purpose::CopyTo(_));
     let mut path_enter = false;
     let mut refresh = false;
-    let mut chosen = None;
+    let mut chosen: Vec<String> = vec![];
     ui.horizontal(|ui| {
         let mut m = b.machine.clone();
         egui::ComboBox::from_id_salt("machine").selected_text(a.engine.title(&m)).width(130.0).show_ui(ui, |ui| {
@@ -291,17 +298,26 @@ fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 21.0, v.len(), |ui, rows| for e in &v[rows] {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::click());
-                    if b.selected.as_ref() == Some(&e.name) { ui.painter().rect_filled(r, 3.0, t.selection); } else if resp.hovered() { ui.painter().rect_filled(r, 3.0, t.hover); }
+                    if b.selected.contains(&e.name) { ui.painter().rect_filled(r, 3.0, t.selection); } else if resp.hovered() { ui.painter().rect_filled(r, 3.0, t.hover); }
                     let dir = e.kind == Kind::Dir;
                     if dir { icons::paint(ui.painter(), egui::Rect::from_center_size(r.left_center() + vec2(12.0, 0.0), vec2(13.0, 13.0)), Icon::Folder, t.accent); }
                     ui.painter().text(r.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, &e.name, FontId::proportional(13.0), t.text);
                     if resp.clicked() {
-                        b.selected = Some(e.name.clone());
+                        let m = ui.input(|i| i.modifiers);
+                        let many = b.purpose == Purpose::File;
+                        if many && m.shift && let Some(from) = b.anchor.as_ref().and_then(|n| v.iter().position(|e| e.name == *n)) {
+                            let to = v.iter().position(|x| x.name == e.name).unwrap_or(from);
+                            b.selected = v[from.min(to)..=from.max(to)].iter().map(|e| e.name.clone()).collect();
+                        } else {
+                            b.anchor = Some(e.name.clone());
+                            if !(many && m.command) { b.selected = vec![e.name.clone()]; }
+                            else if let Some(i) = b.selected.iter().position(|n| *n == e.name) { b.selected.remove(i); } else { b.selected.push(e.name.clone()); }
+                        }
                         if !dir && let Purpose::Save(n) = &mut b.purpose { *n = e.name.clone(); }
                     }
                     if resp.double_clicked() {
                         if dir { b.dir = path::join(&b.dir, &e.name); refresh = true; }
-                        else if b.purpose == Purpose::File { chosen = Some(path::join(&b.dir, &e.name)); }
+                        else if b.purpose == Purpose::File { chosen = vec![path::join(&b.dir, &e.name)]; }
                     }
                 });
             }
@@ -311,22 +327,23 @@ fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
     if let Purpose::Save(n) = &mut b.purpose {
         ui.horizontal(|ui| { ui.label("Name"); name_enter = ui.add(TextEdit::singleline(n).desired_width(f32::INFINITY)).lost_focus() && enter; });
     }
-    let ok = match b.purpose { Purpose::File => "Open", Purpose::Folder => "Add Folder", Purpose::CopyTo(_) => "Copy Here", Purpose::Save(_) => "Save" };
+    let ok = match b.purpose { Purpose::File if b.selected.len() > 1 => &format!("Open {} Files", b.selected.len()), Purpose::File => "Open", Purpose::Folder => "Add Folder", Purpose::CopyTo(_) => "Copy Here", Purpose::Save(_) => "Save" };
     match buttons(ui, &["Cancel", ok]).or((name_enter || folder && enter && !path_enter).then_some(1)) {
         Some(0) => return false,
         Some(1) if online && !b.dir.is_empty() => {
             let is_dir = |n: &String| b.entries.as_ref().is_ok_and(|v| v.iter().any(|e| e.name == *n && e.kind == Kind::Dir));
-            match (&b.purpose, &b.selected) {
-                (Purpose::Folder | Purpose::CopyTo(_), s) => chosen = Some(s.as_ref().map_or(b.dir.clone(), |s| path::join(&b.dir, s))),
-                (Purpose::File, Some(s)) if is_dir(s) => { b.dir = path::join(&b.dir, s); refresh = true; }
-                (Purpose::File, Some(s)) => chosen = Some(path::join(&b.dir, s)),
-                (Purpose::Save(n), _) if path::is_valid_name(n.trim()) => chosen = Some(path::join(&b.dir, n.trim())),
+            match (&b.purpose, &b.selected[..]) {
+                (Purpose::Folder | Purpose::CopyTo(_), s) => chosen = vec![s.first().map_or(b.dir.clone(), |s| path::join(&b.dir, s))],
+                (Purpose::File, [s]) if is_dir(s) => { b.dir = path::join(&b.dir, s); refresh = true; }
+                // Folders in a selection of files are left out.
+                (Purpose::File, s) => chosen = s.iter().filter(|s| !is_dir(s)).map(|s| path::join(&b.dir, s)).collect(),
+                (Purpose::Save(n), _) if path::is_valid_name(n.trim()) => chosen = vec![path::join(&b.dir, n.trim())],
                 _ => {}
             }
         }
         _ => {}
     }
-    if let Some(p) = chosen { b.ok.take().unwrap()(a, Location::new(b.machine.clone(), p)); return false; }
+    if !chosen.is_empty() { b.ok.take().unwrap()(a, chosen.into_iter().map(|p| Location::new(b.machine.clone(), p)).collect()); return false; }
     if refresh && !b.loading {
         b.loading = true;
         // Runs once the dialog is back on the stack.

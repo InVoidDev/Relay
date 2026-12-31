@@ -30,6 +30,9 @@ pub struct TabState {
     /// The preview is open beside the source.
     #[serde(default)]
     pub preview: bool,
+    /// The next file looked at takes the place of this tab.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

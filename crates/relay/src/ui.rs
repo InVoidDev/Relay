@@ -272,21 +272,23 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
     let buttons = 58.0 + if has_preview { 26.0 } else { 0.0 } + if many { 24.0 } else { 0.0 };
     let strip = Rect::from_min_max(bar.min, pos2(bar.max.x - buttons, bar.max.y));
     // Equal names are told apart by machine and folder.
-    let info: Vec<(u64, String, String, bool, String)> = a.panes[pane].tabs.iter().map(|x| match &x.kind {
+    let info: Vec<(u64, String, String, bool, String, bool)> = a.panes[pane].tabs.iter().map(|x| match &x.kind {
         TabKind::Doc(d) => {
             let d = &a.docs[d].d;
             let twin = a.panes[pane].tabs.iter().filter_map(|y| y.doc()).any(|o| x.doc() != Some(o) && a.docs[&o].d.title == d.title);
             let hint = d.location.as_ref().filter(|_| twin).map(|l| if l.machine.is_local() { l.parent().map(|p| p.name().to_owned()).unwrap_or_default() } else { a.engine.title(&l.machine) }).unwrap_or_default();
-            (x.id, d.title.clone(), hint, d.dirty(), d.location.as_ref().map(|l| a.describe(l)).unwrap_or_default())
+            (x.id, d.title.clone(), hint, d.dirty(), d.location.as_ref().map(|l| a.describe(l)).unwrap_or_default(), x.temporary)
         }
-        TabKind::Diff(d) => (x.id, format!("↔ {}", d.title), String::new(), false, String::new()),
-        TabKind::Search(_) => (x.id, "Find in Files".into(), String::new(), false, String::new()),
+        TabKind::Diff(d) => (x.id, format!("↔ {}", d.title), String::new(), false, String::new(), false),
+        TabKind::Search(_) => (x.id, "Find in Files".into(), String::new(), false, String::new(), false),
     }).collect();
     let font = FontId::proportional(12.5);
     let mut act: Vec<Box<dyn FnOnce(&mut App)>> = Vec::new();
     let p = ui.painter().with_clip_rect(strip.intersect(ui.clip_rect()));
     let galleys: Vec<_> = info.iter().map(|i| {
-        let mut j = egui::text::LayoutJob::simple_singleline(i.1.clone(), font.clone(), Color32::PLACEHOLDER);
+        let mut j = egui::text::LayoutJob::default();
+        // Slanted titles are those that the next file looked at will replace.
+        j.append(&i.1, 0.0, egui::TextFormat { font_id: font.clone(), color: Color32::PLACEHOLDER, italics: i.5, ..Default::default() });
         if !i.2.is_empty() { j.append(&i.2, 6.0, egui::TextFormat { font_id: FontId::proportional(10.5), color: t.faint, ..Default::default() }); }
         p.layout_job(j)
     }).collect();
@@ -315,7 +317,7 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
         if inf.3 && !cr.hovered() { icons::paint(&p, c.shrink(3.0), Icon::Dot, t.accent); } else if on || resp.hovered() || cr.hovered() { icons::paint(&p, c.shrink(4.0), Icon::Close, if cr.hovered() { t.text } else { t.muted }); }
         if !inf.4.is_empty() { resp.clone().on_hover_text(&inf.4); }
         if cr.clicked() || resp.middle_clicked() { act.push(Box::new(move |a| a.close_tab(pane, i))); }
-        else if resp.clicked() { act.push(Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); }
+        else if resp.clicked() { let twice = resp.double_clicked(); act.push(Box::new(move |a| { if twice { a.panes[pane].tabs[i].temporary = false; } a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); }
         resp.dnd_set_drag_payload(DragTab(inf.0));
         if resp.dnd_hover_payload::<DragTab>().is_some_and(|d| d.0 != inf.0) { p.vline(r.min.x + 1.0, r.y_range(), egui::Stroke::new(2.0, t.accent)); }
         if let Some(d) = resp.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| a.move_tab(d.0, pane, i))); }
@@ -323,6 +325,7 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
         resp.context_menu(|ui| {
             let mut item = |l: &str, on: bool, f: Box<dyn FnOnce(&mut App)>| if ui.add_enabled(on, Button::new(l)).clicked() { act.push(f); ui.close(); };
             item("Close", true, Box::new(move |a| a.close_tab(pane, i)));
+            if info[i].5 { item("Keep Open", true, Box::new(move |a| a.panes[pane].tabs[i].temporary = false)); }
             item("Close Others", n > 1, Box::new(move |a| for k in (0..n).rev().filter(|k| *k != i) { a.close_tab(pane, k) }));
             item("Close to the Right", i + 1 < n, Box::new(move |a| for k in (i + 1..n).rev() { a.close_tab(pane, k) }));
             item("Move to Next Pane", true, Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::run(a, Cmd::MoveToNextPane) }));

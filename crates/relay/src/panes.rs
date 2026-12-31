@@ -69,7 +69,8 @@ impl App {
     /// Appends tabs to the focused pane, except documents it already shows.
     fn adopt(&mut self, tabs: Vec<crate::app::Tab>) {
         let p = &mut self.panes[self.pane];
-        for t in tabs { if t.doc().is_none() || !p.tabs.iter().any(|x| x.doc() == t.doc()) { p.tabs.push(t); } }
+        // A pane has one temporary tab at most.
+        for mut t in tabs { t.temporary = false; if t.doc().is_none() || !p.tabs.iter().any(|x| x.doc() == t.doc()) { p.tabs.push(t); } }
     }
     pub fn move_to_next_pane(&mut self) {
         let p = self.pane;
@@ -84,7 +85,9 @@ impl App {
     pub fn move_tab(&mut self, id: u64, pane: usize, to: usize) {
         let Some((p, i)) = self.panes.iter().enumerate().find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.id == id)?))) else { return };
         if pane >= self.panes.len() { return; }
-        let t = self.panes[p].tabs.remove(i);
+        let mut t = self.panes[p].tabs.remove(i);
+        // Arranging a tab is a sign that it should stay.
+        t.temporary = false;
         let from = &mut self.panes[p];
         if from.active > i || from.active >= from.tabs.len() { from.active = from.active.saturating_sub(1); }
         let at = to.min(self.panes[pane].tabs.len());

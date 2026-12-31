@@ -346,3 +346,104 @@ impl App {
     /// Answers host key questions as a trusting user would.
     fn trust_all_hosts(&mut self) { self.on_ask = Some(Box::new(|e| if let Event::Ask { reply, .. } = e { let _ = reply.send(Some(vec![])); })); }
 }
+
+fn titles(a: &App, pane: usize) -> Vec<String> {
+    a.panes[pane].tabs.iter().map(|t| match &t.kind {
+        crate::app::TabKind::Doc(d) => format!("{}{}", a.docs[d].d.title, if t.temporary { "~" } else { "" }),
+        _ => "?".into(),
+    }).collect()
+}
+fn files(dir: &Path, names: &[&str]) -> Vec<Location> {
+    std::fs::create_dir_all(dir).unwrap();
+    names.iter().map(|n| { std::fs::write(dir.join(n), format!("text of {n}\n")).unwrap(); Location::local(dir.join(n).to_str().unwrap()) }).collect()
+}
+
+#[test]
+fn temporary_tabs_are_replaced_until_they_matter() {
+    use crate::app::How;
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let f = files(&d.path().join("p"), &["a", "b", "c", "d", "e"]);
+    let look = |a: &mut App, l: &Location| { a.open_with(l.clone(), How { temporary: true, ..Default::default() }); let l = l.clone(); until(a, "the file", move |a| a.doc().is_some_and(|d| d.d.location.as_ref() == Some(&l))); };
+    look(&mut a, &f[0]);
+    look(&mut a, &f[1]);
+    assert_eq!(titles(&a, 0), ["b~"]);
+    assert_eq!(a.docs.len(), 1, "the replaced document is closed");
+    // Editing keeps it, and so does saving; others then open beside it.
+    a.edit(|b| b.insert("x", relay_core::buffer::Group::Typing));
+    frame(&mut a);
+    assert_eq!(titles(&a, 0), ["b"]);
+    look(&mut a, &f[2]);
+    commands::run(&mut a, Cmd::Save);
+    assert_eq!(titles(&a, 0), ["b", "c"]);
+    // A double click, also while the file is still loading.
+    look(&mut a, &f[3]);
+    a.open(f[3].clone());
+    assert_eq!(titles(&a, 0), ["b", "c", "d"]);
+    a.open_with(f[4].clone(), How { temporary: true, ..Default::default() });
+    a.open(f[4].clone());
+    until(&mut a, "e", |a| titles(a, 0).contains(&"e".to_owned()));
+    // An edit in the very frame of the next click is not lost.
+    look(&mut a, &f[0]);
+    a.edit(|b| b.insert("unsaved ", relay_core::buffer::Group::Typing));
+    a.open_with(f[1].clone(), How { temporary: true, ..Default::default() });
+    assert!(titles(&a, 0).contains(&"b".to_owned()));
+    frame(&mut a);
+    assert!(titles(&a, 0).contains(&"a".to_owned()));
+
+    // Every pane has its own.
+    a.single_pane();
+    let g = files(&d.path().join("q"), &["1", "2", "3", "4"]);
+    look(&mut a, &g[0]);
+    a.go_to_side();
+    look(&mut a, &g[1]);
+    assert!(titles(&a, 0).contains(&"1~".to_owned()));
+    assert_eq!(titles(&a, 1), ["2~"]);
+    look(&mut a, &g[2]);
+    assert_eq!(titles(&a, 1), ["3~"], "a pane does not close while its tab is replaced");
+    assert_eq!(a.panes.len(), 2);
+    a.shutdown();
+    drop(a);
+    let mut a = start(d.path());
+    until(&mut a, "the session", |a| a.docs.values().all(|d| !d.d.buffer.is_empty()));
+    assert_eq!(titles(&a, 1), ["3~"], "it is still temporary after a restart");
+    a.pane = 1;
+    look(&mut a, &g[3]);
+    assert_eq!(titles(&a, 1), ["4~"]);
+}
+
+#[test]
+fn only_the_last_file_looked_at_appears() {
+    use crate::app::How;
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let f = files(&d.path().join("p"), &["a", "b", "c"]);
+    for l in &f { a.open_with(l.clone(), How { temporary: true, ..Default::default() }); }
+    until(&mut a, "the last file", |a| !titles(a, 0).is_empty());
+    for _ in 0..20 { frame(&mut a); std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(titles(&a, 0), ["c~"]);
+}
+
+#[test]
+fn several_files_open_in_order_without_duplicates() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let mut f = files(&d.path().join("p"), &["a", "b", "c"]);
+    if let Some((s, id)) = add_server(&mut a, d.path(), "one") {
+        std::fs::write(s.dir.join("home/remote"), "far away\n").unwrap();
+        a.join(&id);
+        until(&mut a, "the server", |a| shows(a, "remote"));
+        f.insert(1, Location::new(id, std::fs::canonicalize(s.dir.join("home/remote")).unwrap().to_str().unwrap()));
+        a.open_here(f.clone());
+        until(&mut a, "all files", |a| a.panes[0].tabs.len() == 4);
+        assert_eq!(titles(&a, 0), ["a", "remote", "b", "c"]);
+        a.open_here(f.clone());
+        for _ in 0..10 { frame(&mut a); std::thread::sleep(Duration::from_millis(5)); }
+        assert_eq!(titles(&a, 0).len(), 4, "no duplicates in the same pane");
+        // Another pane gets tabs of its own, for the same documents.
+        a.go_to_side();
+        a.open_here(f[..2].to_vec());
+        until(&mut a, "the other pane", |a| a.panes[1].tabs.len() == 2);
+        assert_eq!((titles(&a, 1), a.docs.len(), a.panes[0].tabs.len()), (vec!["a".to_owned(), "remote".into()], 4, 4));
+    }
+}
