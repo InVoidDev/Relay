@@ -38,6 +38,8 @@ pub struct Output {
     pub pdf: Option<Vec<u8>>,
     pub problems: Vec<Problem>,
     pub engine: TexEngine,
+    /// Whether TeX could see nothing but the document's folder and its own files.
+    pub confined: bool,
 }
 
 #[derive(Debug)]
@@ -45,7 +47,7 @@ pub enum Refusal {
     /// The document asks for LuaLaTeX, which can change files.
     NeedsConsent,
     /// It uses files outside of its folder; these are some of them. Without
-    /// any, there is no telling, as for XeLaTeX that nothing confines.
+    /// any, there is no telling, as nothing on this machine confines TeX.
     Outside(Vec<String>),
     /// Something is missing on the machine; the text says what to install.
     Missing(String),
@@ -316,8 +318,9 @@ pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, reach: &Rea
         run.confined = confine(&*m, &root, if own { &dir } else { &root }, &w.dir, engine == TexEngine::Lua).await;
     }
     let scope = Scope { m: &*m, dir: &dir, root: &root, work: w.dir.clone(), open: reach.outside, seen: Default::default() };
-    // The lists of files that the others keep are complete, but not this one's.
-    if engine == TexEngine::Xe && run.confined.is_none() && !reach.outside { return Err(Refusal::Outside(vec![])); }
+    // TeX itself keeps the list of what it has read, and only once it has. So
+    // that is no protection by itself. LuaLaTeX has been agreed to already.
+    if engine != TexEngine::Lua && run.confined.is_none() && !reach.outside { return Err(Refusal::Outside(vec![])); }
 
     // Unsaved text goes where TeX looks first.
     match m.remove_tree(&src).await { Ok(()) | Err(FsError::NotFound) => {} Err(e) => return Err(e.into()) }
@@ -345,6 +348,8 @@ pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, reach: &Rea
         let (code, said) = run.run(tex(&search)).await?;
         // Neither the pages nor the messages are shown then: both can contain what was read.
         let list = match m.read(&file("fls"), MAX_TEXT).await { Ok(t) => String::from_utf8_lossy(&t).into_owned(), Err(FsError::NotFound) => String::new(), Err(e) => return Err(e.into()) };
+        // Pages without such a list are not to be trusted.
+        if !reach.outside && !list.lines().any(|l| l.starts_with("INPUT ")) && m.stat(&file("pdf")).await.is_ok() { return Err(Refusal::Outside(vec![])); }
         scope.check(list.lines().filter_map(|l| l.strip_prefix("INPUT "))).await?;
         let log = match m.read(&file("log"), MAX_TEXT).await { Ok(l) => String::from_utf8_lossy(&l).into_owned(), Err(FsError::NotFound) => said.clone(), Err(e) => return Err(e.into()) };
         if said.contains("can't find the format file") {
@@ -381,7 +386,7 @@ pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, reach: &Rea
         Err(e) => return Err(e.into()),
     };
     if pdf.is_none() && !problems.iter().any(|p| p.error) { problems.push(Problem::general(if log.contains("No pages of output") { "The document has no pages." } else { "LaTeX did not produce a document." })); }
-    Ok(Output { pdf, problems, engine })
+    Ok(Output { pdf, problems, engine, confined: run.confined.is_some() })
 }
 
 /// Which files a document may use without asking.

@@ -6,6 +6,7 @@
 //! for run like in a terminal, once `programs` has been shown and agreed to.
 
 use crate::machine::{FsError, FsResult, Job, Machine};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,29 +63,29 @@ fn quiet(dir: &str, more: &[String], args: &[&str]) -> Job {
         .limit(64 << 20)
 }
 
-/// What a repository's own configuration says, by the names of its settings.
-struct Own { names: Vec<String> }
+/// What a repository's own configuration says: settings and their values.
+struct Own { all: Vec<(String, String)> }
 
 impl Own {
     /// `None` if it cannot be read.
     async fn read(m: &dyn Machine, dir: &str) -> FsResult<Option<Self>> {
         let list = |scope: &'static str| async move {
-            let o = m.exec(&quiet(dir, &[], &["config", scope, "--includes", "--null", "--name-only", "--list"])).await?;
-            Ok::<_, FsError>(o.ok().then(|| o.text().split('\0').filter(|n| !n.is_empty()).map(String::from).collect::<Vec<_>>()))
+            let o = m.exec(&quiet(dir, &[], &["config", scope, "--includes", "--null", "--list"])).await?;
+            Ok::<_, FsError>(o.ok().then(|| o.text().split('\0').filter(|n| !n.is_empty()).map(|n| { let (k, v) = n.split_once('\n').unwrap_or((n, "")); (k.to_owned(), v.to_owned()) }).collect::<Vec<_>>()))
         };
-        let Some(mut names) = list("--local").await? else { return Ok(None) };
-        if names.iter().any(|n| n == "extensions.worktreeconfig") {
-            match list("--worktree").await? { Some(n) => names.extend(n), None => return Ok(None) }
+        let Some(mut all) = list("--local").await? else { return Ok(None) };
+        if all.iter().any(|n| n.0 == "extensions.worktreeconfig") {
+            match list("--worktree").await? { Some(n) => all.extend(n), None => return Ok(None) }
         }
-        Ok(Some(Self { names }))
+        Ok(Some(Self { all }))
     }
     /// Settings that turn off the filters of this repository, which `status`
     /// runs over files that may have changed. Those the user has set up for all
     /// repositories, such as Git LFS, stay. `None` if one cannot be named safely.
     fn without_filters(&self) -> Option<Vec<String>> {
-        let mut filters: Vec<&str> = self.names.iter().filter_map(|n| Some(n.strip_prefix("filter.")?.rsplit_once('.')?.0)).collect();
+        let mut filters: Vec<&str> = self.all.iter().filter_map(|n| Some(n.0.strip_prefix("filter.")?.rsplit_once('.')?.0)).collect();
         // Git LFS itself runs what is configured here.
-        if self.names.iter().any(|n| n.starts_with("lfs.extension.")) { filters.push("lfs"); }
+        if self.all.iter().any(|n| n.0.starts_with("lfs.extension.")) { filters.push("lfs"); }
         filters.sort();
         filters.dedup();
         // `-c` ends the name at the first equals sign.
@@ -171,36 +172,102 @@ fn said(o: crate::machine::ExecOutput) -> FsResult<String> {
     Err(FsError::Other(if t.is_empty() { "Git failed".into() } else { t }))
 }
 
+/// Something that a repository makes Git run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// What to show. Values are left out, as they can contain secrets.
+    pub name: String,
+    /// The same with a hash of its content: consent is given to exactly this.
+    pub id: String,
+}
+
+/// Nothing that was agreed to is ever equal to it.
+fn unknown() -> String { format!("unknown {:016x}", rand::random::<u64>()) }
+
 /// The root of the repository `dir` is in, and the programs that commands like
 /// `commit` or `pull` would run there because the repository says so.
-pub async fn programs(m: &dyn Machine, dir: &str) -> FsResult<(String, Vec<String>)> {
+pub async fn programs(m: &dyn Machine, dir: &str) -> FsResult<(String, Vec<Program>)> { inspect(m, dir, 0).await }
+
+async fn inspect(m: &dyn Machine, dir: &str, depth: usize) -> FsResult<(String, Vec<Program>)> {
     let find = quiet(dir, &[], &["rev-parse", "--show-toplevel", "--git-common-dir"]);
     let (found, own) = tokio::join!(m.exec(&find), Own::read(m, dir));
     let found = said(found?)?;
     let mut l = found.lines();
     let (root, common) = (l.next().unwrap_or(dir).to_owned(), l.next().unwrap_or(".git").replace('\\', "/"));
     let Some(own) = own? else { return Err(FsError::Other("the configuration of this repository cannot be read".into())) };
-    let mut v: Vec<String> = own.names.iter().filter(|n| runs(n)).map(|n| format!("setting {n}")).collect();
-    let common = if common.starts_with('/') || common.contains(":/") { common } else { crate::path::normalize(&crate::path::join(dir, &common)) };
-    let hooks = crate::path::join(&common, "hooks");
-    let list = match m.list(&hooks).await { Ok(l) => l, Err(FsError::NotFound) => vec![], Err(e) => return Err(e) };
-    // Without the examples that Git puts there itself.
-    v.extend(list.into_iter().filter(|e| e.kind != crate::machine::Kind::Dir && !e.name.ends_with(".sample")).map(|e| format!("hook {}", e.name)));
-    if submodules(m, &root).await? { v.push("submodules, which have settings and hooks of their own".into()); }
-    v.sort();
+    let absolute = |p: &str, from: &str| if p.starts_with('/') || p.contains(":/") { p.to_owned() } else { crate::path::normalize(&crate::path::join(from, p)) };
+
+    // Each setting with all of its values, and with the files of the
+    // repository that these name.
+    let mut settings: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (k, v) in own.all.iter().filter(|n| runs(&n.0)) { settings.entry(k).or_default().push(v); }
+    let mut all = Vec::new();
+    for (k, values) in &settings {
+        let mut h = Sha256::new();
+        for v in values {
+            h.update(v.as_bytes());
+            h.update([0]);
+            for w in v.split_whitespace().take(8).map(|w| w.trim_matches(['"', '\''])).filter(|w| w.contains('/') && !w.contains("://")) {
+                let p = absolute(w, &root);
+                if crate::path::is_within(&p, &root) { h.update(content(m, &p).await?.unwrap_or_default().as_bytes()); }
+            }
+        }
+        all.push((format!("setting {k}"), format!("{:x}", h.finalize())));
+    }
+
+    let mut folders = vec![crate::path::join(&absolute(&common, dir), "hooks")];
+    if let Some(p) = settings.get("core.hookspath").and_then(|v| v.last()) {
+        folders.push(match p.strip_prefix("~/") { Some(r) => crate::path::join(&m.home().await?, r), None => absolute(p, &root) });
+    }
+    for hooks in folders {
+        let list = match m.list(&hooks).await { Ok(l) => l, Err(FsError::NotFound) => vec![], Err(e) => return Err(e) };
+        // Without the examples that Git puts there itself.
+        for (i, e) in list.into_iter().filter(|e| e.kind != crate::machine::Kind::Dir && !e.name.ends_with(".sample")).enumerate() {
+            let c = if i < 100 { content(m, &crate::path::join(&hooks, &e.name)).await? } else { None };
+            all.push((format!("hook {}", e.name), c.unwrap_or_else(unknown)));
+        }
+    }
+    if let Some(c) = submodules(m, &root, depth).await? { all.push(("submodules, which have settings and hooks of their own".into(), c)); }
+    let mut v: Vec<Program> = all.into_iter().map(|(name, content)| Program { id: format!("{name} = {content}"), name }).collect();
+    v.sort_by(|a, b| a.id.cmp(&b.id));
     v.dedup();
     Ok((root, v))
 }
 
-/// Whether Git may enter a submodule. If they cannot be counted, it may.
-async fn submodules(m: &dyn Machine, root: &str) -> FsResult<bool> {
-    let list = match m.exec(&quiet(root, &[], &["ls-files", "--stage", "-z"])).await { Err(FsError::Disconnected) => return Err(FsError::Disconnected), Err(_) => return Ok(true), Ok(o) if !o.ok() => return Ok(true), Ok(o) => o.text() };
+/// The hash of a file that a program may be in. `None` if it cannot be told.
+async fn content(m: &dyn Machine, path: &str) -> FsResult<Option<String>> {
+    match m.stat(path).await {
+        Ok(s) if s.kind != crate::machine::Kind::File => return Ok(Some("folder".into())),
+        Err(FsError::NotFound) => return Ok(Some("missing".into())),
+        Err(FsError::Disconnected) => return Err(FsError::Disconnected),
+        _ => {}
+    }
+    match m.read(path, 8 << 20).await {
+        Ok(b) => Ok(Some(format!("{:x}", Sha256::digest(b)))),
+        Err(FsError::Disconnected) => Err(FsError::Disconnected),
+        Err(_) => Ok(None),
+    }
+}
+
+/// What the submodules that Git may enter would run, as one hash.
+async fn submodules(m: &dyn Machine, root: &str, depth: usize) -> FsResult<Option<String>> {
+    let list = match m.exec(&quiet(root, &[], &["ls-files", "--stage", "-z"])).await { Err(FsError::Disconnected) => return Err(FsError::Disconnected), Err(_) => return Ok(Some(unknown())), Ok(o) if !o.ok() => return Ok(Some(unknown())), Ok(o) => o.text() };
+    let mut h = Sha256::new();
+    let mut any = false;
     for (i, l) in list.split('\0').filter(|l| l.starts_with("160000 ")).enumerate() {
         let Some((_, p)) = l.split_once('\t') else { continue };
+        let at = crate::path::join(root, p);
         // One that is not there has nothing to run.
-        if i >= 64 || m.stat(&crate::path::join(&crate::path::join(root, p), ".git")).await.is_ok() { return Ok(true); }
+        if m.stat(&crate::path::join(&at, ".git")).await.is_err() { continue; }
+        any = true;
+        if i >= 40 || depth >= 3 { return Ok(Some(unknown())); }
+        match Box::pin(inspect(m, &at, depth + 1)).await {
+            Ok((_, v)) => for x in [p.to_owned()].into_iter().chain(v.into_iter().map(|p| p.id)) { h.update(x.as_bytes()); h.update([0]); },
+            Err(FsError::Disconnected) => return Err(FsError::Disconnected),
+            Err(_) => return Ok(Some(unknown())),
+        }
     }
-    Ok(false)
+    Ok(any.then(|| format!("{:x}", h.finalize())))
 }
 
 /// Whether a setting can make Git run a program, or lets another one do so.
@@ -313,7 +380,7 @@ mod tests {
         assert_eq!(index_version(&m, &format!("{dir}/g")).await.unwrap().unwrap(), b"b\n");
         let p = programs(&m, dir).await.unwrap();
         assert_eq!(p.0, dir);
-        for x in ["hook pre-commit", "setting core.fsmonitor", "setting filter.x.clean", "setting core.hookspath"] { assert!(p.1.iter().any(|y| y == x), "{x} in {:?}", p.1); }
+        for x in ["hook pre-commit", "setting core.fsmonitor", "setting filter.x.clean", "setting core.hookspath"] { assert!(p.1.iter().any(|y| y.name == x), "{x} in {:?}", p.1); }
         // The same settings by way of another file, or of a second work tree.
         sh(&r, "mv .git/config ../cfg; git init -q; git config include.path ../../cfg");
         look(dir, &format!("{dir}/g")).await;
@@ -357,10 +424,35 @@ mod tests {
         let m = crate::local::LocalMachine::default();
         assert!(status(&m, r.to_str().unwrap()).await.unwrap().is_some());
         // Commands do enter submodules, so these count among what has to be trusted.
-        let names = |p: (String, Vec<String>)| p.1.join("\n");
+        let names = |p: (String, Vec<Program>)| p.1.into_iter().map(|p| p.name).collect::<Vec<_>>().join("\n");
         assert!(names(programs(&m, r.to_str().unwrap()).await.unwrap()).contains("submodules"));
         sh(&root, "mv r/s gone; cp gone/f sub/.git/hooks/pre-commit.exe; git -C sub config gc.recentObjectsHook x");
         assert!(!names(programs(&m, r.to_str().unwrap()).await.unwrap()).contains("submodules"));
         assert_eq!(names(programs(&m, root.join("sub").to_str().unwrap()).await.unwrap()), "hook pre-commit.exe\nsetting gc.recentobjectshook");
+    }
+
+    #[tokio::test]
+    async fn consent_covers_exactly_what_was_there() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        sh(&root, r#"git init -q sub; cd sub; echo a > f; git add f; git commit -qm one; cd ..; git init -q r; cd r
+            git -c protocol.file.allow=always submodule --quiet add "$PWD/../sub" s; git commit -qm one
+            git config core.sshCommand 'ssh -v'; git config filter.x.clean './tool.sh --clean'; echo one > tool.sh
+            mkdir .husky; echo one > .husky/pre-push; git config core.hooksPath .husky; echo one > .git/hooks/pre-commit"#);
+        let r = root.join("r");
+        let ids = async || programs(&crate::local::LocalMachine::default(), r.to_str().unwrap()).await.unwrap().1.into_iter().map(|p| p.id).collect::<std::collections::BTreeSet<_>>();
+        let mut before = ids().await;
+        assert_eq!(before, ids().await, "nothing changes by itself");
+        // The names stay the same all the time.
+        for (what, change) in [("a value", "git config core.sshCommand 'ssh -o ProxyCommand=x'"), ("a hook", "echo two > .git/hooks/pre-commit"), ("a hook elsewhere", "echo two > .husky/pre-push"),
+            ("a program in the repository", "echo two > tool.sh"), ("a setting of a submodule", "git -C s config core.fsmonitor x"), ("its value", "git -C s config core.fsmonitor y"), ("one more value", "git config --add core.sshCommand z")] {
+            sh(&r, change);
+            let now = ids().await;
+            assert_eq!(now.difference(&before).count(), 1, "{what}");
+            before = now;
+        }
+        // Secrets in the configuration are shown and kept by nobody.
+        sh(&r, "git config credential.https://x.helper '!echo password=hunter2'");
+        assert!(!format!("{:?}", programs(&crate::local::LocalMachine::default(), r.to_str().unwrap()).await.unwrap()).contains("hunter2"));
     }
 }

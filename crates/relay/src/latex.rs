@@ -30,6 +30,8 @@ struct Live {
     compiled: Option<u64>,
     /// Whether LuaLaTeX may run.
     lua: bool,
+    /// Whether TeX could see only the document's folder when it last ran.
+    confined: Option<bool>,
     message: Option<(String, Option<Wish>)>,
     problems: Vec<Problem>,
     expanded: bool,
@@ -61,6 +63,14 @@ impl Previews {
             if let Some(w) = l.work.take() { engine.rt.spawn(w.remove()); }
             false
         });
+    }
+    pub fn trusts_any(&self) -> bool { self.live.values().any(|l| l.lua) }
+    /// Takes back what was allowed for as long as a preview is open.
+    pub fn distrust(&mut self, m: Option<&MachineId>) {
+        for l in self.live.values_mut().filter(|l| m.is_none_or(|m| l.machine == *m)) {
+            if let Some(c) = &l.running { c.send_replace(true); }
+            (l.lua, l.compiled, l.seen.0) = (false, None, 0);
+        }
     }
     /// Removes all temporary folders before the application ends.
     pub fn shutdown(&mut self, engine: &relay_core::engine::Engine) {
@@ -115,14 +125,15 @@ fn compile(a: &mut App, tab: u64, at: &Location) {
         let r = match r { Ok((w, r)) => { l.work = Some(w); r } Err(e) => Err(e.into()) };
         l.message = None;
         match r {
-            Ok(Output { pdf, problems, .. }) => {
+            Ok(Output { pdf, problems, confined, .. }) => {
+                l.confined = Some(confined);
                 l.problems = problems;
                 for p in &mut l.problems { p.text = p.text.replace("this machine", &machine); }
                 if let Some(p) = pdf { l.pages.load(std::sync::Arc::new(p), ""); }
             }
             Err(Refusal::NeedsConsent) => l.message = Some((format!("This document uses LuaLaTeX. Its code could read, change and delete your files on {machine}. Continue only if you trust the document."), Some(Wish::Lua))),
             Err(Refusal::Outside(files)) => {
-                let why = if files.is_empty() { format!("XeLaTeX can put any of your files on {machine} into its pages without telling.") } else { format!("This document uses files outside of its folder:\n{}", files.join("\n")) };
+                let why = if files.is_empty() { format!("Nothing on {machine} confines LaTeX, so a document could read any of your files there. On Linux, Bubblewrap would (install “bubblewrap” there).") } else { format!("This document uses files outside of its folder:\n{}", files.join("\n")) };
                 l.message = Some((format!("{why}\nAllow this for documents in this folder only if you trust them."), Some(Wish::Outside)));
             }
             Err(Refusal::Missing(t)) => l.message = Some((t.replace("this machine", &machine), None)),
@@ -152,7 +163,7 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
         let engine = a.engine.clone();
         a.latex.keep(&engine, &keep);
         a.latex.live.insert(tab, Live {
-            doc, machine: at.machine.clone(), pages, work: None, dir: None, running: None, seen: (0, Instant::now() - PAUSE), compiled: None, lua: false, message: None,
+            doc, machine: at.machine.clone(), pages, work: None, dir: None, running: None, seen: (0, Instant::now() - PAUSE), compiled: None, lua: false, confined: None, message: None,
             problems: vec![], expanded: false,
         });
     }
@@ -178,6 +189,7 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
                 if icons::button(ui, Icon::Close, t.muted, "Stop compiling").clicked() && let Some(c) = &l.running { c.send_replace(true); }
                 ui.label(RichText::new("Compiling…").size(11.5).color(t.modified));
             } else if icons::button(ui, Icon::Refresh, t.muted, "Compile again").clicked() { l.compiled = None; l.seen.0 = 0; }
+            if l.confined == Some(false) { ui.label(RichText::new("Not confined").size(11.5).color(t.muted)).on_hover_text("You have allowed this document to run where LaTeX can read all of your files."); }
             let (e, w) = (l.problems.iter().filter(|p| p.error).count(), l.problems.iter().filter(|p| !p.error).count());
             if e + w > 0 {
                 let count = |n: usize, s: &str| format!("{n} {s}{}", if n == 1 { "" } else { "s" });

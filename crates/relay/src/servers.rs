@@ -70,6 +70,8 @@ pub fn store(a: &mut App, mut h: HostProfile, password: Option<Secret>, keep: bo
     let id = MachineId(h.id.clone());
     a.engine.put_host(h).map_err(|e| e.to_string())?;
     a.engine.password_once(&id.0, once);
+    // What was allowed there was allowed to another computer or account.
+    if moved { a.distrust(&id); }
     a.ws.member_mut(&id);
     if connect { a.join(&id); }
     Ok(())
@@ -83,6 +85,7 @@ fn delete(a: &mut App, id: &str, password: bool) {
     let m = MachineId(id.into());
     a.disconnect(&m);
     a.ws.remove_machine(&m);
+    a.distrust(&m);
     a.show_servers(None);
 }
 

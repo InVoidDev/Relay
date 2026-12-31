@@ -1,5 +1,6 @@
 //! Compiles real documents with the TeX installation of this computer, directly
-//! and through a real SSH server. Without `pdflatex` most of this is skipped.
+//! and through a real SSH server. Without `pdflatex` most of this is skipped,
+//! and without Bubblewrap what shows that TeX is confined.
 #![cfg(unix)]
 
 mod common;
@@ -13,6 +14,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 fn installed(p: &str) -> bool { std::env::var_os("PATH").is_some_and(|v| std::env::split_paths(&v).any(|d| d.join(p).exists())) }
+fn tex() -> bool { let ok = installed("pdflatex"); if !ok { common::skip("tex"); } ok }
+fn bwrap() -> bool {
+    let ok = std::process::Command::new("bwrap").args(["--unshare-all", "--ro-bind", "/", "/", "true"]).status().is_ok_and(|s| s.success());
+    if !ok { common::skip("bwrap"); }
+    ok
+}
 fn write(dir: &Path, files: &[(&str, &str)]) {
     for (n, t) in files { let p = dir.join(n); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
 }
@@ -22,7 +29,8 @@ fn tree(dir: &Path) -> Vec<PathBuf> {
     v.sort();
     v
 }
-fn reach(root: &Path) -> Reach { Reach { root: root.to_str().unwrap().into(), lua: false, outside: false } }
+/// Without Bubblewrap, nothing is compiled that was not agreed to.
+fn reach(root: &Path) -> Reach { static CONFINED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(bwrap); Reach { root: root.to_str().unwrap().into(), lua: false, outside: !*CONFINED } }
 async fn go(m: Arc<dyn Machine>, main: &Path, unsaved: &Unsaved) -> Result<Output, Refusal> {
     let mut w = Workdir::new(m).await.unwrap();
     let r = compile(&mut w, main.to_str().unwrap(), unsaved, &reach(main.parent().unwrap()), watch::channel(false).1).await;
@@ -49,7 +57,7 @@ fn project(dir: &Path) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_with_everything() {
-    if !installed("pdflatex") { return; }
+    if !tex() { return; }
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("my project");
     project(&dir);
@@ -83,7 +91,7 @@ async fn a_project_with_everything() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn documents_cannot_run_programs_or_leave_their_folder() {
-    if !installed("pdflatex") { return; }
+    if !tex() { return; }
     let d = tempfile::tempdir().unwrap();
     let (dir, out) = (d.path().join("doc"), d.path().join("outside.txt"));
     let mark = d.path().join("ran");
@@ -102,7 +110,7 @@ async fn documents_cannot_run_programs_or_leave_their_folder() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn endless_documents_can_be_stopped() {
-    if !installed("pdflatex") { return; }
+    if !tex() { return; }
     let d = tempfile::tempdir().unwrap();
     write(d.path(), &[("loop.tex", "\\documentclass{article}\\begin{document}\\loop\\iftrue\\repeat\\end{document}")]);
     let mut w = Workdir::new(local()).await.unwrap();
@@ -210,7 +218,7 @@ async fn stay_inside(m: Arc<dyn Machine>, dir: &Path, all: &[(String, String)]) 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn documents_cannot_read_what_is_not_theirs() {
-    if !installed("pdflatex") { return; }
+    if !tex() || !bwrap() { return; }
     let d = tempfile::tempdir().unwrap();
     let dir = std::fs::canonicalize(d.path()).unwrap().join("doc");
     let all = curious(&dir);
@@ -220,8 +228,7 @@ async fn documents_cannot_read_what_is_not_theirs() {
 /// Where TeX is confined, the project's own settings and keys are out of reach too.
 #[tokio::test(flavor = "multi_thread")]
 async fn hidden_files_of_a_project_are_no_part_of_a_document() {
-    let may = std::process::Command::new("bwrap").args(["--unshare-all", "--ro-bind", "/", "/", "true"]).status().is_ok_and(|s| s.success());
-    if !installed("pdflatex") || !may { eprintln!("skipped: no pdflatex or bwrap"); return; }
+    if !tex() || !bwrap() { return; }
     let d = tempfile::tempdir().unwrap();
     let dir = std::fs::canonicalize(d.path()).unwrap();
     let read = |f: &str| format!("\\documentclass{{article}}\\pdfcompresslevel=0\\begin{{document}}\\input{{{f}}}\\end{{document}}");
@@ -241,16 +248,22 @@ async fn hidden_files_of_a_project_are_no_part_of_a_document() {
     }
 }
 
-/// The same on a server without Bubblewrap, where only TeX's lists tell.
+/// On a server without Bubblewrap nothing can be promised, so nothing is run
+/// before the user has agreed to it.
 #[test]
 fn documents_cannot_read_what_is_not_theirs_unconfined() {
-    if !installed("pdflatex") { return; }
+    if !tex() { return; }
     let f = fixture();
     let Some(mut s) = Server::new(f.dir.path(), "plain", &f.public) else { return };
     let bin = s.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for p in ["sh", "mktemp", "rm", "find", "id", "pdflatex", "bibtex"] { std::os::unix::fs::symlink(format!("/usr/bin/{p}"), bin.join(p)).unwrap(); }
-    std::os::unix::fs::symlink("/bin/true", bin.join("xelatex")).unwrap();
+    for p in ["sh", "mktemp", "rm", "find", "id", "bibtex"] { std::os::unix::fs::symlink(format!("/usr/bin/{p}"), bin.join(p)).unwrap(); }
+    // Notes that they were started.
+    for p in ["pdflatex", "xelatex"] {
+        let f = bin.join(p);
+        std::fs::write(&f, format!("#!/bin/sh\n: > {}/ran\nexec /usr/bin/{p} \"$@\"\n", s.dir.display())).unwrap();
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
     s.stop();
     s.extra = format!("SetEnv PATH={}\n", bin.display());
     s.start();
@@ -263,7 +276,16 @@ fn documents_cannot_read_what_is_not_theirs_unconfined() {
     write(&dir, &[("xe.tex", "% !TeX program = xelatex\n\\documentclass{article}\\begin{document}x\\end{document}")]);
     f.engine.rt.block_on(async {
         assert!(!m.exec(&Job::script("command -v bwrap")).await.unwrap().ok());
-        stay_inside(m.clone(), &dir, &all).await;
-        assert!(matches!(go(m.clone(), &dir.join("xe.tex"), &Unsaved::new()).await, Err(Refusal::Outside(l)) if l.is_empty()));
+        let strict = Reach { outside: false, ..reach(&dir) };
+        let mut w = Workdir::new(m.clone()).await.unwrap();
+        for f in all.iter().map(|x| x.0.as_str()).chain(["xe.tex"]) {
+            let r = compile(&mut w, dir.join(f).to_str().unwrap(), &Unsaved::new(), &strict, watch::channel(false).1).await;
+            assert!(matches!(&r, Err(Refusal::Outside(l)) if l.is_empty()), "{f}: {r:?}");
+        }
+        assert!(!s.dir.join("ran").exists());
+        // With consent it is, and says that nothing confined it.
+        let o = compile(&mut w, dir.join("own.tex").to_str().unwrap(), &Unsaved::new(), &Reach { outside: true, ..strict }, watch::channel(false).1).await.unwrap();
+        assert!(o.pdf.is_some() && !o.confined && s.dir.join("ran").exists());
+        w.remove().await;
     });
 }

@@ -33,6 +33,12 @@ pub struct TermTab {
     clip_ok: bool,
 }
 
+impl TermTab {
+    pub fn trusted(&self) -> bool { self.clip_ok }
+    /// Programs in it have to ask again.
+    pub fn distrust(&mut self) { (self.clip, self.clip_ok) = (None, false); }
+}
+
 pub struct Build {
     pub name: String,
     pub location: Location,
@@ -267,11 +273,14 @@ pub fn panel(a: &mut App, ui: &mut Ui) {
     let (machine, clip, allowed) = (x.machine.clone(), x.clip.clone(), x.clip_ok);
     if let (Some(b), Some(s)) = (bar, clip) { clipboard_bar(a, ui, b, id, &machine, s, allowed); }
     if let Some(s) = pasted {
-        let n = s.trim_end().lines().count();
-        let shown: String = s.chars().take(1500).collect();
-        a.consent(format!("Paste {n} lines?"), format!("The program in “{name}” treats each line as if you had typed it and pressed Enter:\n\n{shown}{}", if shown.len() < s.len() { "…" } else { "" }), "Paste", move |a| {
-            if let Some(t) = a.all_terms().find(|t| t.id == id).and_then(|t| t.term.as_ref()) { t.write(s.replace("\r\n", "\r").replace('\n', "\r")); }
-        });
+        let n = s.trim_end().split('\r').count();
+        let shown: String = s.replace('\r', "\n").chars().take(1500).collect();
+        let (title, what) = if n == 1 { ("Paste and run this line?".to_owned(), "It ends with a line break, which") } else { (format!("Paste {n} lines?"), "Each line") };
+        let write = move |a: &mut App, s: String| if a.all_terms_mut().find(|t| t.id == id).and_then(|t| { t.focus = true; t.term.as_ref() }).is_some_and(|t| !t.write(s)) { a.error("The program in this terminal does not read what it is sent, so nothing more was pasted."); };
+        let whole = s.clone();
+        let mut buttons: Vec<crate::dialogs::Button> = vec![("Paste".into(), Box::new(move |a: &mut App| write(a, whole)))];
+        if n == 1 { buttons.push(("Paste Without Line Break".into(), Box::new(move |a: &mut App| write(a, s.trim_end().to_owned())))); }
+        a.dialogs.push(crate::dialogs::Dialog::Consent { title, text: format!("{what} is treated by the program in “{name}” as if you had typed it and pressed Enter:\n\n{shown}{}", if shown.len() < 1500 { "" } else { "…" }), buttons });
     }
 }
 
@@ -475,15 +484,17 @@ fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mu
     ask
 }
 
-/// Handles a key or text; returns text to be pasted only once the user agrees.
+/// Handles a key or text; returns what is to be sent only once the user agrees,
+/// since the program would act on it.
 fn input(ui: &Ui, term: &Terminal, e: Event, mode: TermMode) -> Option<String> {
     let send = |s: &[u8]| { let mut l = term.term.lock(); l.scroll_display(Scroll::Bottom); l.selection = None; drop(l); term.write(s); };
     let paste = |s: String| {
         // Control characters are never meant, and could end the bracketed paste early.
         let s: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).collect();
         let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
-        if !bracketed && s.trim_end().contains(['\n', '\r']) { return Some(s); }
+        // From here on this is what is sent. A line break at the end counts too.
         let s = s.replace("\r\n", "\r").replace('\n', "\r");
+        if !bracketed && s.contains('\r') { return Some(s); }
         if bracketed { send(format!("\x1b[200~{s}\x1b[201~").as_bytes()) } else { send(s.as_bytes()) }
         None
     };

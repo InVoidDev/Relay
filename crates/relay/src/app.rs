@@ -587,12 +587,25 @@ impl App {
         self.global.trust.push(Trust { kind: kind.into(), place, what });
         self.save_global();
     }
-    pub fn trusts_any(&self) -> bool { !self.global.trust.is_empty() }
+    /// Whether an earlier consent for this place covers something else now.
+    pub fn trusted_before(&self, kind: &str, place: &Location) -> bool { self.global.trust.iter().any(|t| t.kind == kind && t.place == *place) }
+    pub fn trusts_any(&self) -> bool { !self.global.trust.is_empty() || self.all_terms().any(|t| t.trusted()) || self.latex.trusts_any() }
     pub fn trust_nothing(&mut self) {
         self.global.trust.clear();
         self.save_global();
         // What is open goes by the new state too.
         self.previews.web.clear();
+        for t in self.all_terms_mut() { t.distrust(); }
+        self.latex.distrust(None);
+    }
+    /// The same for one machine, whose place another may have taken.
+    pub fn distrust(&mut self, m: &MachineId) {
+        self.global.trust.retain(|t| t.place.machine != *m);
+        self.save_global();
+        for t in self.all_terms_mut().filter(|t| t.machine == *m) { t.distrust(); }
+        self.latex.distrust(Some(m));
+        let gone: Vec<u64> = self.all_tabs().filter(|t| t.doc().and_then(|d| self.docs.get(&d)?.d.location.as_ref()).is_some_and(|l| l.machine == *m)).map(|t| t.id).collect();
+        for t in gone { self.previews.web.remove(&t); }
     }
     pub fn recent(&self) -> &[Location] { &self.global.recent }
 

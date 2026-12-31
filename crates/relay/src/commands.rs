@@ -23,7 +23,7 @@ pub fn run(a: &mut App, c: Cmd) {
         CloseTab => { let (p, i) = (a.pane, a.panes[a.pane].active); a.close_tab(p, i) }
         ReopenTab => crate::app::reopen_closed(a),
         RevertFile => if let Some(d) = a.doc_mut() {
-            let t = d.d.base_text.clone();
+            let t = d.d.base_text.to_string();
             d.d.buffer.set_text(&t);
             let r = d.d.buffer.revision();
             d.d.buffer.mark_saved(r);
@@ -271,20 +271,26 @@ fn repo(a: &App) -> Option<(MachineId, String)> {
 }
 fn git_run(a: &mut App, args: Vec<String>) {
     let Some((m, dir)) = repo(a) else { return a.note("Not in a Git repository") };
-    let l = Location::new(m.clone(), dir.clone());
+    git_at(a, Location::new(m, dir), args);
+}
+fn git_at(a: &mut App, l: Location, args: Vec<String>) {
     if a.deny_read_only(&l) { return; }
-    // What the repository would run is shown once, and again if there is more.
-    let mm = a.engine.machine(&m);
-    let d = dir.clone();
+    // What the repository would run is shown once, and again if any of it is
+    // new or has another content.
+    let (mm, d) = (a.engine.machine(&l.machine), l.path.clone());
     a.task(async move { git::programs(&*mm, &d).await }, move |a, r| {
         let (root, programs) = match r { Ok(r) => r, Err(e) => return a.error(format!("Git: {e}")) };
-        let place = Location::new(m, root);
-        if programs.is_empty() || a.trusts("git", &place, &programs) { return git_now(a, l, args); }
+        let place = Location::new(l.machine.clone(), root);
+        let ids: Vec<String> = programs.iter().map(|p| p.id.clone()).collect();
+        if programs.is_empty() || a.trusts("git", &place, &ids) { return git_now(a, l, args); }
         let most = 12;
-        let mut list = programs.iter().take(most).map(|p| format!("•  {}", p.chars().take(100).collect::<String>())).collect::<Vec<_>>().join("\n");
-        if programs.len() > most { list.push_str(&format!("\n•  and {} more", programs.len() - most)); }
-        let text = format!("{}\n\nThis repository brings its own programs, which “git {}” can run with your rights:\n\n{list}\n\nThat is normal for a repository you have set up yourself. If you got the folder from someone else, look at them first.", a.describe(&place), args[0]);
-        a.consent("Trust this repository?", text, "Trust and Continue", move |a| { a.trust("git", place, programs); git_now(a, l, args); });
+        let new: Vec<&git::Program> = programs.iter().filter(|p| !a.trusts("git", &place, std::slice::from_ref(&p.id))).collect();
+        let mut list = new.iter().take(most).map(|p| format!("•  {}", p.name.chars().take(100).collect::<String>())).collect::<Vec<_>>().join("\n");
+        if new.len() > most { list.push_str(&format!("\n•  and {} more", new.len() - most)); }
+        let what = if a.trusted_before("git", &place) { "Some of the programs that this repository brings are new, or not what they were when you agreed to them." } else { "This repository brings its own programs." };
+        let text = format!("{}\n\n{what} “git {}” can run them with your rights:\n\n{list}\n\nThat is normal for a repository you have set up yourself. If you got the folder from someone else, look at them first.", a.describe(&place), args[0]);
+        // They are looked at once more, as they may change while this is read.
+        a.consent("Trust this repository?", text, "Trust and Continue", move |a| { a.trust("git", place, ids); git_at(a, l, args); });
     });
 }
 fn git_now(a: &mut App, l: Location, args: Vec<String>) {
