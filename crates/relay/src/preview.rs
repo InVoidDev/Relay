@@ -47,13 +47,14 @@ impl Previews {
     pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.web.retain(|k, w| { w.pace(); tabs.contains(k) }); crate::web_view::rest_old(&mut self.web); self.svg.retain(|k, _| tabs.contains(k)); }
 }
 
-/// The engine for Markdown runs in a process of its own, which is this program.
+/// The engines for Markdown and PDF run in processes of their own, which are this program.
 pub const ENGINE: &str = "--preview-engine";
-fn engine() -> relay_preview::Place {
+fn engine() -> relay_preview::Place { place(&[]) }
+pub fn place(more: &[&str]) -> relay_preview::Place {
     if cfg!(test) { return relay_preview::Place::Thread; }
     // Works even after an update has replaced the file.
     let program = if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { std::env::current_exe().unwrap_or_else(|_| "relay".into()) };
-    relay_preview::Place::Process(program, vec![ENGINE.into()])
+    relay_preview::Place::Process(program, std::iter::once(&ENGINE).chain(more).map(|a| a.to_string()).collect())
 }
 
 /// Reads files of the document's own machine, inside its folder only.

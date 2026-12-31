@@ -3,7 +3,8 @@
 //! Documents can nest so deeply that the engine runs out of stack, which ends
 //! the whole process, or keep it busy without end. Neither may take the editor
 //! and unsaved work along. Both sides exchange frames over the standard
-//! streams: a length, a tag and the content.
+//! streams: a length, a tag and the content. PDF documents do the same, each in
+//! another process; see `pdf.rs`.
 
 use crate::{Event, Fetch, Msg, Reply, Size, Style, run};
 use std::collections::HashMap;
@@ -19,29 +20,30 @@ const PATIENCE: Duration = Duration::from_secs(12);
 /// More than any picture of a window needs.
 const MAX_FRAME: usize = 300 << 20;
 
-fn write(w: &mut impl Write, tag: u8, parts: &[&[u8]]) -> std::io::Result<()> {
+pub(crate) fn write(w: &mut impl Write, tag: u8, parts: &[&[u8]]) -> std::io::Result<()> {
     let n: usize = parts.iter().map(|p| p.len()).sum();
     w.write_all(&(n as u32).to_le_bytes())?;
     w.write_all(&[tag])?;
     for p in parts { w.write_all(p)?; }
     w.flush()
 }
-fn read(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
+/// `most` is the largest frame taken.
+pub(crate) fn read(r: &mut impl Read, most: usize) -> Option<(u8, Vec<u8>)> {
     let mut h = [0; 5];
     r.read_exact(&mut h).ok()?;
     let n = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
-    if n > MAX_FRAME { return None; }
+    if n > most { return None; }
     let mut v = Vec::new();
     (r.take(n as u64).read_to_end(&mut v).ok()? == n).then_some((h[4], v))
 }
-fn number(b: &[u8]) -> Option<(u64, &[u8])> { let (n, rest) = b.split_at_checked(8)?; Some((u64::from_le_bytes(n.try_into().ok()?), rest)) }
-fn floats<const N: usize>(b: &[u8]) -> Option<([f32; N], &[u8])> {
+pub(crate) fn number(b: &[u8]) -> Option<(u64, &[u8])> { let (n, rest) = b.split_at_checked(8)?; Some((u64::from_le_bytes(n.try_into().ok()?), rest)) }
+pub(crate) fn floats<const N: usize>(b: &[u8]) -> Option<([f32; N], &[u8])> {
     let (head, rest) = b.split_at_checked(4 * N)?;
     let mut f = [0.0; N];
     for (f, c) in f.iter_mut().zip(head.as_chunks::<4>().0) { *f = f32::from_le_bytes(*c); }
     Some((f, rest))
 }
-fn bytes(f: &[f32]) -> Vec<u8> { f.iter().flat_map(|f| f.to_le_bytes()).collect() }
+pub(crate) fn bytes(f: &[f32]) -> Vec<u8> { f.iter().flat_map(|f| f.to_le_bytes()).collect() }
 
 fn send(w: &mut impl Write, m: &Msg) -> std::io::Result<()> {
     match m {
@@ -75,7 +77,6 @@ fn received(tag: u8, b: &[u8]) -> Option<Msg> {
 
 /// The engine's side. Returns when the other one is gone.
 pub fn serve() {
-    #[cfg(unix)]
     limit();
     let out = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
     let waiting = Arc::new(Mutex::new(HashMap::<u64, Reply>::new()));
@@ -98,7 +99,7 @@ pub fn serve() {
     let done = move |n: u64| { let _ = write(&mut *p.lock().unwrap(), b'A', &[&n.to_le_bytes()]); };
     std::thread::Builder::new().name("engine".into()).stack_size(16 << 20).spawn(move || run(rx, wake, fetch, emit, done)).expect("cannot start a thread");
     let mut input = BufReader::new(std::io::stdin());
-    while let Some((tag, b)) = read(&mut input) {
+    while let Some((tag, b)) = read(&mut input, MAX_FRAME) {
         if tag == b'f' {
             let Some((n, b)) = number(&b) else { return };
             let reply = waiting.lock().unwrap().remove(&n);
@@ -109,18 +110,64 @@ pub fn serve() {
 
 /// Bounds the memory a document can use, and leaves no copies of it behind
 /// should the process fail.
-#[cfg(unix)]
-fn limit() {
+pub(crate) fn limit() {
+    #[cfg(unix)]
+    {
     let set = |what, n| unsafe { libc::setrlimit(what, &libc::rlimit { rlim_cur: n, rlim_max: n }); };
     set(libc::RLIMIT_CORE, 0);
     #[cfg(target_os = "linux")]
-    set(libc::RLIMIT_AS, 4 << 30);
+    set(libc::RLIMIT_AS, MEMORY as u64);
+    }
+    #[cfg(windows)]
+    // SAFETY: plain calls with a structure of the size that is given.
+    unsafe {
+        use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        l.BasicLimitInformation.ActiveProcessLimit = 1;
+        l.ProcessMemoryLimit = MEMORY;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const l).cast(), size_of_val(&l) as u32);
+        AssignProcessToJobObject(job, GetCurrentProcess());
+    }
 }
+#[cfg(target_pointer_width = "64")]
+const MEMORY: usize = 4 << 30;
+
+/// Where the system sets no limit to its memory, whether a process uses too much.
+#[cfg(target_os = "macos")]
+fn swollen(pid: u32) -> bool {
+    // SAFETY: the structure has the size that is given.
+    unsafe {
+        let mut i: libc::proc_taskinfo = std::mem::zeroed();
+        let n = size_of::<libc::proc_taskinfo>() as i32;
+        libc::proc_pidinfo(pid as i32, libc::PROC_PIDTASKINFO, 0, (&raw mut i).cast(), n) == n && i.pti_resident_size > MEMORY as u64
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn swollen(_: u32) -> bool { false }
+
+/// A process of the engine. Dropping it ends the process.
+pub(crate) struct Engine(Child);
+impl Engine {
+    /// Starts it, with its standard input and output.
+    pub(crate) fn start(program: &std::path::Path, args: &[String]) -> std::io::Result<(Self, ChildStdin, std::process::ChildStdout)> {
+        let mut c = Command::new(program);
+        c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)]
+        // No console window.
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+        let mut child = c.spawn()?;
+        let (i, o) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        Ok((Self(child), i, o))
+    }
+    pub(crate) fn swollen(&self) -> bool { swollen(self.0.id()) }
+}
+impl Drop for Engine { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
 
 pub struct Host { program: PathBuf, args: Vec<String>, fetch: Fetch, emit: Arc<dyn Fn(Event) + Send + Sync> }
 
-struct Running { child: Child, input: Arc<Mutex<BufWriter<ChildStdin>>>, answered: Arc<AtomicU64>, asked: u64, since: Instant }
-impl Drop for Running { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+struct Running { child: Engine, input: Arc<Mutex<BufWriter<ChildStdin>>>, answered: Arc<AtomicU64>, asked: u64, since: Instant }
 
 impl Host {
     pub fn new(program: PathBuf, args: Vec<String>, fetch: Fetch, emit: Arc<dyn Fn(Event) + Send + Sync>) -> Self { Self { program, args, fetch, emit } }
@@ -139,6 +186,7 @@ impl Host {
                 if now.as_ref().is_some_and(|x| x.0 == n) { now = None; (self.emit)(Event::Failed("This document is too complex to be displayed.".into())); }
             }
             if now.as_ref().is_some_and(|(_, r)| r.waits() && r.since.elapsed() > PATIENCE) { now = None; (self.emit)(Event::Failed("Displaying this document took too long.".into())); }
+            if now.as_ref().is_some_and(|(_, r)| r.waits() && r.child.swollen()) { now = None; (self.emit)(Event::Failed("This document is too complex to be displayed.".into())); }
             let Some(first) = first else { continue };
             // As in the engine itself: of queued loads only the newest counts.
             let mut all: Vec<Msg> = std::iter::once(first).chain(rx.try_iter()).collect();
@@ -167,19 +215,14 @@ impl Host {
     }
 
     fn start(&self, n: u64, gone: mpsc::Sender<u64>) -> std::io::Result<Running> {
-        let mut c = Command::new(&self.program);
-        c.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        #[cfg(windows)]
-        // No console window.
-        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
-        let mut child = c.spawn()?;
-        let input = Arc::new(Mutex::new(BufWriter::new(child.stdin.take().unwrap())));
-        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (child, input, out) = Engine::start(&self.program, &self.args)?;
+        let input = Arc::new(Mutex::new(BufWriter::new(input)));
+        let mut out = BufReader::new(out);
         let answered = Arc::<AtomicU64>::default();
         let r = Running { child, input: input.clone(), answered: answered.clone(), asked: 0, since: Instant::now() };
         let (fetch, emit) = (self.fetch.clone(), self.emit.clone());
         std::thread::Builder::new().name("preview reader".into()).spawn(move || {
-            while let Some((tag, b)) = read(&mut out) {
+            while let Some((tag, b)) = read(&mut out, MAX_FRAME) {
                 let understood = (|| {
                     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
                     match tag {

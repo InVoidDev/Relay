@@ -8,8 +8,16 @@ use std::time::{Duration, Instant};
 
 struct Web { page: Page, rx: mpsc::Receiver<Event>, asked: Arc<Mutex<Vec<String>>>, frame: Option<(u32, u32, Vec<u8>)>, scale: f32 }
 
+/// Whether there is a browser. Where one is meant to be, there must be.
+fn browser() -> bool {
+    let ok = !find("").is_empty();
+    assert!(ok || !std::env::var("RELAY_REQUIRE").unwrap_or_default().split(',').any(|w| w == "browser"), "no browser");
+    if !ok { eprintln!("SKIPPED: no Chromium-family browser"); }
+    ok
+}
+
 fn open(files: &[(&str, &str)], html: &str, scale: f32) -> Option<Web> {
-    if find("").is_empty() { eprintln!("skipped: no Chromium-family browser"); return None; }
+    if !browser() { return None; }
     let files: HashMap<String, String> = files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let (a, (tx, rx)) = (asked.clone(), mpsc::channel());
@@ -49,6 +57,9 @@ impl Web {
     }
 }
 
+/// A browser takes no input for a page it has only just painted.
+fn settle() { std::thread::sleep(Duration::from_millis(300)); }
+
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
@@ -68,6 +79,7 @@ fn scripts_run_and_answer_the_user() {
         w.colour(50.0, 25.0, RED);
         assert_eq!(w.frame.as_ref().map(|f| (f.0, f.1)), Some(((400.0 * scale) as u32, (300.0 * scale) as u32)), "every pixel of the display is used");
         w.colour(50.0, 175.0, WHITE);
+        settle();
         w.click(50.0, 25.0);
         w.colour(50.0, 25.0, GREEN);
         w.click(50.0, 75.0);
@@ -76,6 +88,7 @@ fn scripts_run_and_answer_the_user() {
         w.page.load(PAGE.replace("#0f0", "#00f"), "/srv/site", "/srv/site/pages/index.html");
         w.colour(50.0, 175.0, WHITE);
         w.colour(50.0, 125.0, BLUE);
+        settle();
         w.click(50.0, 25.0);
         w.colour(50.0, 25.0, BLUE);
     }
@@ -185,7 +198,7 @@ fn hidden_pages_can_give_their_memory_back() {
 /// a page that has just asked for a file.
 #[test]
 fn the_last_picture_is_never_missing() {
-    if find("").is_empty() { return; }
+    if !browser() { return; }
     let lost: Vec<u64> = std::thread::scope(|s| {
         let all: Vec<_> = (0..4).map(|n| s.spawn(move || (0..5).filter_map(|i| {
             let wait = (n * 5 + i) * 6;
@@ -286,7 +299,7 @@ fn helper_shows_a_page() {
 #[test]
 fn nothing_remains_when_the_program_is_killed() {
     use std::io::BufRead;
-    if find("").is_empty() { return; }
+    if !browser() { return; }
     let tmp = tempfile::tempdir().unwrap();
     let mut c = std::process::Command::new(std::env::current_exe().unwrap()).args(["helper_shows_a_page", "--ignored", "--nocapture"]).env("TMPDIR", tmp.path()).stdout(std::process::Stdio::piped()).spawn().unwrap();
     let out = std::io::BufReader::new(c.stdout.take().unwrap());

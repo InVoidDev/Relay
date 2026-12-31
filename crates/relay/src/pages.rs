@@ -58,7 +58,7 @@ pub struct Layout { scale: f32, fitted: f32, tops: Vec<f32>, widest: f32, body: 
 impl PageView {
     pub fn new(emit: impl Fn(PdfEvent) + Send + 'static, base: Fit) -> Self {
         Self {
-            pages: Pages::new(emit), version: 0, shown: 0, sizes: vec![], drawn: HashMap::new(), asked: (0, vec![]), base, zoom: Zoom::Fit(base), scale: 0.0, offset: Vec2::ZERO, jump: None,
+            pages: Pages::new(crate::preview::place(&["pdf"]), emit), version: 0, shown: 0, sizes: vec![], drawn: HashMap::new(), asked: (0, vec![]), base, zoom: Zoom::Fit(base), scale: 0.0, offset: Vec2::ZERO, jump: None,
             text: BTreeMap::new(), text_asked: HashSet::new(), selected: None, search: None, page: None, error: None, loading: false,
         }
     }

@@ -70,7 +70,10 @@ impl eframe::App for Window {
 fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     // Relay starts itself for this; see `preview.rs`.
-    if std::env::args_os().nth(1).is_some_and(|a| a == preview::ENGINE) { relay_preview::serve(); return Ok(()); }
+    if std::env::args_os().nth(1).is_some_and(|a| a == preview::ENGINE) {
+        if std::env::args_os().nth(2).is_some_and(|a| a == "pdf") { relay_preview::pdf::serve(); } else { relay_preview::serve(); }
+        return Ok(());
+    }
     env_logger::Builder::from_env(env_logger::Env::new().filter_or("RELAY_LOG", "warn,relay=warn")).format_timestamp_millis().init();
     let mut open = Vec::new();
     for a in std::env::args_os().skip(1) {
