@@ -15,11 +15,19 @@ use relay_core::{Location, MachineId};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-fn frame(a: &mut App) {
+fn frame(a: &mut App) { input(a, vec![]); }
+/// One frame in which these things happen.
+fn input(a: &mut App, events: Vec<egui::Event>) {
     let ctx = a.ctx.clone();
     let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
     a.logic();
-    ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| ui::show(a, ui)).textures_delta.clear();
+    ctx.run_ui(egui::RawInput { screen_rect: Some(size), time: Some(START.elapsed().as_secs_f64()), events, ..Default::default() }, |ui| ui::show(a, ui)).textures_delta.clear();
+    for c in std::mem::take(&mut a.deferred) { commands::run(a, c); }
+}
+static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+fn press(a: &mut App, key: egui::Key) {
+    let e = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    input(a, vec![e(true), e(false)]);
 }
 fn until(a: &mut App, what: &str, f: impl Fn(&App) -> bool) {
     let t = Instant::now();
@@ -299,6 +307,39 @@ fn a_restored_remote_preview_waits_for_its_content() {
     assert_eq!(a.previews.height(tab), None);
     a.join(&id);
     until(&mut a, "the preview", |a| a.previews.height(tab).is_some_and(|h| h >= 3000.0));
+}
+
+#[test]
+fn lists_open_at_the_top() {
+    use egui::{Event, Key};
+    let d = tempfile::tempdir().unwrap();
+    let files = d.path().join("files");
+    std::fs::create_dir(&files).unwrap();
+    for i in 0..60 { std::fs::write(files.join(format!("file{i:02}.txt")), "").unwrap(); }
+    let mut a = start(d.path());
+    let root = Location::local(files.to_str().unwrap());
+    a.add_root(root.clone());
+    for c in [Cmd::QuickOpen, Cmd::CommandPalette] {
+        commands::run(&mut a, c);
+        until(&mut a, "the list", |a| a.palette.as_ref().is_some_and(|p| p.count() >= 60));
+        let offset = |a: &App| a.palette.as_ref().unwrap().offset;
+        assert_eq!(offset(&a), 0.0);
+        for _ in 0..40 { press(&mut a, Key::ArrowDown); }
+        assert!(offset(&a) > 300.0);
+        // A new query starts at its best match.
+        frame(&mut a);
+        input(&mut a, vec![Event::Text("f".into())]);
+        until(&mut a, "the query", |a| a.palette.as_ref().unwrap().query() == "f");
+        assert_eq!(offset(&a), 0.0);
+        for _ in 0..40 { press(&mut a, Key::ArrowDown); }
+        assert!(offset(&a) > 0.0);
+        press(&mut a, Key::Escape);
+        assert!(a.palette.is_none());
+        commands::run(&mut a, c);
+        for _ in 0..3 { frame(&mut a); }
+        assert_eq!(offset(&a), 0.0, "{c:?} opens at the top again");
+        press(&mut a, Key::Escape);
+    }
 }
 
 impl App {

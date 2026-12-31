@@ -26,17 +26,21 @@ pub struct Palette {
     labels: Vec<String>,
     shown: Vec<usize>,
     built: bool,
+    /// The list changed under an unchanged query.
+    rebuilt: bool,
     /// Query for which `shown` was computed.
     filtered: Option<String>,
     index_gen: usize,
     /// Entry selected at first.
     start: usize,
+    /// How far the results are scrolled.
+    pub offset: f32,
 }
 
 impl Palette {
     pub fn new(mode: Mode) -> Self {
         let hint = match mode { Mode::Files => "Open file by name", Mode::Commands => "Run a command", Mode::Line => "Line number", Mode::Symbols => "Go to symbol", Mode::List => "", Mode::Themes => "Choose a theme; the arrow keys try them" };
-        Self { mode, hint: hint.into(), query: String::new(), sel: 0, entries: vec![], files: vec![], labels: vec![], shown: vec![], built: false, filtered: None, index_gen: 0, start: 0 }
+        Self { mode, hint: hint.into(), query: String::new(), sel: 0, entries: vec![], files: vec![], labels: vec![], shown: vec![], built: false, rebuilt: false, filtered: None, index_gen: 0, start: 0, offset: 0.0 }
     }
     /// Themes, shown while they are being selected.
     pub fn themes(entries: Vec<Entry>, current: usize) -> Self {
@@ -46,6 +50,9 @@ impl Palette {
         Self { hint: hint.into(), labels: entries.iter().map(|e| e.label.clone()).collect(), entries, built: true, ..Self::new(Mode::List) }
     }
 }
+
+#[cfg(test)]
+impl Palette { pub fn count(&self) -> usize { self.shown.len() } pub fn query(&self) -> &str { &self.query } }
 
 /// Refreshes the file lists of all reachable roots.
 pub fn index(a: &mut App) {
@@ -93,8 +100,8 @@ fn build(a: &App, p: &mut Palette) {
         }
         Mode::Line | Mode::List | Mode::Themes => {}
     }
+    p.rebuilt = p.built;
     p.built = true;
-    p.filtered = None;
 }
 
 fn rel(a: &App, l: &Location) -> String {
@@ -126,10 +133,11 @@ pub fn show(a: &mut App) {
                 if let Some(m) = m { p = Palette { query: p.query[1..].into(), ..Palette::new(m) }; build(a, &mut p); }
             }
             if p.mode == Mode::Line { return; }
-            if p.filtered.as_ref() != Some(&p.query) {
+            let typed = p.filtered.as_ref() != Some(&p.query);
+            if typed || std::mem::take(&mut p.rebuilt) {
                 p.shown = search::fuzzy(&p.query, &p.labels, 200, p.mode == Mode::Files);
                 // The current theme stays selected until something is typed.
-                p.sel = if p.filtered.is_none() && p.query.is_empty() { p.start } else { 0 };
+                p.sel = if !typed { p.sel.min(p.shown.len().saturating_sub(1)) } else if p.filtered.is_none() && p.query.is_empty() { p.start } else { 0 };
                 p.filtered = Some(p.query.clone());
             }
             let n = p.shown.len();
@@ -142,8 +150,9 @@ pub fn show(a: &mut App) {
             let mut sa = egui::ScrollArea::vertical().max_height(rh * max as f32)
                 // Not the height of whatever list was open before.
                 .min_scrolled_height(rh * n.min(max) as f32).auto_shrink([false, true]);
-            if down || up { sa = sa.vertical_scroll_offset((p.sel as f32 - max as f32 / 2.0).max(0.0) * rh); }
-            sa.show_rows(ui, rh, n, |ui, rows| for i in rows {
+            // The area remembers its position from the last time any list was open.
+            if down || up || typed { sa = sa.vertical_scroll_offset((p.sel as f32 - max as f32 / 2.0).max(0.0) * rh); }
+            let out = sa.show_rows(ui, rh, n, |ui, rows| for i in rows {
                 let k = p.shown[i];
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), rh), Sense::click());
                 if i == p.sel { ui.painter().rect_filled(rect, 3.0, t.selection); } else if resp.hovered() { ui.painter().rect_filled(rect, 3.0, t.hover); }
@@ -165,6 +174,7 @@ pub fn show(a: &mut App) {
                 }
                 if resp.clicked() { pick = Some(i); }
             });
+            p.offset = out.state.clamped_offset().y;
         })
     }).response;
     if p.mode == Mode::Themes && let Some(x) = p.shown.get(p.sel).map(|k| p.labels[*k].clone()) && x != a.theme.name { a.show_theme(Some(&x)); ctx.request_repaint(); }
