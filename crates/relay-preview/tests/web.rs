@@ -127,9 +127,12 @@ fn typing_lists_and_scrolling() {
 #[test]
 fn pages_cannot_reach_out() {
     let hits = Arc::new(Mutex::new(Vec::<String>::new()));
-    let tcp = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    let port = tcp.local_addr().unwrap().port();
-    let udp = std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
+    // A port that is free for one may be taken for the other.
+    let (tcp, port, udp) = (0..100).find_map(|_| {
+        let tcp = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        Some((tcp, port, std::net::UdpSocket::bind(("0.0.0.0", port)).ok()?))
+    }).unwrap();
     let (h, h2) = (hits.clone(), hits.clone());
     std::thread::spawn(move || for c in tcp.incoming() { h.lock().unwrap().push(format!("tcp {:?}", c.map(|c| c.peer_addr()))); });
     std::thread::spawn(move || { let mut b = [0; 2000]; while let Ok(n) = udp.recv_from(&mut b) { h2.lock().unwrap().push(format!("udp {n:?}")); } });
