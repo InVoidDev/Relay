@@ -14,6 +14,7 @@ mod instance;
 mod keys;
 mod merge_view;
 mod palette;
+mod panes;
 mod preview;
 mod servers;
 mod settings_ui;

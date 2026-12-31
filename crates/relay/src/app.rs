@@ -13,6 +13,7 @@ use relay_core::document::{Document, Outcome, Reconcile, SaveJob};
 use relay_core::engine::{Engine, Event};
 use relay_core::git::{FileStatus, GutterHunk, RepoStatus};
 use relay_core::highlight::{self, LineSpans};
+use relay_core::layout::{Area, Split};
 use relay_core::monitor::Metrics;
 use relay_core::persist::{self, Dirs};
 use relay_core::recovery::{History, Recovery};
@@ -125,7 +126,9 @@ pub struct App {
     last_activity: Instant,
     quitting: bool,
     pub font: String,
-    pub pane_weights: Vec<f32>,
+    /// How `panes` divide `pane_area`.
+    pub split: Split,
+    pub pane_area: Area,
     pub hunk_popup: Option<(DocId, usize, egui::Pos2)>,
     /// Commands chosen while the interface was being drawn.
     pub deferred: Vec<Cmd>,
@@ -159,7 +162,7 @@ impl App {
             terms: vec![], term_active: 0, term_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
-            last_activity: now, quitting: false, font: String::new(), pane_weights: vec![], hunk_popup: None, deferred: vec![], frame_start: now,
+            last_activity: now, quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, deferred: vec![], frame_start: now,
         };
         a.apply_settings();
         for w in w1.into_iter().chain(w2) { a.error(w); }
@@ -720,10 +723,7 @@ impl App {
             }
             let _ = self.highlighter.send(highlight::Msg::Forget(id));
         }
-        if self.panes[p].tabs.is_empty() && self.panes.len() > 1 {
-            self.panes.remove(p);
-            self.pane = self.pane.min(self.panes.len() - 1);
-        }
+        if self.panes[p].tabs.is_empty() { self.remove_pane(p); }
         self.on_tab_shown();
     }
 
@@ -739,7 +739,7 @@ impl App {
             }).collect();
             PaneState { active: keep.iter().position(|k| k.0 >= p.active).unwrap_or(keep.len().saturating_sub(1)), tabs: keep.into_iter().map(|k| k.1).collect() }
         }).collect();
-        self.ws.layout.active_pane = self.pane;
+        (self.ws.layout.active_pane, self.ws.layout.split) = (self.pane, Some(self.split.clone()));
     }
     fn save_session(&mut self) {
         self.session_at = Instant::now();
@@ -789,9 +789,11 @@ impl App {
             }
             self.panes[pi].active = p.active.min(self.panes[pi].tabs.len().saturating_sub(1));
         }
-        if self.panes.len() > 1 { self.panes.retain(|p| !p.tabs.is_empty()); }
         if self.panes.is_empty() { self.panes.push(Pane::default()); }
+        self.split = layout.arrangement();
         self.pane = layout.active_pane.min(self.panes.len() - 1);
+        // Panes stay where they were; only without a session to restore are they pointless.
+        if !restore { for i in (0..self.panes.len()).rev() { if self.panes[i].tabs.is_empty() { self.remove_pane(i); } } }
         if startup {
             // Unsaved work that no workspace refers to must still come back.
             for (id, _) in self.store.list() {
@@ -1096,23 +1098,54 @@ fn tidy(b: &mut relay_core::buffer::Buffer, trim: bool, eof: bool) {
 /// Dispatches keyboard shortcuts before any widget sees them.
 pub fn shortcuts(a: &mut App) {
     if a.dialogs.iter().any(|d| d.is_modal()) { return; }
-    let terminal = a.term_focus;
-    let mut run = Vec::new();
-    let map = &a.keymap;
-    a.ctx.input_mut(|i| i.events.retain(|e| {
-        let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e else { return true };
+    let (map, terminal) = (&a.keymap, a.term_focus);
+    let run = a.ctx.input_mut(|i| take_shortcuts(&mut i.events, map, terminal));
+    for c in run { crate::commands::run(a, c); }
+}
+
+/// Removes shortcuts from the events and returns their commands.
+fn take_shortcuts(events: &mut Vec<egui::Event>, map: &Keymap, terminal: bool) -> Vec<Cmd> {
+    let (mut run, mut eaten) = (Vec::new(), false);
+    events.retain(|e| {
+        let (key, physical_key, modifiers) = match e {
+            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => (key, physical_key, modifiers),
+            // Alt+Shift+2 also arrives as the text it would type.
+            egui::Event::Text(_) => return !eaten,
+            _ => return true,
+        };
         let m = egui::Modifiers { mac_cmd: modifiers.mac_cmd, command: modifiers.command, ..*modifiers };
         // Symbols move between layouts; letters are matched as typed only.
         let letter = key.name().len() == 1 && key.name().chars().all(|c| c.is_ascii_alphabetic());
         let c = map.get(m, *key).or_else(|| (!letter).then_some(*physical_key).flatten().and_then(|k| map.get(m, k)));
-        match c {
+        eaten = match c {
             // Shells need most control characters themselves.
-            Some(c) if terminal && !m.shift && !matches!(c, Cmd::ToggleTerminal | Cmd::NextTab | Cmd::PrevTab | Cmd::QuickOpen | Cmd::Settings) && !(cfg!(target_os = "macos")) => true,
-            Some(c) => { run.push(c); false }
-            None => true,
-        }
-    }));
-    for c in run { crate::commands::run(a, c); }
+            Some(c) if terminal && !m.shift && !matches!(c, Cmd::ToggleTerminal | Cmd::NextTab | Cmd::PrevTab | Cmd::QuickOpen | Cmd::Settings) && !(cfg!(target_os = "macos")) => false,
+            Some(c) => { run.push(c); true }
+            None => false,
+        };
+        !eaten
+    });
+    run
 }
 
 pub fn reopen_closed(a: &mut App) { if let Some(l) = a.closed.pop() { a.open(l); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    #[test]
+    fn shortcuts_do_not_also_type() {
+        let key = |key, physical, modifiers| Event::Key { key, physical_key: Some(physical), pressed: true, repeat: false, modifiers };
+        let map = Keymap::new(&BTreeMap::new()).0;
+        let alt = Modifiers::ALT | Modifiers::SHIFT;
+        // As sent by a US and by a French keyboard, followed by ordinary typing.
+        for (k, t) in [(Key::Num2, "@"), (Key::Num2, "2")] {
+            let mut e = vec![key(k, Key::Num2, alt), Event::Text(t.into()), key(Key::X, Key::X, Modifiers::NONE), Event::Text("x".into())];
+            assert_eq!(take_shortcuts(&mut e, &map, false), [Cmd::SplitRight]);
+            assert_eq!(e.len(), 2);
+            assert!(matches!(&e[1], Event::Text(t) if t == "x"));
+        }
+    }
+}

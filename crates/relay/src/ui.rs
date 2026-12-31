@@ -74,33 +74,35 @@ fn menu(a: &mut App, ui: &mut Ui) {
 
 fn panes(a: &mut App, ui: &mut Ui, area: Rect, t: &Theme) {
     let n = a.panes.len();
-    let rows = a.ws.layout.rows;
-    let w = &mut a.pane_weights;
-    if w.len() != n { *w = vec![1.0 / n as f32; n]; }
-    let len = if rows { area.height() } else { area.width() };
-    // Drag the edges between panes.
-    let mut at = 0.0;
-    for i in 0..n - 1 {
-        at += w[i] * len;
-        let r = if rows { Rect::from_min_size(area.min + vec2(0.0, at - 3.0), vec2(area.width(), 6.0)) } else { Rect::from_min_size(area.min + vec2(at - 3.0, 0.0), vec2(6.0, area.height())) };
-        let e = ui.interact(r, egui::Id::unique(("edge", i)), Sense::drag());
-        if e.hovered() || e.dragged() { ui.ctx().set_cursor_icon(if rows { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal }); }
-        let d = (if rows { e.drag_delta().y } else { e.drag_delta().x }) / len;
-        if d != 0.0 && w[i] + d > 0.1 && w[i + 1] - d > 0.1 { w[i] += d; w[i + 1] -= d; }
+    a.pane_area = crate::panes::area(area);
+    let (areas, edges) = a.split.place(a.pane_area);
+    ui.painter().rect_filled(area, 0.0, t.border);
+    if n > 1 && a.dialogs.is_empty() && a.palette.is_none() && let Some(p) = ui.input(|x| x.pointer.any_pressed().then(|| x.pointer.interact_pos()).flatten()) {
+        // The edges belong to no pane.
+        let on_edge = edges.iter().any(|e| edge_rect(e).contains(p));
+        if let Some(i) = areas.iter().position(|r| crate::panes::rect(*r).contains(p)).filter(|i| *i != a.pane && !on_edge) { a.pane = i; a.on_tab_shown(); }
     }
-    let weights = a.pane_weights.clone();
-    let mut from = 0.0;
-    for (i, w) in weights.iter().enumerate().take(n) {
-        if i >= a.panes.len() { break; }
-        let size = w * len;
-        let gap = if i + 1 < n { 1.0 } else { 0.0 };
-        let r = if rows { Rect::from_min_size(area.min + vec2(0.0, from), vec2(area.width(), size - gap)) } else { Rect::from_min_size(area.min + vec2(from, 0.0), vec2(size - gap, area.height())) };
-        from += size;
-        if n > 1 && ui.input(|x| x.pointer.any_pressed() && x.pointer.interact_pos().is_some_and(|p| r.contains(p))) && a.dialogs.is_empty() && a.palette.is_none() && a.pane != i { a.pane = i; a.on_tab_shown(); }
-        ui.painter().rect_filled(r.expand(1.0), 0.0, t.border);
+    for (i, r) in areas.iter().enumerate() {
+        let mut r = crate::panes::rect(*r);
+        // One pixel of border shows between panes.
+        if r.max.x < area.max.x - 0.5 { r.max.x -= 1.0; }
+        if r.max.y < area.max.y - 0.5 { r.max.y -= 1.0; }
         ui.scope_builder(UiBuilder::new().max_rect(r).id_salt(("pane", i)), |ui| { ui.set_clip_rect(r.intersect(ui.clip_rect())); pane(a, ui, i, r, t) });
+        // A tab or pane was closed: the areas computed above are out of date.
+        if a.panes.len() != n { ui.ctx().request_discard("panes changed"); return; }
+    }
+    for (i, e) in edges.iter().enumerate() {
+        let resp = ui.interact(edge_rect(e), egui::Id::unique(("edge", i)), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(if e.rows { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
+            ui.painter().rect_filled(edge_rect(e).shrink2(if e.rows { vec2(0.0, 2.0) } else { vec2(2.0, 0.0) }), 0.0, t.accent);
+        }
+        let d = if e.rows { resp.drag_delta().y } else { resp.drag_delta().x };
+        if d != 0.0 { a.split.drag(e, d, crate::panes::MIN); ui.ctx().request_repaint(); }
     }
 }
+
+fn edge_rect(e: &relay_core::layout::Edge) -> Rect { crate::panes::rect(e.at).expand2(if e.rows { vec2(0.0, 3.0) } else { vec2(3.0, 0.0) }) }
 
 fn pane(a: &mut App, ui: &mut Ui, i: usize, r: Rect, t: &Theme) {
     let bar = Rect::from_min_size(r.min, vec2(r.width(), TAB_H));
@@ -233,7 +235,8 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
     ui.painter().rect_filled(bar, 0.0, t.chrome);
     let active = a.panes[pane].active;
     let has_preview = a.panes[pane].tabs.get(active).and_then(|x| x.doc()).is_some_and(|d| a.docs.get(&d).is_some_and(|d| crate::preview::supported(&d.d)));
-    let buttons = if has_preview { 84.0 } else { 58.0 };
+    let many = a.panes.len() > 1;
+    let buttons = 58.0 + if has_preview { 26.0 } else { 0.0 } + if many { 24.0 } else { 0.0 };
     let strip = Rect::from_min_max(bar.min, pos2(bar.max.x - buttons, bar.max.y));
     // Equal names are told apart by machine and folder.
     let info: Vec<(u64, String, String, bool, String)> = a.panes[pane].tabs.iter().map(|x| match &x.kind {
@@ -282,7 +285,7 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
         else if resp.clicked() { act.push(Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); }
         resp.dnd_set_drag_payload(DragTab(inf.0));
         if resp.dnd_hover_payload::<DragTab>().is_some_and(|d| d.0 != inf.0) { p.vline(r.min.x + 1.0, r.y_range(), egui::Stroke::new(2.0, t.accent)); }
-        if let Some(d) = resp.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| move_tab(a, d.0, pane, i))); }
+        if let Some(d) = resp.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| a.move_tab(d.0, pane, i))); }
         let n = info.len();
         resp.context_menu(|ui| {
             let mut item = |l: &str, on: bool, f: Box<dyn FnOnce(&mut App)>| if ui.add_enabled(on, Button::new(l)).clicked() { act.push(f); ui.close(); };
@@ -298,7 +301,7 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
     let free = Rect::from_min_max(pos2(x.clamp(strip.min.x, strip.max.x), strip.min.y), strip.max);
     let f = ui.interact(free, ui.scope_id().with("free"), Sense::click());
     if f.double_clicked() { act.push(Box::new(move |a| { a.pane = pane; a.new_file() })); }
-    if let Some(d) = f.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| { let n = a.panes[pane].tabs.len(); move_tab(a, d.0, pane, n) })); }
+    if let Some(d) = f.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| { let n = a.panes[pane].tabs.len(); a.move_tab(d.0, pane, n) })); }
 
     ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_max(pos2(strip.max.x, bar.min.y), bar.max)).layout(Layout::left_to_right(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -313,21 +316,9 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
             let l = if inf.2.is_empty() { inf.1.clone() } else { format!("{} — {}", inf.1, inf.2) };
             if ui.selectable_label(i == active, l).clicked() { act.push(Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); ui.close(); }
         }));
+        if many && icons::button(ui, Icon::Close, t.muted, "Close pane; its tabs move to the pane beside it").clicked() { act.push(Box::new(move |a| a.close_pane(pane))); }
     });
     for f in act { f(a); }
-}
-
-fn move_tab(a: &mut App, id: u64, pane: usize, to: usize) {
-    let Some((p, i)) = a.panes.iter().enumerate().find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.id == id)?))) else { return };
-    let t = a.panes[p].tabs.remove(i);
-    a.panes[p].active = a.panes[p].active.min(a.panes[p].tabs.len().saturating_sub(1));
-    let n = a.panes[pane].tabs.len();
-    let at = to.min(n);
-    a.panes[pane].tabs.insert(at, t);
-    a.panes[pane].active = at;
-    a.pane = pane;
-    if a.panes[p].tabs.is_empty() && a.panes.len() > 1 { a.panes.remove(p); if a.pane > p { a.pane -= 1; } }
-    a.on_tab_shown();
 }
 
 // ---- status bar ---------------------------------------------------------

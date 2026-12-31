@@ -1,5 +1,6 @@
 //! Named workspaces spanning machines, and the session layout.
 
+use crate::layout::Split;
 use crate::machine::{Location, MachineId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -40,7 +41,10 @@ pub struct PaneState {
 pub struct Layout {
     pub panes: Vec<PaneState>,
     pub active_pane: usize,
-    /// Panes are stacked instead of side by side.
+    /// How the panes divide the window; checked by `arrangement`.
+    pub split: Option<Split>,
+    /// Read from files of versions without nested splits: panes are stacked.
+    #[serde(skip_serializing)]
     pub rows: bool,
     pub sidebar: bool,
     pub sidebar_width: f32,
@@ -54,9 +58,17 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            panes: vec![PaneState::default()], active_pane: 0, rows: false, sidebar: true, sidebar_width: 230.0,
+            panes: vec![PaneState::default()], active_pane: 0, split: None, rows: false, sidebar: true, sidebar_width: 230.0,
             terminal: false, terminal_height: 240.0, expanded: BTreeSet::new(), collapsed_machines: BTreeSet::new(),
         }
+    }
+}
+
+impl Layout {
+    /// The stored division, or an even one if it does not fit the panes.
+    pub fn arrangement(&self) -> Split {
+        let n = self.panes.len().max(1);
+        self.split.clone().filter(|s| s.is_valid(n)).unwrap_or_else(|| Split::even(n, self.rows))
     }
 }
 
@@ -172,5 +184,15 @@ mod tests {
         assert!(w.is_read_only(&f));
         assert!(!w.is_read_only(&Location::local("/srv/app/x")));
         assert_eq!(s.list(), [(w.id.clone(), "Hybrid".into())]);
+    }
+
+    #[test]
+    fn layouts_of_earlier_versions_still_load() {
+        let l: Layout = serde_json::from_str(r#"{"panes":[{"tabs":[],"active":0},{"tabs":[],"active":0}],"active_pane":1,"rows":true}"#).unwrap();
+        assert_eq!(l.arrangement(), Split::even(2, true));
+        let mut s = Split::default();
+        s.split(0, true, 1);
+        let l = Layout { split: Some(s.clone()), ..l };
+        assert_eq!(serde_json::from_str::<Layout>(&serde_json::to_string(&l).unwrap()).unwrap().arrangement(), s);
     }
 }

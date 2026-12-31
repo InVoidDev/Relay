@@ -373,7 +373,7 @@ fn item_menu(a: &App, ui: &mut Ui, at: &Location, dir: bool, root: bool, todo: &
     let rw = on && !a.read_only(at);
     let folder = if dir { at.clone() } else { at.parent().unwrap_or(at.clone()) };
     let k = || at.clone();
-    if !dir { let l = k(); item(ui, "Open", true, todo, move |a| a.open(l)); let l = k(); item(ui, "Open to the Side", true, todo, move |a| { if a.panes.len() < 2 { a.panes.push(Default::default()); } a.pane = (a.pane + 1) % a.panes.len(); a.open(l) }); ui.separator(); }
+    if !dir { let l = k(); item(ui, "Open", true, todo, move |a| a.open(l)); let l = k(); item(ui, "Open to the Side", true, todo, move |a| { a.go_to_side(); a.open(l) }); ui.separator(); }
     let f = folder.clone(); item(ui, "New File…", rw, todo, move |a| a.create(f, false));
     let f = folder.clone(); item(ui, "New Folder…", rw, todo, move |a| a.create(f, true));
     ui.separator();

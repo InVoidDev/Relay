@@ -1,6 +1,6 @@
 //! What each command does.
 
-use crate::app::{App, Pane, TabKind};
+use crate::app::{App, TabKind};
 use crate::dialogs::{Browse, Dialog, Purpose};
 use crate::editor;
 use crate::find::{FindBar, SearchTab};
@@ -100,33 +100,11 @@ pub fn run(a: &mut App, c: Cmd) {
                 else if let Some(t) = a.terms.get_mut(a.term_active) { t.focus = true; unfocus_editor(a); }
             } else { focus_editor(a); }
         }
-        SplitRight | SplitDown => {
-            a.ws.layout.rows = c == SplitDown;
-            if a.panes.len() < 4 {
-                let copy = a.doc_id().map(|d| (d, a.tab().map_or(0.0, |t| t.view.scroll.y)));
-                a.panes.insert(a.pane + 1, Pane::default());
-                a.pane += 1;
-                if let Some((d, y)) = copy { let mut t = a.new_tab(TabKind::Doc(d)); t.view.scroll.y = y; a.push_tab(t); }
-            }
-        }
-        SplitClose => {
-            let rest: Vec<_> = a.panes.drain(1..).flat_map(|p| p.tabs).collect();
-            for t in rest { if t.doc().is_none() || !a.panes[0].tabs.iter().any(|x| x.doc() == t.doc()) { a.panes[0].tabs.push(t); } }
-            a.pane = 0;
-            a.on_tab_shown();
-        }
-        FocusNextPane => { a.pane = (a.pane + 1) % a.panes.len(); focus_editor(a); a.on_tab_shown(); }
-        MoveToNextPane => {
-            if a.panes.len() == 1 { a.panes.push(Pane::default()); }
-            let p = a.pane;
-            if a.panes[p].tabs.is_empty() { return; }
-            let i = a.panes[p].active;
-            let t = a.panes[p].tabs.remove(i);
-            a.panes[p].active = i.saturating_sub(1);
-            a.pane = (p + 1) % a.panes.len();
-            a.push_tab(t);
-            if a.panes[p].tabs.is_empty() { a.panes.remove(p); a.pane = a.pane.min(a.panes.len() - 1); }
-        }
+        SplitRight | SplitDown => a.split_pane(c == SplitDown),
+        ClosePane => { let p = a.pane; a.close_pane(p) }
+        SplitClose => a.single_pane(),
+        FocusNextPane | FocusPrevPane => { a.pane = a.neighbour(c == FocusNextPane); focus_editor(a); a.on_tab_shown(); }
+        MoveToNextPane => a.move_to_next_pane(),
         ZoomIn | ZoomOut | ZoomReset => {
             let s = &mut a.settings;
             s.font_size = match c { ZoomIn => s.font_size + 1.0, ZoomOut => s.font_size - 1.0, _ => 13.0 }.clamp(7.0, 40.0);

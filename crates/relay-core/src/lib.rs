@@ -6,6 +6,7 @@ pub mod document;
 pub mod engine;
 pub mod git;
 pub mod highlight;
+pub mod layout;
 pub mod local;
 pub mod machine;
 pub mod merge;
