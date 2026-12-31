@@ -1265,7 +1265,10 @@ fn take_shortcuts(events: &mut Vec<egui::Event>, map: &Keymap, terminal: bool) -
         // Symbols move between layouts; letters are matched as typed only.
         let letter = key.name().len() == 1 && key.name().chars().all(|c| c.is_ascii_alphabetic());
         let c = map.get(m, *key).or_else(|| (!letter).then_some(*physical_key).flatten().and_then(|k| map.get(m, k)));
+        // Copy and paste of terminals, whatever these keys do elsewhere.
+        let clipboard = terminal && !cfg!(target_os = "macos") && m.ctrl && m.shift && !m.alt && matches!(key, egui::Key::C | egui::Key::V);
         eaten = match c {
+            Some(_) if clipboard => false,
             // Shells need most control characters themselves.
             Some(c) if terminal && !m.shift && !matches!(c, Cmd::ToggleTerminal | Cmd::NextTab | Cmd::PrevTab | Cmd::QuickOpen | Cmd::Settings) && !(cfg!(target_os = "macos")) => false,
             Some(c) => { run.push(c); true }
@@ -1294,6 +1297,13 @@ mod tests {
             assert_eq!(take_shortcuts(&mut e, &map, false), [Cmd::SplitRight]);
             assert_eq!(e.len(), 2);
             assert!(matches!(&e[1], Event::Text(t) if t == "x"));
+        }
+        // A terminal keeps its own keys for copying and pasting.
+        if cfg!(target_os = "macos") { return; }
+        for k in [Key::C, Key::V] {
+            let mut e = vec![key(k, k, Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND)];
+            assert_eq!((take_shortcuts(&mut e, &map, true).len(), e.len()), (0, 1));
+            assert_eq!(take_shortcuts(&mut e, &map, false).len(), 1);
         }
     }
 }

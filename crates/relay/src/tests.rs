@@ -17,12 +17,16 @@ use std::time::{Duration, Instant};
 
 fn frame(a: &mut App) { input(a, vec![]); }
 /// One frame in which these things happen.
-fn input(a: &mut App, events: Vec<egui::Event>) {
+fn input(a: &mut App, events: Vec<egui::Event>) { output(a, events); }
+/// The same, and what the window was asked to do.
+fn output(a: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
     let ctx = a.ctx.clone();
     let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
     a.logic();
-    ctx.run_ui(egui::RawInput { screen_rect: Some(size), time: Some(START.elapsed().as_secs_f64()), events, ..Default::default() }, |ui| ui::show(a, ui)).textures_delta.clear();
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), time: Some(START.elapsed().as_secs_f64()), events, ..Default::default() }, |ui| { crate::app::shortcuts(a); ui::show(a, ui) });
+    out.textures_delta.clear();
     for c in std::mem::take(&mut a.deferred) { commands::run(a, c); }
+    out
 }
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 fn press(a: &mut App, key: egui::Key) {
@@ -678,4 +682,50 @@ fn long_tab_bars_scroll() {
     while a.panes[0].tabs.len() > 2 { a.drop_tab(a.panes[0].tabs[2].id); }
     frame(&mut a);
     assert_eq!(a.panes[0].scroll, 0.0);
+}
+
+#[test]
+fn terminals_copy_and_paste() {
+    use egui::{Event, Key, Modifiers, OutputCommand, ViewportCommand};
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    a.settings.terminal_shell = "/bin/cat".into();
+    crate::terminal_view::open(&mut a, MachineId::local(), Some("/".into()));
+    until(&mut a, "the terminal", |a| a.terms[0].term.is_some());
+    let text = |a: &App| crate::terminal_view::content(&a.terms[0]);
+    for _ in 0..3 { frame(&mut a); }
+    let line = "déjà vu — 漢字 ok";
+    input(&mut a, vec![Event::Paste(format!("{line}\nsecond line\n"))]);
+    until(&mut a, "both lines", |a| text(a).contains("second line"));
+    assert!(text(&a).contains(line), "{}", text(&a));
+
+    let key = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let (ctrl, both) = (Modifiers::CTRL | Modifiers::COMMAND, Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND);
+    let copied = |o: &egui::FullOutput| o.platform_output.commands.iter().find_map(|c| if let OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
+    let asked = |o: &egui::FullOutput| o.viewport_output.values().flat_map(|v| &v.commands).any(|c| matches!(c, ViewportCommand::RequestPaste));
+    // Without a selection there is nothing to copy, and nothing else happens.
+    let o = output(&mut a, vec![key(Key::C, both)]);
+    assert_eq!(copied(&o), None);
+    // Selected with the mouse over two lines.
+    let r = a.ctx.read_response(egui::Id::unique(("term", a.terms[0].id))).unwrap().rect;
+    let (from, to) = (r.min + egui::vec2(9.0, 8.0), r.min + egui::vec2(700.0, 24.0));
+    pointer(&mut a, from, None);
+    pointer(&mut a, from, Some(true));
+    for i in 1..=4 { pointer(&mut a, from + (to - from) * (i as f32 / 4.0), None); }
+    pointer(&mut a, to, Some(false));
+    let o = output(&mut a, vec![key(Key::C, both)]);
+    let s = copied(&o).expect("something is copied");
+    assert!(s.starts_with(line) && s.contains("\n"), "{s:?}");
+    // Asked for with Ctrl+Shift+V, the text arrives as an event.
+    let before = text(&a);
+    let o = output(&mut a, vec![key(Key::V, both)]);
+    assert!(asked(&o) && a.ws.layout.terminal);
+    assert_eq!(text(&a), before, "the key itself types nothing");
+    // Ctrl+C interrupts, even with a selection.
+    a.ctx.input_mut(|i| i.modifiers = ctrl);
+    pointer(&mut a, from, Some(true));
+    for i in 1..=4 { pointer(&mut a, from + (to - from) * (i as f32 / 4.0), None); }
+    pointer(&mut a, to, Some(false));
+    input(&mut a, vec![Event::Key { key: Key::C, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+    until(&mut a, "the end of the program", |a| a.terms[0].term.as_ref().unwrap().exited());
 }

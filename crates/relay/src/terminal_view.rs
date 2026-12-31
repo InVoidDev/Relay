@@ -234,10 +234,28 @@ pub fn panel(a: &mut App, ui: &mut Ui) {
     if let Some(e) = &x.error { ui.label(RichText::new(format!("  {name}: {e}")).color(t.deleted)); return; }
     let Some(term) = &mut x.term else { ui.label(RichText::new(format!("  Connecting to {name}…")).color(t.muted)); return };
     let resp = ui.interact(area, egui::Id::unique(("term", id)), Sense::click_and_drag());
-    if std::mem::take(&mut x.focus) || resp.clicked() || resp.drag_started() { resp.request_focus(); }
+    let mut focus = std::mem::take(&mut x.focus) || resp.clicked() || resp.drag_started();
+    resp.context_menu(|ui| {
+        let mac = cfg!(target_os = "macos");
+        let mut item = |label: &str, key: &str, on: bool| { let r = ui.add_enabled(on, egui::Button::new(label).shortcut_text(key.to_owned())).clicked(); if r { ui.close(); focus = true; } r };
+        let some = selected(term).is_some();
+        if item("Copy", if mac { "⌘C" } else { "Ctrl+Shift+C" }, some) && let Some(s) = selected(term) { a.ctx.copy_text(s); }
+        if item("Paste", if mac { "⌘V" } else { "Ctrl+Shift+V" }, true) { a.ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste); }
+        if item("Select All", "", true) {
+            let mut l = term.term.lock();
+            let (from, to) = (Point::new(l.topmost_line(), Column(0)), Point::new(l.bottommost_line(), l.last_column()));
+            let mut s = Selection::new(SelectionType::Simple, from, Side::Left);
+            s.update(to, Side::Right);
+            l.selection = Some(s);
+        }
+    });
+    if focus { resp.request_focus(); }
     a.term_focus = ui.memory(|m| m.has_focus(resp.id)) && !modal;
     terminal(ui, &t, area.shrink2(vec2(8.0, 3.0)), &resp, term, &mut x.scroll, &font);
 }
+
+/// The selected text, if any.
+fn selected(term: &Terminal) -> Option<String> { term.term.lock().selection_to_string().filter(|s| !s.is_empty()) }
 
 fn tab(ui: &mut Ui, t: &Theme, on: bool, name: &str, icon: Option<Icon>, mark: Color32, closable: bool) -> (bool, bool) {
     let g = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.0), if on { t.text } else { t.muted });
@@ -318,9 +336,10 @@ fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mu
     let pointer = ui.input(|i| i.pointer.latest_pos()).unwrap_or(area.min);
     let mut lock = term.term.lock();
     let cols = lock.columns();
+    let lines = lock.screen_lines();
     let at = |offset: usize| {
         let x = ((pointer.x - area.min.x) / cw).max(0.0);
-        let y = (((pointer.y - area.min.y) / ch).max(0.0) as usize).min(lock.screen_lines() - 1);
+        let y = (((pointer.y - area.min.y) / ch).max(0.0) as usize).min(lines - 1);
         (viewport_to_point(offset, Point::new(y, Column((x as usize).min(cols - 1)))), if x.fract() > 0.5 { Side::Right } else { Side::Left })
     };
     let (p, side) = at(lock.grid().display_offset());
@@ -342,13 +361,19 @@ fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mu
         let mut s = Selection::new(if triple { SelectionType::Lines } else { SelectionType::Semantic }, p, side);
         s.update(p, side);
         lock.selection = Some(s);
-    } else if resp.drag_started() {
+    } else if resp.drag_started_by(egui::PointerButton::Primary) {
         let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
         let x = ((from.x - area.min.x) / cw).max(0.0);
         let y = (((from.y - area.min.y) / ch).max(0.0) as usize).min(lock.screen_lines() - 1);
         let q = viewport_to_point(lock.grid().display_offset(), Point::new(y, Column((x as usize).min(cols - 1))));
         lock.selection = Some(Selection::new(SelectionType::Simple, q, if x.fract() > 0.5 { Side::Right } else { Side::Left }));
-    } else if resp.dragged() { if let Some(s) = &mut lock.selection { s.update(p, side); } }
+    } else if resp.dragged_by(egui::PointerButton::Primary) {
+        // Beyond the edge, earlier or later output comes into view.
+        let past = if pointer.y < area.min.y { 1 } else if pointer.y > area.max.y { -1 } else { 0 };
+        if past != 0 && !mode.contains(TermMode::ALT_SCREEN) { lock.scroll_display(Scroll::Delta(past)); ui.ctx().request_repaint(); }
+        let (p, side) = at(lock.grid().display_offset());
+        if let Some(s) = &mut lock.selection { s.update(p, side); }
+    }
     else if resp.clicked() { lock.selection = None; }
 
     let c = lock.renderable_content();
@@ -412,17 +437,21 @@ fn input(ui: &Ui, term: &Terminal, e: Event, mode: TermMode) {
         // Pasted text must not be able to end the bracketed paste early.
         if mode.contains(TermMode::BRACKETED_PASTE) { send(format!("\x1b[200~{}\x1b[201~", s.replace('\x1b', "")).as_bytes()) } else { send(s.as_bytes()) }
     };
-    let copy = || { let s = term.term.lock().selection_to_string().filter(|s| !s.is_empty()); let some = s.is_some(); if let Some(s) = s { ui.ctx().copy_text(s); } some };
+    let copy = || if let Some(s) = selected(term) { ui.ctx().copy_text(s); };
     let mac = cfg!(target_os = "macos");
-    let shift = ui.input(|i| i.modifiers.shift);
+    let ctrl = ui.input(|i| i.modifiers.ctrl);
     match e {
         Event::Text(s) if !ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl) => send(s.as_bytes()),
         Event::Text(s) => { let mut v = vec![0x1b]; v.extend(s.as_bytes()); send(&v); }
         Event::Ime(egui::ImeEvent::Commit(s)) => send(s.as_bytes()),
-        // Ctrl+C copies only with Shift or a selection; it interrupts otherwise.
-        Event::Copy => if !copy() && !mac && !shift { send(&[3]) },
+        // Ctrl+C arrives as a request to copy, but in a terminal it interrupts.
+        Event::Copy => if mac || !ctrl { copy() } else { send(&[3]) },
         Event::Cut => if !mac { send(&[24]) },
-        Event::Paste(s) => if mac || shift || true { paste(s) },
+        Event::Paste(s) => paste(s),
+        Event::Key { key: Key::C, pressed: true, modifiers: m, .. } if !mac && m.ctrl && m.shift && !m.alt => copy(),
+        // The text follows as an event of its own.
+        Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if !mac && m.ctrl && m.shift && !m.alt => ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+        Event::Key { key: Key::Insert, pressed: true, modifiers: m, .. } if m.shift && !m.ctrl && !m.alt => ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste),
         Event::Key { key, pressed: true, modifiers: m, .. } => if let Some(b) = encode(key, m, mode) { send(&b) },
         _ => {}
     }
@@ -456,6 +485,13 @@ fn encode(k: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
         _ => return None,
     };
     Some(s.into_bytes())
+}
+
+/// Everything a terminal shows, for tests.
+#[cfg(test)]
+pub fn content(t: &TermTab) -> String {
+    let l = t.term.as_ref().unwrap().term.lock();
+    l.bounds_to_string(Point::new(l.topmost_line(), Column(0)), Point::new(l.bottommost_line(), l.last_column()))
 }
 
 /// Text of a hunk for the gutter popup.
