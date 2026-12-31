@@ -111,6 +111,8 @@ fn rel(a: &App, l: &Location) -> String {
 pub fn show(a: &mut App) {
     let Some(mut p) = a.palette.take() else { return };
     let generation: usize = a.index.values().map(|v| Arc::as_ptr(v) as usize).fold(a.index.len(), usize::wrapping_add);
+    // A menu left open would lie on top.
+    if !p.built { egui::Popup::close_all(&a.ctx); }
     if !p.built || (p.mode == Mode::Files && generation != p.index_gen) { p.index_gen = generation; build(a, &mut p); }
     let t = a.theme.clone();
     let ctx = a.ctx.clone();

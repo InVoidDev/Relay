@@ -1087,3 +1087,31 @@ fn indicators_are_at_the_bottom_of_the_sidebar() {
     let id = egui::Id::unique(("workspace", &third));
     assert!(a.ctx.read_response(id).is_none());
 }
+
+#[test]
+fn many_tabs_stay_readable() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let mut names: Vec<String> = (0..20).map(|i| format!("n{i}.rs")).collect();
+    names.push("a very long name that can give way to others.txt".into());
+    a.open_here(files(&d.path().join("p"), &names.iter().map(String::as_str).collect::<Vec<_>>()));
+    until(&mut a, "the files", |a| a.panes[0].tabs.len() == 21);
+    frame(&mut a);
+    let last = a.panes[0].tabs[20].id;
+    let near = a.panes[0].tabs[18].id;
+    assert!((tab_rect(&a, last).width() - 100.0).abs() < 1.0);
+    assert!(tab_rect(&a, near).width() >= 79.0, "{:?}", tab_rect(&a, near));
+}
+
+#[test]
+fn opening_the_palette_closes_menus() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    frame(&mut a);
+    click(&mut a, egui::pos2(20.0, 12.0), egui::Modifiers::NONE);
+    frame(&mut a);
+    assert!(painted(&mut a).iter().any(|t| t.contains("Save As…")), "the File menu is open");
+    crate::commands::run(&mut a, crate::keys::Cmd::QuickOpen);
+    for _ in 0..3 { frame(&mut a); }
+    assert!(a.palette.is_some() && !painted(&mut a).iter().any(|t| t.contains("Save As…")));
+}

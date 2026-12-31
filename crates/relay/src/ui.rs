@@ -308,9 +308,11 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
         p.layout_job(j)
     }).collect();
     let natural: Vec<f32> = galleys.iter().map(|g| (g.size().x + 46.0).clamp(80.0, 260.0)).collect();
-    let total: f32 = natural.iter().sum();
-    let k = if total > strip.width() { (strip.width() / total).max(0.45) } else { 1.0 };
-    let widths: Vec<f32> = natural.iter().map(|w| w * k).collect();
+    // Long titles give way first, and none beyond what can still be read; then the bar scrolls.
+    let least = |w: f32| w.min(100.0);
+    let (total, floor) = (natural.iter().sum::<f32>(), natural.iter().map(|w| least(*w)).sum::<f32>());
+    let k = ((total - strip.width()) / (total - floor).max(1.0)).clamp(0.0, 1.0);
+    let widths: Vec<f32> = natural.iter().map(|w| w - (w - least(*w)) * k).collect();
     // The wheel moves a bar that is too long; a newly active tab comes into view.
     let (pointer, wheel) = ui.input(|i| (i.pointer.latest_pos(), i.smooth_scroll_delta()));
     let within = pointer.is_some_and(|p| bar.contains(p)) && ui.ctx().layer_id_at(pointer.unwrap()).is_none_or(|l| l.order == egui::Order::Background);
