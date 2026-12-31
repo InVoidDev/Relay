@@ -341,7 +341,8 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
         ui.add_space(4.0);
         if has_preview {
             let on = a.panes[pane].tabs[active].preview;
-            if icons::button(ui, Icon::Preview, if on { t.accent } else { t.muted }, if on { "Close preview" } else { "Preview beside the source" }).clicked() { act.push(Box::new(move |a| if let Some(x) = a.panes[pane].tabs.get_mut(active) { x.preview ^= true; })); }
+            let key = a.keymap.label(Cmd::TogglePreview);
+            if icons::toggle(ui, Icon::Eye, on, t.muted, t.accent, &format!("{} ({key})", if on { "Close preview" } else { "Preview beside the source" })).clicked() { act.push(Box::new(move |a| if let Some(x) = a.panes[pane].tabs.get_mut(active) { x.preview ^= true; })); }
         }
         if icons::button(ui, Icon::Plus, t.muted, "New file").clicked() { act.push(Box::new(move |a| { a.pane = pane; a.new_file() })); }
         let list = icons::button(ui, Icon::ChevronDown, t.muted, "Open tabs");

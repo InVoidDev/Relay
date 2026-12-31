@@ -3,7 +3,7 @@
 use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Icon { Server, Laptop, Sidebar, Terminal, ChevronRight, ChevronDown, ChevronUp, Close, Plus, Minus, Refresh, Width, Preview, Dot, Lock, Folder }
+pub enum Icon { Server, Laptop, Sidebar, Terminal, ChevronRight, ChevronDown, ChevronUp, Close, Plus, Minus, Refresh, Width, Page, Eye, Dot, Lock, Folder }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
     let s = r.width().min(r.height());
@@ -30,6 +30,7 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::ChevronUp => { line((4.0, 10.0), (8.0, 6.0)); line((8.0, 6.0), (12.0, 10.0)); }
         Icon::Minus => line((3.5, 8.0), (12.5, 8.0)),
         Icon::Width => { line((2.5, 3.5), (2.5, 12.5)); line((13.5, 3.5), (13.5, 12.5)); line((4.5, 8.0), (11.5, 8.0)); line((4.5, 8.0), (6.5, 6.0)); line((4.5, 8.0), (6.5, 10.0)); line((11.5, 8.0), (9.5, 6.0)); line((11.5, 8.0), (9.5, 10.0)); }
+        Icon::Page => { boxed((4.0, 2.2), (12.0, 13.8), 1.0); line((6.2, 5.6), (9.8, 5.6)); line((6.2, 8.0), (9.8, 8.0)); line((6.2, 10.4), (8.4, 10.4)); }
         Icon::Refresh => {
             let arc: Vec<Pos2> = (0..=20).map(|i| { let a = 0.6 + i as f32 / 20.0 * 5.0; at(8.0 + 5.0 * a.cos(), 8.0 + 5.0 * a.sin()) }).collect();
             let tip = arc[20];
@@ -39,7 +40,11 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         }
         Icon::Close => { line((4.5, 4.5), (11.5, 11.5)); line((11.5, 4.5), (4.5, 11.5)); }
         Icon::Plus => { line((8.0, 3.5), (8.0, 12.5)); line((3.5, 8.0), (12.5, 8.0)); }
-        Icon::Preview => { boxed((2.0, 3.0), (14.0, 13.0), 1.5); line((8.0, 3.0), (8.0, 13.0)); line((10.0, 6.2), (12.2, 6.2)); line((10.0, 8.6), (12.2, 8.6)); }
+        Icon::Eye => {
+            // Two arcs meeting at the corners, around the iris.
+            for side in [-1.0, 1.0] { p.line((0..=16).map(|i| { let x = i as f32 / 8.0 - 1.0; at(8.0 + 6.6 * x, 8.0 + side * 4.6 * (1.0 - x * x).powf(0.8)) }).collect(), st); }
+            p.circle_stroke(c, 2.1 * u, st);
+        }
         Icon::Dot => { p.circle_filled(c, 3.2 * u, color); }
         Icon::Lock => { boxed((4.0, 7.2), (12.0, 13.2), 1.0); boxed((5.8, 3.2), (10.2, 7.2), 2.0); }
         Icon::Folder => { boxed((2.0, 5.0), (14.0, 12.8), 1.0); line((2.4, 5.0), (3.4, 3.4)); line((3.4, 3.4), (6.6, 3.4)); line((6.6, 3.4), (7.8, 5.0)); }
@@ -54,6 +59,14 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, color: Color32, tip: &str) -> egui:
     if resp.hovered() { ui.painter().rect_filled(r, 3.0, v.widgets.hovered.bg_fill); }
     paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, if resp.hovered() { v.text_color() } else { color });
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+/// A button that stays marked while something is on.
+pub fn toggle(ui: &mut egui::Ui, icon: Icon, on: bool, off: Color32, accent: Color32, tip: &str) -> egui::Response {
+    let under = ui.painter().add(egui::Shape::Noop);
+    let r = button(ui, icon, if on { accent } else { off }, tip);
+    if on { ui.painter().set(under, egui::Shape::rect_filled(r.rect, 3.0, accent.gamma_multiply(0.22))); }
+    r
 }
 
 /// The Relay mark, with the geometry of `assets/relay.svg`.
