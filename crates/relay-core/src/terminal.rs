@@ -7,18 +7,38 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use parking_lot::Mutex;
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 
 pub use alacritty_terminal;
 
-pub enum Input {
+enum Input {
     Data(Vec<u8>),
     Resize { cols: u16, rows: u16 },
-    Close,
+}
+
+/// What waits to be read by the program. One that does not read, or a server
+/// that does not answer, must not make this grow without end.
+#[derive(Clone)]
+struct Queue { tx: UnboundedSender<Input>, waiting: Arc<AtomicUsize> }
+
+/// The most the user can send ahead, in bytes, and the most that the terminal
+/// answers by itself.
+const MAX_TYPED: usize = 32 << 20;
+const MAX_ANSWERS: usize = 64 << 10;
+
+impl Queue {
+    fn send(&self, d: Vec<u8>, most: usize) -> bool {
+        let n = d.len();
+        if self.waiting.try_update(Ordering::AcqRel, Ordering::Acquire, |w| (w + n <= most).then_some(w + n)).is_err() { return false; }
+        self.tx.send(Input::Data(d)).is_ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,21 +59,21 @@ struct Shared {
 /// Receives events from the emulator while it parses output.
 #[derive(Clone)]
 pub struct Proxy {
-    input: UnboundedSender<Input>,
+    input: Queue,
     shared: Arc<Shared>,
 }
 
 impl EventListener for Proxy {
     fn send_event(&self, e: Event) {
         match e {
-            Event::PtyWrite(s) => drop(self.input.send(Input::Data(s.into_bytes()))),
+            Event::PtyWrite(s) => { self.input.send(s.into_bytes(), MAX_ANSWERS); },
             Event::Title(t) => *self.shared.title.lock() = Some(t),
             Event::ResetTitle => *self.shared.title.lock() = None,
             // Programs may set the clipboard but never read it.
             Event::ClipboardStore(_, s) => *self.shared.clipboard.lock() = Some(s),
             Event::ColorRequest(i, f) => {
                 let c = if i == 257 { Rgb { r: 0x1b, g: 0x20, b: 0x28 } } else { Rgb { r: 0xd8, g: 0xde, b: 0xe9 } };
-                drop(self.input.send(Input::Data(f(c).into_bytes())));
+                self.input.send(f(c).into_bytes(), MAX_ANSWERS);
             }
             _ => {}
         }
@@ -63,11 +83,15 @@ impl EventListener for Proxy {
 pub struct Terminal {
     pub machine: MachineId,
     pub term: Arc<Mutex<Term<Proxy>>>,
-    input: UnboundedSender<Input>,
+    input: Queue,
     shared: Arc<Shared>,
     exited: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
     size: Size,
+    /// Ends the local program, whatever still waits to be written to it.
+    kill: Option<Box<dyn ChildKiller + Send + Sync>>,
+    /// Dropped with the terminal, which closes a remote one at once.
+    _open: watch::Sender<()>,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -100,11 +124,12 @@ fn unfinished(b: &[u8]) -> usize {
 
 impl Terminal {
     fn new(machine: MachineId, size: Size, scrollback: usize) -> (Self, UnboundedReceiver<Input>) {
-        let (input, rx) = unbounded_channel();
+        let (tx, rx) = unbounded_channel();
+        let input = Queue { tx, waiting: Arc::default() };
         let shared = Arc::new(Shared::default());
         let config = Config { scrolling_history: scrollback, ..Default::default() };
         let term = Term::new(config, &size, Proxy { input: input.clone(), shared: shared.clone() });
-        let t = Self { machine, term: Arc::new(Mutex::new(term)), input, shared, exited: Default::default(), lost: Default::default(), size };
+        let t = Self { machine, term: Arc::new(Mutex::new(term)), input, shared, exited: Default::default(), lost: Default::default(), size, kill: None, _open: watch::channel(()).0 };
         (t, rx)
     }
 
@@ -124,27 +149,54 @@ impl Terminal {
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(FsError::other)?;
         let mut writer = pair.master.take_writer().map_err(FsError::other)?;
-        let (t, mut rx) = Self::new(MachineId::local(), size, scrollback);
-        let mut killer = child.clone_killer();
-        let master = pair.master;
+        let (mut t, mut rx) = Self::new(MachineId::local(), size, scrollback);
+        t.kill = Some(child.clone_killer());
+        let (master, waiting) = (pair.master, t.input.waiting.clone());
+        #[cfg(unix)]
+        let fd = master.as_raw_fd().ok_or_else(|| FsError::Other("the terminal has no descriptor".into()))?;
+        // Then nobody waits for ever for a program that is gone.
+        #[cfg(unix)]
+        // SAFETY: the descriptor is open; `master` lives in the thread below.
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK); }
+        let (open, ended) = (t._open.subscribe(), t.exited.clone());
         std::thread::spawn(move || {
             while let Some(i) = rx.blocking_recv() {
                 match i {
-                    Input::Data(d) => if writer.write_all(&d).and_then(|_| writer.flush()).is_err() { break },
+                    Input::Data(d) => {
+                        let mut rest = &d[..];
+                        while !rest.is_empty() {
+                            if open.has_changed().is_err() || ended.load(Ordering::Acquire) { return; }
+                            match writer.write(rest) {
+                                Ok(n) if n > 0 => rest = &rest[n..],
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                                #[cfg(unix)]
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_for(fd, libc::POLLOUT),
+                                _ => return,
+                            }
+                        }
+                        let _ = writer.flush();
+                        waiting.fetch_sub(d.len(), Ordering::AcqRel);
+                    }
                     Input::Resize { cols, rows } => drop(master.resize(pty_size(Size { cols, rows }))),
-                    Input::Close => break,
                 }
             }
-            let _ = killer.kill();
         });
         let (term, exited) = (t.term.clone(), t.exited.clone());
+        // One of its own, as the other is closed with the thread that writes.
+        #[cfg(unix)]
+        // SAFETY: `fd` stays open at least until the terminal is returned.
+        let from = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
         std::thread::spawn(move || {
             let mut p = Feed::default();
             let mut buf = vec![0; 64 * 1024];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 { break; }
-                p.advance(&term, &buf[..n]);
-                wake();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(n) if n > 0 => { p.advance(&term, &buf[..n]); wake(); }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    #[cfg(unix)]
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_for(from.as_raw_fd(), libc::POLLIN),
+                    _ => break,
+                }
             }
             let _ = child.wait();
             exited.store(true, Ordering::Release);
@@ -159,16 +211,20 @@ impl Terminal {
         let (t, mut rx) = Self::new(crate::machine::Machine::id(m).clone(), size, scrollback);
         let (term, exited, lost) = (t.term.clone(), t.exited.clone(), t.lost.clone());
         let (mut read, write) = ch.split();
+        let (mut open, waiting) = (t._open.subscribe(), t.input.waiting.clone());
         tokio::spawn(async move {
-            while let Some(i) = rx.recv().await {
-                let r = match i {
-                    Input::Data(d) => write.data_bytes(d).await,
-                    Input::Resize { cols, rows } => write.window_change(cols as u32, rows as u32, 0, 0).await,
-                    Input::Close => break,
-                };
-                if r.is_err() { break; }
-            }
-            let _ = write.close().await;
+            let feed = async {
+                while let Some(i) = rx.recv().await {
+                    let r = match i {
+                        Input::Data(d) => { let n = d.len(); let r = write.data_bytes(d).await; waiting.fetch_sub(n, Ordering::AcqRel); r }
+                        Input::Resize { cols, rows } => write.window_change(cols as u32, rows as u32, 0, 0).await,
+                    };
+                    if r.is_err() { break; }
+                }
+            };
+            // Closing does not wait for a server that accepts nothing more.
+            tokio::select! { _ = feed => {} _ = async { while open.changed().await.is_ok() {} } => {} }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), write.close()).await;
         });
         tokio::spawn(async move {
             use russh::ChannelMsg::*;
@@ -188,7 +244,8 @@ impl Terminal {
         Ok(t)
     }
 
-    pub fn write(&self, d: impl Into<Vec<u8>>) { let _ = self.input.send(Input::Data(d.into())); }
+    /// `false` if so much waits already that this was not taken.
+    pub fn write(&self, d: impl Into<Vec<u8>>) -> bool { self.input.send(d.into(), MAX_TYPED) }
     pub fn exited(&self) -> bool { self.exited.load(Ordering::Acquire) }
     /// Ended because the connection dropped, not because the shell finished.
     pub fn lost(&self) -> bool { self.lost.load(Ordering::Acquire) }
@@ -198,7 +255,7 @@ impl Terminal {
         if s != self.size && s.cols > 1 && s.rows > 0 {
             self.size = s;
             self.term.lock().resize(s);
-            let _ = self.input.send(Input::Resize { cols: s.cols, rows: s.rows });
+            let _ = self.input.tx.send(Input::Resize { cols: s.cols, rows: s.rows });
         }
     }
     /// Visible text, for tests and accessibility.
@@ -216,7 +273,21 @@ impl Terminal {
 }
 
 impl Drop for Terminal {
-    fn drop(&mut self) { let _ = self.input.send(Input::Close); }
+    fn drop(&mut self) {
+        let Some(mut k) = self.kill.take().filter(|_| !self.exited()) else { return };
+        // It is given a moment to end by itself.
+        std::thread::spawn(move || { let _ = k.kill(); });
+    }
+}
+
+/// Waits until a terminal can be read or written, or a moment.
+#[cfg(unix)]
+fn wait_for(fd: std::os::fd::RawFd, what: i16) {
+    let mut p = libc::pollfd { fd, events: what, revents: 0 };
+    // SAFETY: one valid entry.
+    unsafe { libc::poll(&mut p, 1, 250); }
+    // A closed other side is always "ready", which must not keep the processor busy.
+    if p.revents & what == 0 && p.revents != 0 { std::thread::sleep(std::time::Duration::from_millis(20)); }
 }
 
 fn pty_size(s: Size) -> PtySize {
@@ -256,5 +327,26 @@ mod tests {
         }
         let s = t.screen();
         assert!(t.exited() && s.contains("42-/") && s.contains("12 100"), "{s}");
+    }
+
+    #[test]
+    fn a_program_that_does_not_read_can_be_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let pid = d.path().join("pid");
+        let t = Terminal::local(Some(d.path().to_str().unwrap()), "sh", Size { cols: 80, rows: 10 }, 100, Arc::new(|| {})).unwrap();
+        t.write("stty raw -echo; echo $$ > pid.new; mv pid.new pid; exec sleep 600\n");
+        let until = |f: &dyn Fn() -> bool| { let t = std::time::Instant::now(); while !f() { assert!(t.elapsed().as_secs() < 10); std::thread::sleep(std::time::Duration::from_millis(10)); } };
+        until(&|| pid.exists());
+        let pid: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        // What it is sent waits, but only up to a limit.
+        let mut n = 0;
+        while t.write(vec![b'x'; 1 << 20]) { n += 1; assert!(n <= 40); }
+        assert!(n >= 30);
+        assert!(!t.input.send(b"answer".to_vec(), MAX_ANSWERS), "answers count too");
+        let (alive, w) = (Arc::downgrade(&t.input.waiting), Arc::downgrade(&t.term));
+        drop(t);
+        // SAFETY: asks only whether the process exists.
+        until(&|| unsafe { libc::kill(pid, 0) } != 0);
+        until(&|| alive.strong_count() == 0 && w.strong_count() == 0);
     }
 }
