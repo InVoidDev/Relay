@@ -389,9 +389,7 @@ impl Machine for SshMachine {
                     cancelled = true;
                     let t = target.clone().unwrap();
                     if t.is_empty() { let _ = ch.close().await; continue; }
-                    // Politely first; forcefully if it is still there.
-                    let kill = format!("kill -TERM {t} 2>/dev/null; for i in 1 2 3 4; do kill -0 {t} 2>/dev/null || exit 0; sleep 0.5 2>/dev/null || sleep 1; done; kill -KILL {t} 2>/dev/null");
-                    let _ = tokio::time::timeout(Duration::from_secs(10), self.exec(&Job::script(kill))).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(10), self.exec(&Job::script(ending(&t)))).await;
                     continue;
                 }
             };
@@ -411,7 +409,7 @@ impl Machine for SshMachine {
                         let mut w = line.split_whitespace();
                         let numeric = |s: Option<&str>| s.filter(|s| s.parse::<u32>().is_ok_and(|n| n > 1)).map(str::to_owned);
                         let (g, p) = (numeric(w.next()), numeric(w.next()));
-                        target = Some(match (g, p) { (Some(g), _) => format!("-- -{g}"), (_, Some(p)) => p, _ => String::new() });
+                        target = Some(match (g, p) { (Some(g), _) => format!("-{g}"), (_, Some(p)) => p, _ => String::new() });
                         data = header.split_off(i + 1);
                     }
                     if !data.is_empty() && out.send(ProcEvent::Output(data)).await.is_err() { break; }
@@ -430,4 +428,37 @@ pub(crate) async fn drain(mut r: Reader) -> std::io::Result<Vec<u8>> {
     let mut v = Vec::new();
     r.read_to_end(&mut v).await?;
     Ok(v)
+}
+
+/// Ends a process, or a group of them with a minus in front: politely first,
+/// forcefully if it is still there. Not every shell knows `--` after a signal;
+/// dash, the one of Debian and Ubuntu, does not.
+fn ending(target: &str) -> String {
+    format!("kill -TERM {target} 2>/dev/null; for i in 1 2 3 4; do kill -0 {target} 2>/dev/null || exit 0; sleep 0.5 2>/dev/null || sleep 1; done; kill -KILL {target} 2>/dev/null")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn every_shell_can_end_a_group() {
+        for shell in [&["/bin/sh"][..], &["dash"], &["bash"], &["busybox", "sh"], &["zsh"], &["ksh"]] {
+            let run = |script: &str| Command::new(shell[0]).args(&shell[1..]).args(["-c", script]).status();
+            if !run(":").is_ok_and(|s| s.success()) { continue; }
+            for (ignore, signal) in [("", 15), ("trap '' TERM; ", 9)] {
+                let mut c = Command::new("/bin/sh").args(["-c", &format!("{ignore}echo go; sleep 30; :")]).stdout(Stdio::piped()).process_group(0).spawn().unwrap();
+                let mut out = BufReader::new(c.stdout.take().unwrap());
+                out.read_line(&mut String::new()).unwrap();
+                let (t, group) = (std::time::Instant::now(), format!("-{}", c.id()));
+                // Collected at once, or it would seem to be there still.
+                let end = std::thread::spawn(move || c.wait().unwrap());
+                run(&super::ending(&group)).unwrap();
+                assert_eq!(end.join().unwrap().signal(), Some(signal), "{shell:?}");
+                assert!(t.elapsed().as_secs() < 10);
+            }
+        }
+    }
 }
