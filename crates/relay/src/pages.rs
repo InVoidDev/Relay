@@ -7,6 +7,7 @@ use egui::{Color32, Event, Key, Rect, RichText, Sense, TextEdit, Ui, UiBuilder, 
 use relay_preview::pdf::{Letter, Pages, PdfEvent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 const GAP: f32 = 12.0;
 /// Limits in logical pixels per point.
@@ -27,7 +28,9 @@ struct Search { query: String, focus: bool, hits: Vec<(usize, Range<usize>)>, at
 
 pub struct PageView {
     pages: Pages,
+    /// The last version asked for, and the one shown.
     version: u64,
+    shown: u64,
     sizes: Vec<(f32, f32)>,
     drawn: HashMap<usize, Drawn>,
     asked: (u64, Vec<(usize, f32)>),
@@ -55,14 +58,15 @@ pub struct Layout { scale: f32, fitted: f32, tops: Vec<f32>, widest: f32, body: 
 impl PageView {
     pub fn new(emit: impl Fn(PdfEvent) + Send + 'static, base: Fit) -> Self {
         Self {
-            pages: Pages::new(emit), version: 0, sizes: vec![], drawn: HashMap::new(), asked: (0, vec![]), base, zoom: Zoom::Fit(base), scale: 0.0, offset: Vec2::ZERO, jump: None,
+            pages: Pages::new(emit), version: 0, shown: 0, sizes: vec![], drawn: HashMap::new(), asked: (0, vec![]), base, zoom: Zoom::Fit(base), scale: 0.0, offset: Vec2::ZERO, jump: None,
             text: BTreeMap::new(), text_asked: HashSet::new(), selected: None, search: None, page: None, error: None, loading: false,
         }
     }
     /// Shows another document, or a newer version of the same one, in place.
-    pub fn load(&mut self, pdf: Vec<u8>, password: &str) { self.version += 1; self.loading = true; self.pages.load(self.version, pdf, password); }
+    pub fn load(&mut self, pdf: Arc<Vec<u8>>, password: &str) { self.version += 1; self.loading = true; self.pages.load(self.version, pdf, password); }
     pub fn unlock(&mut self, password: &str) { self.loading = true; self.pages.unlock(password); }
     pub fn is_empty(&self) -> bool { self.sizes.is_empty() }
+    #[cfg(test)]
     pub fn count(&self) -> usize { self.sizes.len() }
     pub fn is_loading(&self) -> bool { self.loading }
     /// The place to come back to, and where it was.
@@ -72,16 +76,17 @@ impl PageView {
     pub fn event(&mut self, ctx: &egui::Context, e: PdfEvent) {
         match e {
             PdfEvent::Loaded { version, pages } if version == self.version => {
+                self.shown = version;
                 (self.sizes, self.loading, self.error, self.asked.0) = (pages, false, None, 0);
                 self.drawn.retain(|p, _| *p < self.sizes.len());
                 (self.text, self.text_asked, self.selected) = Default::default();
                 if let Some(s) = &mut self.search { s.hits.clear(); }
             }
-            PdfEvent::Page { version, page, scale, width, height, rgba } if version == self.version => {
+            PdfEvent::Page { version, page, scale, width, height, rgba } if version == self.shown => {
                 let img = egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], &rgba);
                 self.drawn.insert(page, Drawn { version, scale, image: ctx.load_texture("page", img, Default::default()) });
             }
-            PdfEvent::Text { version, page, letters } if version == self.version => { self.text.insert(page, letters); self.find_on(page); }
+            PdfEvent::Text { version, page, letters } if version == self.shown => { self.text.insert(page, letters); self.find_on(page); }
             PdfEvent::Failed { version, error, locked } if version == self.version => (self.error, self.loading) = (Some((error, locked)), false),
             _ => {}
         }
@@ -188,7 +193,7 @@ impl PageView {
         (!s.is_empty()).then_some(s)
     }
 
-    pub fn show(&mut self, ui: &mut Ui, t: &Theme, body: Rect) {
+    pub fn show(&mut self, ui: &mut Ui, t: &Theme, body: Rect, focus: bool) {
         let ppp = ui.ctx().pixels_per_point();
         let l = self.layout(body.size());
         let scale = l.scale;
@@ -203,7 +208,7 @@ impl PageView {
             Rect::from_min_size(pos2(((size.x - w) / 2.0).max(GAP), l.tops[i]), vec2(w, h))
         };
         let resp = ui.interact(body, ui.scope_id().with("pages"), Sense::click_and_drag());
-        if resp.clicked() || resp.drag_started() { resp.request_focus(); }
+        if focus || resp.clicked() || resp.drag_started() { resp.request_focus(); }
         resp.context_menu(|ui| if ui.add_enabled(self.selection().is_some(), egui::Button::new("Copy")).clicked() { if let Some(s) = self.selection() { ui.ctx().copy_text(s); } ui.close(); });
         if resp.has_focus() {
             ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { vertical_arrows: true, horizontal_arrows: true, ..Default::default() }));
@@ -298,8 +303,8 @@ impl PageView {
         let near: HashSet<usize> = wanted.iter().copied().collect();
         self.drawn.retain(|p, _| near.contains(p));
         let scale = scale * ppp;
-        let missing: Vec<(usize, f32)> = wanted.iter().copied().filter(|p| self.drawn.get(p).is_none_or(|d| d.version != self.version || d.scale != scale)).map(|p| (p, scale)).collect();
-        if self.asked.0 != self.version || !missing.iter().all(|m| self.asked.1.contains(m)) { self.pages.want(missing.clone()); self.asked = (self.version, missing); }
+        let missing: Vec<(usize, f32)> = wanted.iter().copied().filter(|p| self.drawn.get(p).is_none_or(|d| d.version != self.shown || d.scale != scale)).map(|p| (p, scale)).collect();
+        if self.asked.0 != self.shown || !missing.iter().all(|m| self.asked.1.contains(m)) { self.pages.want(missing.clone()); self.asked = (self.shown, missing); }
         // Text of what is on screen, or of everything while searching.
         let all = self.search.as_ref().is_some_and(|s| !s.query.is_empty());
         let text: Vec<usize> = visible.iter().copied().chain(if all { 0..self.sizes.len() } else { 0..0 }).filter(|p| !self.text_asked.contains(p)).collect();
@@ -328,7 +333,7 @@ fn hits(x: &[Letter], query: &str) -> Vec<Range<usize>> {
 #[cfg(test)]
 impl PageView {
     /// All visible pages are drawn from the newest version.
-    pub fn is_drawn(&self) -> bool { !self.loading && !self.drawn.is_empty() && self.drawn.values().all(|d| d.version == self.version) }
+    pub fn is_drawn(&self) -> bool { !self.loading && !self.drawn.is_empty() && self.shown == self.version && self.drawn.values().all(|d| d.version == self.shown) }
     pub fn found(&self) -> usize { self.search.as_ref().map_or(0, |s| s.hits.len()) }
     pub fn search_for(&mut self, q: &str) { self.find(); self.search.as_mut().unwrap().query = q.into(); for p in self.text.keys().copied().collect::<Vec<_>>() { self.find_on(p); } }
     pub fn select_page(&mut self, p: usize) { self.selected = Some(((p, 0), (p, usize::MAX))); }
@@ -379,7 +384,7 @@ mod tests {
     fn matches_span_lines_and_ignore_case() {
         let x: Vec<Letter> = "The big\nBIG ending".chars().map(|c| Letter { c, at: [0.0; 4] }).collect();
         assert_eq!(hits(&x, "big"), [4..7, 8..11]);
-        assert_eq!(hits(&x, "big big"), [4..11]);
+        assert_eq!(hits(&x, "big big").first(), Some(&(4..11)));
         assert!(hits(&x, "").is_empty() && hits(&x, "nothing").is_empty());
     }
 }

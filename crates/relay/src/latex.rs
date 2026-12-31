@@ -103,7 +103,7 @@ fn compile(a: &mut App, tab: u64, at: &Location) {
             Ok(Output { pdf, problems, .. }) => {
                 l.problems = problems;
                 for p in &mut l.problems { p.text = p.text.replace("this machine", &machine); }
-                if let Some(p) = pdf { l.pages.load(p, ""); }
+                if let Some(p) = pdf { l.pages.load(std::sync::Arc::new(p), ""); }
             }
             Err(Refusal::NeedsConsent) => l.message = Some((format!("This document uses LuaLaTeX. Its code could read, change and delete your files on {machine}. Continue only if you trust the document."), true)),
             Err(Refusal::Missing(t)) => l.message = Some((t.replace("this machine", &machine), false)),
@@ -203,7 +203,7 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
         let text = if l.running.is_some() || l.compiled.is_none() { "Compiling…" } else if l.problems.iter().any(|p| p.error) { "The document could not be compiled." } else { "" };
         hint(ui, body, &t, text, None);
     } else {
-        l.pages.show(ui, &t, body);
+        l.pages.show(ui, &t, body, false);
     }
     if let Some((f, n)) = open { a.open_at(Location::new(at.machine, f), n.map(|n| n.saturating_sub(1))); }
 }

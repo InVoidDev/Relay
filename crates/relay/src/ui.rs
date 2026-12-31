@@ -155,6 +155,7 @@ fn pane(a: &mut App, ui: &mut Ui, i: usize, r: Rect, t: &Theme) {
     match &mut kind {
         TabKind::Search(s) => crate::find::show(a, &mut ui, id, s),
         TabKind::Diff(d) => crate::merge_view::show_diff(a, &mut ui, d),
+        TabKind::View(v) => crate::viewer::show(a, &mut ui, v, &mut view.want_focus, t),
         TabKind::Doc(d) => {
             let d = *d;
             let edit = if preview { Rect::from_min_max(body.min, pos2(body.center().x - 1.0, body.max.y)) } else { body };
@@ -272,13 +273,17 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
     let buttons = 58.0 + if has_preview { 26.0 } else { 0.0 } + if many { 24.0 } else { 0.0 };
     let strip = Rect::from_min_max(bar.min, pos2(bar.max.x - buttons, bar.max.y));
     // Equal names are told apart by machine and folder.
+    let name = |t: &crate::app::Tab| match &t.kind { TabKind::Doc(d) => a.docs[d].d.title.clone(), TabKind::View(v) => v.location.name().to_owned(), _ => String::new() };
+    let hint = |x: &crate::app::Tab, title: &str, l: Option<&relay_core::Location>| {
+        let twin = a.panes[pane].tabs.iter().any(|y| y.id != x.id && name(y) == title);
+        l.filter(|_| twin).map(|l| if l.machine.is_local() { l.parent().map(|p| p.name().to_owned()).unwrap_or_default() } else { a.engine.title(&l.machine) }).unwrap_or_default()
+    };
     let info: Vec<(u64, String, String, bool, String, bool)> = a.panes[pane].tabs.iter().map(|x| match &x.kind {
         TabKind::Doc(d) => {
             let d = &a.docs[d].d;
-            let twin = a.panes[pane].tabs.iter().filter_map(|y| y.doc()).any(|o| x.doc() != Some(o) && a.docs[&o].d.title == d.title);
-            let hint = d.location.as_ref().filter(|_| twin).map(|l| if l.machine.is_local() { l.parent().map(|p| p.name().to_owned()).unwrap_or_default() } else { a.engine.title(&l.machine) }).unwrap_or_default();
-            (x.id, d.title.clone(), hint, d.dirty(), d.location.as_ref().map(|l| a.describe(l)).unwrap_or_default(), x.temporary)
+            (x.id, d.title.clone(), hint(x, &d.title, d.location.as_ref()), d.dirty(), d.location.as_ref().map(|l| a.describe(l)).unwrap_or_default(), x.temporary)
         }
+        TabKind::View(v) => (x.id, v.location.name().to_owned(), hint(x, v.location.name(), Some(&v.location)), false, a.describe(&v.location), x.temporary),
         TabKind::Diff(d) => (x.id, format!("↔ {}", d.title), String::new(), false, String::new(), false),
         TabKind::Search(_) => (x.id, "Find in Files".into(), String::new(), false, String::new(), false),
     }).collect();
@@ -329,7 +334,8 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
             item("Close Others", n > 1, Box::new(move |a| for k in (0..n).rev().filter(|k| *k != i) { a.close_tab(pane, k) }));
             item("Close to the Right", i + 1 < n, Box::new(move |a| for k in (i + 1..n).rev() { a.close_tab(pane, k) }));
             item("Move to Next Pane", true, Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::run(a, Cmd::MoveToNextPane) }));
-            let path = a.panes[pane].tabs[i].doc().and_then(|d| a.docs[&d].d.location.clone());
+            let x = &a.panes[pane].tabs[i];
+            let path = x.viewer().map(|v| v.location.clone()).or_else(|| x.doc().and_then(|d| a.docs[&d].d.location.clone()));
             if let Some(l) = path { item("Copy Path", true, Box::new(move |a| a.ctx.copy_text(l.path))); }
         });
     }

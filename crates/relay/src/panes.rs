@@ -14,8 +14,10 @@ impl App {
     pub fn split_pane(&mut self, rows: bool) {
         let Some(new) = self.add_pane(rows) else { return self.note("This pane is too small to split") };
         let copy = self.doc_id().map(|d| (d, self.tab().map_or(0.0, |t| t.view.scroll.y)));
+        let view = self.tab().and_then(|t| t.viewer()).map(|v| v.location.clone()).and_then(|l| self.viewer_copy(&l));
         self.pane = new;
         if let Some((d, y)) = copy { let mut t = self.new_tab(TabKind::Doc(d)); t.view.scroll.y = y; self.push_tab(t); }
+        if let Some(t) = view { self.push_tab(t); }
     }
     /// Adds an empty pane beside the focused one and returns its index.
     fn add_pane(&mut self, rows: bool) -> Option<usize> {
@@ -70,7 +72,7 @@ impl App {
     fn adopt(&mut self, tabs: Vec<crate::app::Tab>) {
         let p = &mut self.panes[self.pane];
         // A pane has one temporary tab at most.
-        for mut t in tabs { t.temporary = false; if t.doc().is_none() || !p.tabs.iter().any(|x| x.doc() == t.doc()) { p.tabs.push(t); } }
+        for mut t in tabs { t.temporary = false; let twin = p.tabs.iter().any(|x| t.doc().is_some() && x.doc() == t.doc() || t.viewer().is_some_and(|v| x.shows(&v.location))); if !twin { p.tabs.push(t); } }
     }
     pub fn move_to_next_pane(&mut self) {
         let p = self.pane;

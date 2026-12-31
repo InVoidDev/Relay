@@ -45,7 +45,7 @@ impl Pages {
         std::thread::Builder::new().name("pdf".into()).stack_size(16 << 20).spawn(move || run(rx, emit)).expect("cannot start a thread");
         Self { tx }
     }
-    pub fn load(&self, version: u64, data: Vec<u8>, password: &str) { let _ = self.tx.send(Msg::Load(version, Arc::new(data), password.into())); }
+    pub fn load(&self, version: u64, data: Arc<Vec<u8>>, password: &str) { let _ = self.tx.send(Msg::Load(version, data, password.into())); }
     /// Tries a password on the document that was refused as locked.
     pub fn unlock(&self, password: &str) { let _ = self.tx.send(Msg::Unlock(password.into())); }
     /// Asks for the text of pages. Drawing goes first.
@@ -55,51 +55,52 @@ impl Pages {
 }
 
 fn run(rx: mpsc::Receiver<Msg>, emit: impl Fn(PdfEvent)) {
-    let mut next = None;
+    let mut now = None;
     loop {
-        let (version, data, password) = match next.take() {
-            Some(l) => l,
-            None => match rx.recv() { Ok(Msg::Load(v, d, p)) => (v, d, p), Ok(_) => continue, Err(_) => return },
-        };
         // A damaged document must not take the preview down.
-        let r = catch_unwind(AssertUnwindSafe(|| serve(version, data, &password, &rx, &emit)));
-        match r {
-            Ok(Some(l)) => next = Some(l),
+        let version = now.as_ref().map_or(0, |n: &(u64, Pdf)| n.0);
+        match catch_unwind(AssertUnwindSafe(|| serve(now.take(), &rx, &emit))) {
+            Ok(Some(n)) => now = Some(n),
             Ok(None) => return,
             Err(_) => emit(PdfEvent::Failed { version, error: "This document could not be displayed.".into(), locked: false }),
         }
     }
 }
 
-type Next = Option<(u64, Data, String)>;
+/// Reads a document. The flag tells whether a password may help.
+fn open(data: Data, password: &str) -> Result<Pdf, (&'static str, bool)> {
+    match catch_unwind(AssertUnwindSafe(|| Pdf::new_with_password(data, password))).unwrap_or(Err(LoadPdfError::Invalid)) {
+        Ok(p) if p.pages().is_empty() => Err(("This document has no pages.", false)),
+        Ok(p) => Ok(p),
+        Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => Err((if password.is_empty() { "This document is protected by a password." } else { "That password is not correct." }, true)),
+        Err(LoadPdfError::Decryption(_)) => Err(("This document is encrypted in a way that is not supported.", false)),
+        Err(LoadPdfError::Invalid) => Err(("This is not a readable PDF document.", false)),
+    }
+}
 
-/// Draws one document until the next arrives, which is returned.
-fn serve(version: u64, data: Data, password: &str, rx: &mpsc::Receiver<Msg>, emit: &impl Fn(PdfEvent)) -> Next {
-    let pdf = match Pdf::new_with_password(data.clone(), password) {
-        Ok(p) => p,
-        Err(e) => {
-            let (error, locked) = match e {
-                LoadPdfError::Decryption(DecryptionError::PasswordProtected) => (if password.is_empty() { "This document is protected by a password." } else { "That password is not correct." }, true),
-                LoadPdfError::Decryption(_) => ("This document is encrypted in a way that is not supported.", false),
-                LoadPdfError::Invalid => ("This is not a readable PDF document.", false),
-            };
-            emit(PdfEvent::Failed { version, error: error.into(), locked });
-            loop { match rx.recv().ok()? { Msg::Load(v, d, p) => return Some((v, d, p)), Msg::Unlock(p) if locked => return Some((version, data, p)), _ => {} } }
-        }
-    };
-    let pages = pdf.pages();
-    if pages.is_empty() { emit(PdfEvent::Failed { version, error: "This document has no pages.".into(), locked: false }); }
-    else { emit(PdfEvent::Loaded { version, pages: pages.iter().map(|p| p.render_dimensions()).collect() }); }
+/// Draws one document until the next can be opened, which is returned. One
+/// that cannot, perhaps because it is still being written, changes nothing.
+fn serve(now: Option<(u64, Pdf)>, rx: &mpsc::Receiver<Msg>, emit: &impl Fn(PdfEvent)) -> Option<(u64, Pdf)> {
+    let version = now.as_ref().map_or(0, |n| n.0);
+    let pages: &[Page<'_>] = now.as_ref().map_or(&[], |n| n.1.pages());
+    if now.is_some() { emit(PdfEvent::Loaded { version, pages: pages.iter().map(|p| p.render_dimensions()).collect() }); }
+    let mut locked: Option<(u64, Data)> = None;
     let (mut queue, mut texts): (Vec<(usize, f32)>, Vec<usize>) = Default::default();
     let (mut cache, mut used) = (RenderCache::new(), 0);
     let set = InterpreterSettings::default();
     loop {
         let m = if queue.is_empty() && texts.is_empty() { Some(rx.recv().ok()?) } else { match rx.try_recv() { Ok(m) => Some(m), Err(mpsc::TryRecvError::Empty) => None, Err(_) => return None } };
         match m {
-            Some(Msg::Load(v, d, p)) => return Some((v, d, p)),
+            Some(m @ (Msg::Load(..) | Msg::Unlock(_))) => {
+                let (v, d, p) = match (m, &locked) { (Msg::Load(v, d, p), _) => (v, d, p), (Msg::Unlock(p), Some((v, d))) => (*v, d.clone(), p), _ => continue };
+                match open(d.clone(), &p) {
+                    Ok(pdf) => return Some((v, pdf)),
+                    Err((error, l)) => { locked = l.then_some((v, d)); emit(PdfEvent::Failed { version: v, error: error.into(), locked: l }); }
+                }
+                continue;
+            }
             Some(Msg::Want(q)) => { queue = q; continue; }
             Some(Msg::Text(q)) => { texts = q; continue; }
-            Some(Msg::Unlock(_)) => continue,
             None => {}
         }
         if queue.is_empty() {
@@ -117,7 +118,12 @@ fn serve(version: u64, data: Data, password: &str, rx: &mpsc::Receiver<Msg>, emi
         let s = PixmapSettings { x_scale: k, y_scale: k, bg_color: WHITE };
         // Hinting distorts text that is meant to look like print.
         let look = RenderSettings { hinting: false, ..Default::default() };
-        let img = render(p, &cache, &set, &look, &s);
+        let Ok(img) = catch_unwind(AssertUnwindSafe(|| render(p, &cache, &set, &look, &s))) else {
+            // One broken page stays blank; the others are fine.
+            cache = RenderCache::new();
+            emit(PdfEvent::Page { version, page, scale, width: 1, height: 1, rgba: vec![255; 4] });
+            continue;
+        };
         emit(PdfEvent::Page { version, page, scale, width: img.width() as u32, height: img.height() as u32, rgba: img.data_as_u8_slice().to_vec() });
     }
 }
@@ -191,9 +197,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let p = Pages::new(move |e| { let _ = tx.send(e); });
         let next = || rx.recv_timeout(Duration::from_secs(20)).expect("no answer");
-        p.load(1, b"nonsense".to_vec(), "");
+        p.load(1, Arc::new(b"nonsense".to_vec()), "");
         assert!(matches!(next(), PdfEvent::Failed { version: 1, .. }));
-        p.load(2, sample(), "");
+        p.load(2, Arc::new(sample()), "");
         let PdfEvent::Loaded { version: 2, pages } = next() else { panic!() };
         assert_eq!(pages, [(200.0, 100.0), (100.0, 300.0)]);
         p.want(vec![(0, 2.0), (7, 1.0), (1, 1.0)]);
@@ -205,5 +211,31 @@ mod tests {
         p.want(vec![(0, 1000.0)]);
         let PdfEvent::Page { width, height, scale, .. } = next() else { panic!() };
         assert!(width as f32 * height as f32 <= MAX_PIXELS && scale == 1000.0);
+    }
+
+    fn text(v: &[Letter]) -> String { v.iter().map(|l| l.c).collect() }
+
+    #[test]
+    fn protected_documents_open_with_their_password() {
+        let (tx, rx) = mpsc::channel();
+        let p = Pages::new(move |e| { let _ = tx.send(e); });
+        let next = || rx.recv_timeout(Duration::from_secs(20)).expect("no answer");
+        p.load(1, Arc::new(include_bytes!("../testdata/locked.pdf").to_vec()), "");
+        assert!(matches!(next(), PdfEvent::Failed { version: 1, locked: true, error } if error.contains("protected")));
+        p.unlock("wrong");
+        assert!(matches!(next(), PdfEvent::Failed { version: 1, locked: true, error } if error.contains("not correct")));
+        p.unlock("open-me");
+        assert!(matches!(next(), PdfEvent::Loaded { version: 1, .. }));
+        p.text(vec![0]);
+        let PdfEvent::Text { page: 0, letters, .. } = next() else { panic!() };
+        assert_eq!(text(&letters), "A secret page");
+        // Characters lie where they are drawn: at 20 from the left, 70 from the bottom.
+        let (a, e) = (letters[0].at, letters[letters.len() - 1].at);
+        assert!((a[0] - 20.0).abs() < 1.0 && a[1] < 25.0 && a[3] > 30.0 && a[3] < 36.0 && (80.0..120.0).contains(&e[2]), "{a:?} {e:?}");
+        // A damaged newer version leaves the open one in place.
+        p.load(2, Arc::new(b"%PDF-1.7 half written".to_vec()), "");
+        assert!(matches!(next(), PdfEvent::Failed { version: 2, locked: false, .. }));
+        p.want(vec![(0, 1.0)]);
+        assert!(matches!(next(), PdfEvent::Page { version: 1, page: 0, width: 200, .. }));
     }
 }

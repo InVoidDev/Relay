@@ -11,6 +11,8 @@ blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = 
 blitz-traits = { version = "=0.3.0-beta.8", default-features = false, features = ["data-uri"] }
 anyrender = "0.16"
 anyrender_vello_cpu = { version = "0.20", default-features = false }
+anyrender_svg = { version = "0.17", default-features = false, features = ["text"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Unused directly: eframe loads fontconfig at run time, which only builds when
 # every user of the shared bindings does the same.

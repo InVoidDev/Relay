@@ -23,13 +23,14 @@ struct Live {
 
 /// Running previews by tab.
 #[derive(Default)]
-pub struct Previews { live: HashMap<u64, Live> }
+pub struct Previews { live: HashMap<u64, Live>, pub svg: HashMap<u64, crate::picture::SvgLive> }
 
 const MAX_RESOURCE: u64 = 32 << 20;
 
-pub fn supported(d: &Document) -> bool { is_markdown(d) || is_html(d) || crate::latex::is_latex(d) }
+pub fn supported(d: &Document) -> bool { is_markdown(d) || is_html(d) || is_svg(d) || crate::latex::is_latex(d) }
 fn ext(d: &Document) -> String { d.location.as_ref().map(|l| path::extension(&l.path).to_lowercase()).unwrap_or_default() }
 fn is_markdown(d: &Document) -> bool { matches!(ext(d).as_str(), "md" | "markdown" | "mdown" | "mkd") || d.syntax.contains("Markdown") }
+fn is_svg(d: &Document) -> bool { ext(d) == "svg" }
 fn is_html(d: &Document) -> bool { matches!(ext(d).as_str(), "html" | "htm" | "xhtml") || d.syntax == "HTML" }
 
 impl Previews {
@@ -38,7 +39,7 @@ impl Previews {
     /// Resources may have changed: load everything again.
     pub fn invalidate(&mut self) { for l in self.live.values_mut() { l.loaded = None; } }
     /// Ends previews whose tab no longer shows one.
-    pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); }
+    pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.svg.retain(|k, _| tabs.contains(k)); }
 }
 
 /// Reads files of the document's own machine, inside its folder only.
@@ -60,6 +61,7 @@ fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fet
 
 pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
     if a.docs.get(&doc).is_some_and(|d| crate::latex::is_latex(&d.d)) { return crate::latex::show(a, ui, tab, doc); }
+    if a.docs.get(&doc).is_some_and(|d| is_svg(&d.d)) { return if a.is_placeholder(doc) { } else { crate::picture::show_svg(a, ui, tab, doc) }; }
     let t = a.theme.clone();
     // A restored tab may still be waiting for its content.
     if a.is_placeholder(doc) { return; }

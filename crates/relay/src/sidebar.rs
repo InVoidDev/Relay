@@ -170,6 +170,10 @@ impl App {
             *l = if rest.is_empty() { to.clone() } else { to.join(&rest) };
             d.d.title = l.name().to_owned();
         }
+        for v in self.panes.iter_mut().flat_map(|p| &mut p.tabs).filter_map(|t| t.viewer_mut()).filter(|v| v.location.is_within(from)) {
+            let rest = path::relative(&v.location.path, &from.path).to_owned();
+            v.location = if rest.is_empty() { to.clone() } else { to.join(&rest) };
+        }
         let moved: Vec<Location> = self.ws.layout.expanded.iter().filter(|e| e.is_within(from)).cloned().collect();
         for e in moved {
             self.ws.layout.expanded.remove(&e);
@@ -245,7 +249,7 @@ impl App {
                 Err(e) => a.error(format!("Could not delete {}: {e}", l.name())),
                 // Tabs go with their files, unless they hold unsaved work.
                 Ok(()) => {
-                    let gone = |t: &crate::app::Tab| t.doc().and_then(|d| a.docs.get(&d)).is_some_and(|d| !d.d.dirty() && !d.d.saving && d.d.location.as_ref().is_some_and(|x| x.is_within(&l)));
+                    let gone = |t: &crate::app::Tab| t.viewer().is_some_and(|v| v.location.is_within(&l)) || t.doc().and_then(|d| a.docs.get(&d)).is_some_and(|d| !d.d.dirty() && !d.d.saving && d.d.location.as_ref().is_some_and(|x| x.is_within(&l)));
                     let tabs: Vec<u64> = a.panes.iter().flat_map(|p| &p.tabs).filter(|t| gone(t)).map(|t| t.id).collect();
                     for t in tabs { a.drop_tab(t); }
                 }
@@ -323,7 +327,7 @@ fn push(a: &App, v: &mut Vec<Row>, at: Location, depth: usize, root: bool) {
 pub fn show(a: &mut App, ui: &mut Ui) {
     let t = a.theme.clone();
     let rows = rows(a);
-    let active = a.doc().and_then(|d| d.d.location.clone());
+    let active = a.location().cloned();
     let active_id = a.doc_id();
     let reveal = a.tree.reveal.as_ref().and_then(|l| rows.iter().position(|r| matches!(r, Row::Item { at, .. } if at == l)));
     let mut todo: Vec<Box<dyn FnOnce(&mut App)>> = Vec::new();

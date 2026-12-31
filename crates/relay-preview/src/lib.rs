@@ -4,6 +4,7 @@
 //! goes through the `Fetch` callback, which only ever sees plain paths.
 
 pub mod pdf;
+pub mod picture;
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;

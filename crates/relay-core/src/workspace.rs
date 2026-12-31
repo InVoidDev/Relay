@@ -33,6 +33,9 @@ pub struct TabState {
     /// The next file looked at takes the place of this tab.
     #[serde(default)]
     pub temporary: bool,
+    /// A document or picture that is shown, not edited.
+    #[serde(default)]
+    pub view: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -2290,6 +2290,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fontdb"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
+dependencies = [
+ "fontconfig-parser",
+ "log",
+ "memmap2",
+ "slotmap",
+ "tinyvec",
+]
+
+[[package]]
 name = "fontique"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5250,8 +5263,9 @@ dependencies = [
  "eframe",
  "egui",
  "env_logger",
- "fontdb",
+ "fontdb 0.23.0",
  "futures",
+ "image",
  "libc",
  "log",
  "regex",
@@ -5309,6 +5323,7 @@ name = "relay-preview"
 version = "0.1.0"
 dependencies = [
  "anyrender",
+ "anyrender_svg",
  "anyrender_vello_cpu",
  "blitz-dom",
  "blitz-html",
@@ -5316,6 +5331,7 @@ dependencies = [
  "blitz-traits",
  "fontique 0.14.0",
  "hayro",
+ "image",
  "pulldown-cmark",
 ]
 
@@ -7031,6 +7047,7 @@ dependencies = [
  "data-url",
  "filtra_types",
  "flate2",
+ "fontdb 0.24.0",
  "harfrust 0.16.2",
  "imagesize",
  "kurbo",

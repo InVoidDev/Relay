@@ -447,3 +447,120 @@ fn several_files_open_in_order_without_duplicates() {
         assert_eq!((titles(&a, 1), a.docs.len(), a.panes[0].tabs.len()), (vec!["a".to_owned(), "remote".into()], 4, 4));
     }
 }
+
+/// A document with one line of text per page.
+fn pdf(pages: &[&str]) -> Vec<u8> {
+    let mut o = vec!["<</Type/Catalog/Pages 2 0 R>>".to_owned(), format!("<</Type/Pages/Kids[{}]/Count {}>>", (0..pages.len()).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect::<String>(), pages.len()), "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".into()];
+    for (i, t) in pages.iter().enumerate() {
+        let s = format!("BT /F1 12 Tf 20 70 Td ({t}) Tj ET");
+        o.push(format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Resources<</Font<</F1 3 0 R>>>>/Contents {} 0 R>>", 5 + 2 * i));
+        o.push(format!("<</Length {}>>stream\n{s}\nendstream", s.len()));
+    }
+    let (mut out, mut at) = (b"%PDF-1.4\n".to_vec(), String::new());
+    for (i, o) in o.iter().enumerate() { at += &format!("{:010} 00000 n \n", out.len()); out.extend(format!("{} 0 obj{o}endobj\n", i + 1).bytes()); }
+    let x = out.len();
+    out.extend(format!("xref\n0 {n}\n0000000000 65535 f \n{at}trailer<</Size {n}/Root 1 0 R>>\nstartxref\n{x}\n%%EOF", n = o.len() + 1).bytes());
+    out
+}
+type Shown = (Option<(usize, usize)>, Option<String>);
+fn viewed(a: &App) -> Shown { a.tab().and_then(|t| t.viewer()).map(|v| v.state()).unwrap_or_default() }
+
+#[test]
+fn documents_and_pictures_open_in_viewer_tabs_on_every_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let dir = d.path().join("p");
+    std::fs::create_dir(&dir).unwrap();
+    let here = |n: &str| Location::local(dir.join(n).to_str().unwrap());
+    let names: Vec<String> = (0..40).map(|i| format!("Page {i} needle")).collect();
+    std::fs::write(dir.join("book.pdf"), pdf(&names.iter().map(String::as_str).collect::<Vec<_>>())).unwrap();
+    a.open(here("book.pdf"));
+    until(&mut a, "the document", |a| viewed(a) == (Some((40, 0)), None));
+    assert!(a.docs.is_empty(), "it is not opened as text");
+    // Search reads the pages that were never shown, too.
+    a.tab_mut().unwrap().viewer_mut().unwrap().pages().unwrap().search_for("NEEDLE");
+    let pages = |a: &mut App| { let v = a.tab_mut().unwrap().viewer_mut().unwrap().pages().unwrap(); (v.found(), v.drawn_scale()) };
+    let t = Instant::now();
+    while pages(&mut a).0 < 40 { assert!(t.elapsed() < Duration::from_secs(15)); frame(&mut a); std::thread::sleep(Duration::from_millis(3)); }
+    a.tab_mut().unwrap().viewer_mut().unwrap().pages().unwrap().select_page(0);
+    assert_eq!(a.tab_mut().unwrap().viewer_mut().unwrap().pages().unwrap().selection().as_deref(), Some("Page 0 needle"));
+    // The whole page is visible at first; the zoom commands work on it.
+    let fitted = pages(&mut a).1;
+    commands::run(&mut a, Cmd::ZoomIn);
+    frame(&mut a);
+    assert!((pages(&mut a).1 / fitted - 1.2).abs() < 0.01);
+    commands::run(&mut a, Cmd::ZoomReset);
+    frame(&mut a);
+    assert_eq!(pages(&mut a).1, fitted);
+
+    // Splitting shows it twice, moving keeps it, and a new version replaces it.
+    commands::run(&mut a, Cmd::SplitRight);
+    until(&mut a, "the second view", |a| viewed(a).0 == Some((40, 0)));
+    assert_eq!(a.panes.len(), 2);
+    commands::run(&mut a, Cmd::ClosePane);
+    assert_eq!(a.panes[0].tabs.len(), 1, "the same document is not shown twice in one pane");
+    std::fs::write(dir.join("book.pdf"), b"%PDF-1.4 being written").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    a.check_visible_views();
+    until(&mut a, "the damaged version", |a| viewed(a).1.is_some());
+    assert_eq!(a.tab_mut().unwrap().viewer_mut().unwrap().pages().unwrap().count(), 40, "the last good version stays");
+    std::fs::write(dir.join("book.pdf"), pdf(&["One", "Two"])).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    a.check_visible_views();
+    until(&mut a, "the new version", |a| viewed(a) == (Some((2, 0)), None));
+
+    // Pictures, also without a telling name; anything broken explains itself.
+    let mut img = image::RgbaImage::from_pixel(30, 20, image::Rgba([9, 9, 9, 100]));
+    img.put_pixel(1, 1, image::Rgba([0; 4]));
+    img.save(dir.join("icon.png")).unwrap();
+    std::fs::copy(dir.join("icon.png"), dir.join("nameless")).unwrap();
+    std::fs::write(dir.join("broken.png"), b"\x89PNG\r\n\x1a\nnothing").unwrap();
+    std::fs::write(dir.join("locked.pdf"), include_bytes!("../../relay-preview/testdata/locked.pdf")).unwrap();
+    for n in ["icon.png", "nameless"] { a.open(here(n)); until(&mut a, n, |a| a.location() == Some(&here(n)) && viewed(a) == (Some((30, 20)), None)); }
+    a.open(here("broken.png"));
+    until(&mut a, "the reason", |a| viewed(a).1.is_some_and(|e| e.contains("damaged")));
+    a.open(here("locked.pdf"));
+    until(&mut a, "the question", |a| viewed(a).1.is_some_and(|e| e.contains("password")));
+    a.tab_mut().unwrap().viewer_mut().unwrap().enter("open-me");
+    until(&mut a, "the unlocked document", |a| viewed(a) == (Some((1, 0)), None));
+
+    let Some((mut s, id)) = add_server(&mut a, d.path(), "one") else { return };
+    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    std::fs::write(home.join("far.pdf"), pdf(&["Far", "away"])).unwrap();
+    a.join(&id);
+    until(&mut a, "the server", |a| shows(a, "far.pdf"));
+    a.open(Location::new(id.clone(), home.join("far.pdf").to_str().unwrap()));
+    until(&mut a, "the remote document", |a| viewed(a) == (Some((2, 0)), None));
+    s.stop();
+    a.disconnect(&id);
+    for _ in 0..5 { frame(&mut a); }
+    assert_eq!(viewed(&a), (Some((2, 0)), None), "it stays readable without the connection");
+    a.shutdown();
+    drop(a);
+    let mut a = start(d.path());
+    assert_eq!(a.location().unwrap().name(), "far.pdf");
+    frame(&mut a);
+    assert_eq!(viewed(&a), (None, None), "it waits for its server");
+    let p = a.panes[0].tabs.iter().position(|t| t.shows(&here("book.pdf"))).unwrap();
+    a.panes[0].active = p;
+    a.on_tab_shown();
+    until(&mut a, "the restored document", |a| viewed(a) == (Some((2, 0)), None));
+}
+
+#[test]
+fn drawings_are_edited_beside_their_picture() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let f = d.path().join("a.svg");
+    std::fs::write(&f, "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='5' height='5'/></svg>").unwrap();
+    a.open(Location::local(f.to_str().unwrap()));
+    until(&mut a, "the source", |a| a.doc().is_some());
+    commands::run(&mut a, Cmd::TogglePreview);
+    let state = |a: &App| { let t = a.tab().unwrap().id; a.previews.svg.get(&t).map(|s| (s.state().0, s.state().1.is_some())) };
+    until(&mut a, "the drawing", |a| state(a) == Some((Some(a.doc().unwrap().d.buffer.version), false)));
+    let before = state(&a).unwrap().0;
+    a.edit(|b| b.insert("<", relay_core::buffer::Group::Typing));
+    until(&mut a, "the mistake", |a| state(a) == Some((before, true)));
+    a.edit(|b| { b.undo(); });
+    until(&mut a, "the drawing again", |a| state(a).is_some_and(|s| !s.1 && s.0 != before));
+}

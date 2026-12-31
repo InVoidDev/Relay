@@ -72,6 +72,9 @@ pub fn run(a: &mut App, c: Cmd) {
         SplitLines => a.select(|b| b.split_into_lines()),
         AddCaretUp => a.select(|b| b.add_caret_vertically(false)),
         AddCaretDown => a.select(|b| b.add_caret_vertically(true)),
+        Find | FindNext | FindPrev | GotoLine if a.tab().is_some_and(|t| t.viewer().is_some_and(|v| v.is_pdf())) => if let Some(p) = a.tab_mut().and_then(|t| t.viewer_mut()?.pages()) {
+            match c { Find => p.find(), GotoLine => p.ask_page(), c => p.find_step(c == FindNext) }
+        },
         Find | Replace => {
             let sel = a.doc().map(|d| d.d.buffer.slice(d.d.buffer.main().range())).filter(|s| !s.is_empty() && !s.contains('\n'));
             let f = a.find.get_or_insert_with(FindBar::default);
@@ -105,6 +108,7 @@ pub fn run(a: &mut App, c: Cmd) {
         SplitClose => a.single_pane(),
         FocusNextPane | FocusPrevPane => { a.pane = a.neighbour(c == FocusNextPane); focus_editor(a); a.on_tab_shown(); }
         MoveToNextPane => a.move_to_next_pane(),
+        ZoomIn | ZoomOut | ZoomReset if a.tab().is_some_and(|t| t.viewer().is_some()) => if let Some(v) = a.tab_mut().and_then(|t| t.viewer_mut()) { v.zoom(match c { ZoomIn => Some(1.2), ZoomOut => Some(1.0 / 1.2), _ => None }) },
         ZoomIn | ZoomOut | ZoomReset => {
             let s = &mut a.settings;
             s.font_size = match c { ZoomIn => s.font_size + 1.0, ZoomOut => s.font_size - 1.0, _ => 13.0 }.clamp(7.0, 40.0);
@@ -112,7 +116,7 @@ pub fn run(a: &mut App, c: Cmd) {
         }
         TogglePreview => {
             let ok = a.doc().is_some_and(|d| crate::preview::supported(&d.d));
-            if ok { if let Some(t) = a.tab_mut() { t.preview ^= true; } } else { a.note("Preview is available for Markdown, HTML and LaTeX"); }
+            if ok { if let Some(t) = a.tab_mut() { t.preview ^= true; } } else { a.note("Preview is available for Markdown, HTML, SVG and LaTeX"); }
         }
         SetSyntax => {
             let e = highlight::syntax_names().into_iter().map(|n| Entry::new(n, "", move |a: &mut App| if let Some(d) = a.doc_id() { a.set_syntax(d, n) })).collect();
@@ -210,13 +214,16 @@ pub fn run(a: &mut App, c: Cmd) {
 pub fn possible(a: &App, c: Cmd) -> bool {
     use Cmd::*;
     let doc = a.doc();
+    let pdf = a.tab().and_then(|t| t.viewer()).is_some_and(|v| v.is_pdf());
     let git = || doc.is_some_and(|d| d.git_base.is_some());
     match c {
+        Find | FindNext | FindPrev | GotoLine if pdf => true,
+        RevealInSidebar => a.location().is_some(),
         Save | SaveAs | Undo | Redo | Indent | Unindent | ToggleComment | DuplicateLine | DeleteLine | JoinLines | MoveLineUp | MoveLineDown | UpperCase | LowerCase
         | SortLines | Autocomplete | FoldToggle | FoldAll | UnfoldAll | SelectAll | SelectWord | SelectAllOccurrences | SelectLine | SelectBrackets | SplitLines
         | AddCaretUp | AddCaretDown | Find | Replace | FindNext | FindPrev | GotoSymbol | GotoLine | MatchBracket | SetSyntax => doc.is_some(),
         RevertFile => doc.is_some_and(|d| d.d.dirty()),
-        LocalHistory | RevealInSidebar | Build | BuildSelect => doc.is_some_and(|d| d.d.location.is_some()),
+        LocalHistory | Build | BuildSelect => doc.is_some_and(|d| d.d.location.is_some()),
         TogglePreview => doc.is_some_and(|d| crate::preview::supported(&d.d)),
         CloseTab | MoveToNextPane => a.tab().is_some(),
         NextTab | PrevTab => a.panes[a.pane].tabs.len() > 1,
@@ -241,7 +248,7 @@ pub fn plain_options<'a>(t: &'a crate::theme::Theme, s: &'a relay_core::settings
     }
 }
 
-fn here(a: &App) -> Option<Location> { a.doc().and_then(|d| d.d.location.as_ref()?.parent()).or_else(|| a.ws.roots().next()) }
+fn here(a: &App) -> Option<Location> { a.location().and_then(|l| l.parent()).or_else(|| a.ws.roots().next()) }
 
 pub fn focus_editor(a: &mut App) { if let Some(t) = a.tab_mut() { t.view.want_focus = true; } }
 
@@ -260,7 +267,7 @@ pub fn terminal_choices(a: &App, dir: Option<Location>) -> Vec<Entry> {
 }
 
 fn repo(a: &App) -> Option<(MachineId, String)> {
-    let l = a.doc().and_then(|d| d.d.location.clone()).or_else(|| a.ws.roots().next())?;
+    let l = a.location().cloned().or_else(|| a.ws.roots().next())?;
     a.repo(&l).map(|(l, _)| (l.machine.clone(), l.path.clone()))
 }
 fn git_run(a: &mut App, args: Vec<String>) {

@@ -17,6 +17,7 @@ mod merge_view;
 mod pages;
 mod palette;
 mod panes;
+mod picture;
 mod preview;
 mod servers;
 mod settings_ui;
@@ -26,6 +27,7 @@ mod terminal_view;
 mod tests;
 mod theme;
 mod ui;
+mod viewer;
 
 use relay_core::persist::Dirs;
 use std::time::Instant;
