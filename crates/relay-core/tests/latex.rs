@@ -155,7 +155,7 @@ fn a_machine_without_latex_says_so() {
     // Only what the preview itself needs.
     let bin = s.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for p in ["sh", "mktemp", "rm", "apt-get"] { std::os::unix::fs::symlink(if p == "apt-get" { "/bin/true".into() } else { format!("/usr/bin/{p}") }, bin.join(p)).unwrap(); }
+    for (to, n) in [("/bin/sh", "sh"), ("/usr/bin/mktemp", "mktemp"), ("/bin/rm", "rm"), ("/usr/bin/true", "apt-get")] { std::os::unix::fs::symlink(to, bin.join(n)).unwrap(); }
     s.stop();
     s.extra = format!("SetEnv PATH={}\n", bin.display());
     s.start();

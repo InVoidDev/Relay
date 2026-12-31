@@ -749,11 +749,14 @@ fn terminals_copy_and_paste() {
     assert!(text(&a).contains(line), "{}", text(&a));
 
     let key = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
-    let (ctrl, both) = (Modifiers::CTRL | Modifiers::COMMAND, Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND);
+    // On macOS both are Cmd shortcuts, which arrive as events, and Ctrl is only that.
+    let mac = cfg!(target_os = "macos");
+    let (ctrl, both) = (if mac { Modifiers::CTRL } else { Modifiers::CTRL | Modifiers::COMMAND }, Modifiers::CTRL | Modifiers::SHIFT | Modifiers::COMMAND);
+    let copy = || if mac { Event::Copy } else { key(Key::C, both) };
     let copied = |o: &egui::FullOutput| o.platform_output.commands.iter().find_map(|c| if let OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
     let asked = |o: &egui::FullOutput| o.viewport_output.values().flat_map(|v| &v.commands).any(|c| matches!(c, ViewportCommand::RequestPaste));
     // Without a selection there is nothing to copy, and nothing else happens.
-    let o = output(&mut a, vec![key(Key::C, both)]);
+    let o = output(&mut a, vec![copy()]);
     assert_eq!(copied(&o), None);
     // Selected with the mouse over two lines.
     let r = a.ctx.read_response(egui::Id::unique(("term", a.terms[0].id))).unwrap().rect;
@@ -762,14 +765,16 @@ fn terminals_copy_and_paste() {
     pointer(&mut a, from, Some(true));
     for i in 1..=4 { pointer(&mut a, from + (to - from) * (i as f32 / 4.0), None); }
     pointer(&mut a, to, Some(false));
-    let o = output(&mut a, vec![key(Key::C, both)]);
+    let o = output(&mut a, vec![copy()]);
     let s = copied(&o).expect("something is copied");
     assert!(s.starts_with(&line[..8]) && s.contains("\n"), "{s:?}");
     // Asked for with Ctrl+Shift+V, the text arrives as an event.
-    let before = text(&a);
-    let o = output(&mut a, vec![key(Key::V, both)]);
-    assert!(asked(&o) && a.ws.layout.terminal);
-    assert_eq!(text(&a), before, "the key itself types nothing");
+    if !mac {
+        let before = text(&a);
+        let o = output(&mut a, vec![key(Key::V, both)]);
+        assert!(asked(&o) && a.ws.layout.terminal);
+        assert_eq!(text(&a), before, "the key itself types nothing");
+    }
     // Ctrl+C interrupts, even with a selection.
     input(&mut a, vec![Event::ModifiersChanged(ctrl)]);
     pointer(&mut a, from, Some(true));

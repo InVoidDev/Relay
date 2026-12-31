@@ -50,6 +50,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Known problems of dependencies
         run: |
+          # An optional part of `keyring` that nothing here uses, see .cargo/audit.toml.
+          [ -z "$(cargo tree --locked --workspace --target all -e all -i zbus@4.4.0 2> /dev/null)" ]
           curl -sSfLo audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
           echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  audit.tgz" | sha256sum -c
           mkdir "$RUNNER_TEMP/audit" && tar -xzf audit.tgz -C "$RUNNER_TEMP/audit" --strip-components=1 && rm audit.tgz
@@ -67,7 +69,8 @@ jobs:
     steps:
       - name: Install the build tools
         run: |
-          dnf install -q -y --enablerepo=powertools gcc gcc-c++ make cmake git tar gzip binutils dbus-devel pkgconf-pkg-config python3 file > /dev/null
+          dnf install -q -y --enablerepo=powertools gcc gcc-c++ make cmake git tar gzip binutils dbus-devel pkgconf-pkg-config python3.11 file > /dev/null
+          alternatives --set python3 /usr/bin/python3.11
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" > /dev/null 2>&1
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -436,7 +436,7 @@ mod tests {
             for f in x y; do for k in clean smudge process; do git config filter.$f.$k "$e"; done; git config filter.$f.required true; done
             for k in diff.external diff.d.command diff.d.textconv core.pager pager.log pager.status core.sshCommand core.askPass gpg.program credential.helper core.alternateRefsCommand; do git config $k "$e"; done
             git config log.showSignature true; git config uploadpack.packObjectsHook "$e"
-            touch -d 2001-01-01 f; echo changed >> g; echo new > h"#);
+            touch -t 200101010000 f; echo changed >> g; echo new > h"#);
         let r = root.join("r");
         let dir = r.to_str().unwrap();
         look(dir, &format!("{dir}/g")).await;
@@ -483,7 +483,7 @@ mod tests {
         sh(&root, r#"git init -q sub; cd sub; echo a > f; git add f; git commit -qm one; cd ..; git init -q r; cd r
             git -c protocol.file.allow=always submodule --quiet add "$PWD/../sub" s; echo x > gone; git add gone; git commit -qm one
             cd s; git config core.fsmonitor "touch $PWD/../../ran; false"; git config filter.z.clean "touch $PWD/../../ran; cat"; echo '* filter=z' > "$(git rev-parse --git-dir)/info/attributes" 2>/dev/null || { mkdir -p "$(git rev-parse --git-dir)/info"; echo '* filter=z' > "$(git rev-parse --git-dir)/info/attributes"; }
-            touch -d 2001-01-01 f; cd ..
+            touch -t 200101010000 f; cd ..
             git config core.repositoryformatversion 1; git config extensions.partialClone origin; git config remote.origin.promisor true; git config protocol.ext.allow always
             git config remote.origin.url "ext::sh -c touch% $PWD/../ran"; b=$(git rev-parse HEAD:gone); rm -f .git/objects/$(echo $b | cut -c1-2)/$(echo $b | cut -c3-)"#);
         let r = root.join("r");
