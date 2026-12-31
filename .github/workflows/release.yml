@@ -40,10 +40,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install what the tests use
+        timeout-minutes: 15
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -qq -y --no-install-recommends libdbus-1-dev pkg-config openssh-server bubblewrap git tmux \
-            texlive-latex-recommended texlive-latex-extra texlive-xetex texlive-luatex texlive-bibtex-extra biber lmodern > /dev/null
+          # Downloads stall now and then. Only they are cut short, never the installation.
+          packages="libdbus-1-dev pkg-config openssh-server bubblewrap git tmux
+            texlive-latex-recommended texlive-latex-extra texlive-xetex texlive-luatex texlive-bibtex-extra biber lmodern"
+          for _ in 1 2 3; do
+            sudo timeout 60 apt-get update -qq && sudo timeout 180 apt-get install -qq -y --download-only --no-install-recommends $packages > /dev/null && break
+          done
+          sudo apt-get install -qq -y --no-install-recommends $packages > /dev/null
           # Ubuntu denies sandboxes to programs it does not know.
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
