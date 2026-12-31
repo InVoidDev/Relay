@@ -4,6 +4,8 @@ pub mod buffer;
 pub mod build;
 pub mod document;
 pub mod engine;
+#[cfg(test)]
+mod fault;
 pub mod git;
 pub mod highlight;
 pub mod layout;

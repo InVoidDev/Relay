@@ -282,6 +282,21 @@ impl Machine for SshMachine {
         self.op(&c, c.sftp.remove_file(path)).await
     }
 
+    async fn remove_dir(&self, path: &str) -> FsResult<()> {
+        let c = self.conn()?;
+        self.op(&c, c.sftp.remove_dir(path)).await
+    }
+
+    async fn settle(&self, path: &str) -> FsResult<()> {
+        let c = self.conn()?;
+        match self.op(&c, c.sftp.open_with_flags(path, OpenFlags::WRITE)).await {
+            Ok(f) => self.op(&c, async { f.sync_all().await }).await,
+            Err(FsError::Disconnected) => Err(FsError::Disconnected),
+            // A read-only file cannot be opened for this. The server writes it out in time.
+            Err(_) => Ok(()),
+        }
+    }
+
     async fn remove_tree(&self, path: &str) -> FsResult<()> {
         if !path.starts_with('/') || crate::path::normalize(path) == "/" {
             return Err(FsError::Other("refusing to delete this path".into()));

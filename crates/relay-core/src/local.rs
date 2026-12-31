@@ -143,6 +143,150 @@ fn open_below(root: &str, path: &str) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Whether two names are one file whose name differs only in upper and lower
+/// case, on a disk that takes them for equal.
+#[cfg(unix)]
+fn only_case(from: &str, to: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &str| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let name = crate::path::name(to);
+    from != to && from.to_lowercase() == to.to_lowercase() && id(from).is_some() && id(from) == id(to)
+        // Two names of one file would both be listed.
+        && std::fs::read_dir(crate::path::parent(to).unwrap_or("/")).is_ok_and(|mut d| !d.any(|e| e.is_ok_and(|e| e.file_name() == name)))
+}
+
+/// Gives a file a name that nothing has yet, without a moment in which
+/// something that appears there could be replaced.
+#[cfg(unix)]
+fn rename_new(from: &str, to: &str) -> std::io::Result<()> {
+    if only_case(from, to) { return std::fs::rename(from, to); }
+    match rename_exclusive(from, to) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)) => rename_linked(from, to),
+        r => r,
+    }
+}
+
+/// The same for file systems without such an operation.
+#[cfg(unix)]
+fn rename_linked(from: &str, to: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() { return Err(std::io::ErrorKind::AlreadyExists.into()); }
+    // A folder never replaces anything but an empty folder.
+    if std::fs::symlink_metadata(from)?.is_dir() { return std::fs::rename(from, to); }
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        // Not even links, as on FAT. Only here a moment remains.
+        Err(_) => std::fs::rename(from, to),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(from: &str, to: &str) -> std::io::Result<()> {
+    let (f, t) = (std::ffi::CString::new(from)?, std::ffi::CString::new(to)?);
+    // SAFETY: both paths end with a zero. A plain system call, as older C libraries lack the function.
+    #[cfg(target_os = "linux")]
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), 1u32 /* RENAME_NOREPLACE */) };
+    // SAFETY: both paths end with a zero.
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rename_exclusive(_: &str, _: &str) -> std::io::Result<()> { Err(std::io::Error::from_raw_os_error(libc::ENOSYS)) }
+
+#[cfg(unix)]
+fn rename_over(from: &str, to: &str) -> std::io::Result<()> {
+    std::fs::rename(from, to)?;
+    // So that the new name, too, survives a loss of power.
+    if let Some(d) = crate::path::parent(to).and_then(|d| std::fs::File::open(d).ok()) { let _ = d.sync_all(); }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod win {
+    use std::io::{Error, Result};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32, a: *mut std::ffi::c_void, b: *mut std::ffi::c_void) -> i32;
+    }
+    /// With the prefix that allows long paths where one is needed.
+    fn wide(p: &str) -> Vec<u16> {
+        let mut p = p.replace('/', "\\");
+        if p.len() > 240 && p.as_bytes().get(1) == Some(&b':') { p = format!("\\\\?\\{p}"); }
+        std::ffi::OsStr::new(&p).encode_wide().chain([0]).collect()
+    }
+    /// Fails if the new name is taken; one that differs only in case is not.
+    pub fn move_new(from: &str, to: &str) -> Result<()> {
+        // SAFETY: both paths end with a zero. 8 means to wait until it is on the disk.
+        if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 8) } != 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    }
+    /// Keeps the access list, attributes and streams of the replaced file.
+    pub fn replace(from: &str, to: &str) -> Result<()> {
+        // With a name for the old file, no failure can leave neither of both.
+        let aside = format!("{to}.relay-{:08x}", rand::random::<u32>());
+        // SAFETY: all paths end with a zero.
+        let ok = unsafe { ReplaceFileW(wide(to).as_ptr(), wide(from).as_ptr(), wide(&aside).as_ptr(), 0, null_mut(), null_mut()) } != 0;
+        let e = Error::last_os_error();
+        if ok { let _ = std::fs::remove_file(&aside); return Ok(()); }
+        if std::fs::symlink_metadata(&aside).is_ok() && std::fs::symlink_metadata(to).is_err() { move_new(&aside, to)?; }
+        // Unknown to this disk or share: a plain replacement is as atomic.
+        if matches!(e.raw_os_error(), Some(1 | 50 | 87 | 120)) { return std::fs::rename(from, to); }
+        Err(e)
+    }
+}
+#[cfg(windows)]
+fn rename_new(from: &str, to: &str) -> std::io::Result<()> { win::move_new(from, to) }
+#[cfg(windows)]
+fn rename_over(from: &str, to: &str) -> std::io::Result<()> { win::replace(from, to) }
+
+/// Gives `new` the access list and other attributes of `old`. `false` if that
+/// is impossible, or if `old` has several names that would come apart.
+#[cfg(unix)]
+fn copy_metadata(old: &str, new: &str) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata(old)?.nlink() > 1 { return Ok(false); }
+    let (o, n) = (std::ffi::CString::new(old)?, std::ffi::CString::new(new)?);
+    #[cfg(target_os = "macos")]
+    // SAFETY: both paths end with a zero, and no state is passed.
+    return Ok(unsafe { libc::copyfile(o.as_ptr(), n.as_ptr(), std::ptr::null_mut(), libc::COPYFILE_ACL | libc::COPYFILE_XATTR) } == 0);
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the paths and names end with a zero, and lengths are those of the buffers.
+        let list = |p: &std::ffi::CString| fetch(|b, n| unsafe { libc::listxattr(p.as_ptr(), b.cast(), n) });
+        let get = |p: &std::ffi::CString, k: &std::ffi::CString| fetch(|b, n| unsafe { libc::getxattr(p.as_ptr(), k.as_ptr(), b.cast(), n) });
+        let names = match list(&o) { Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => return Ok(true), r => r? };
+        for k in names.split(|b| *b == 0).filter(|k| !k.is_empty()) {
+            let k = std::ffi::CString::new(k)?;
+            let v = get(&o, &k)?;
+            if get(&n, &k).is_ok_and(|x| x == v) { continue; }
+            // SAFETY: as above.
+            if unsafe { libc::setxattr(n.as_ptr(), k.as_ptr(), v.as_ptr().cast(), v.len(), 0) } != 0 { return Ok(false); }
+        }
+        // An access list that only the new file has comes from its folder.
+        Ok(!list(&n)?.split(|b| *b == 0).any(|k| k == b"system.posix_acl_access" && !names.split(|b| *b == 0).any(|x| x == k)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    { let _ = (o, n); Ok(true) }
+}
+/// Replacing a file keeps them by itself.
+#[cfg(windows)]
+fn copy_metadata(_: &str, _: &str) -> std::io::Result<bool> { Ok(true) }
+
+/// Calls something that fills a buffer or, without one, tells its size.
+#[cfg(target_os = "linux")]
+fn fetch(f: impl Fn(*mut u8, usize) -> isize) -> std::io::Result<Vec<u8>> {
+    let n = f(std::ptr::null_mut(), 0);
+    if n < 0 { return Err(std::io::Error::last_os_error()); }
+    let mut v = vec![0u8; n as usize];
+    let n = if v.is_empty() { 0 } else { f(v.as_mut_ptr(), v.len()) };
+    if n < 0 { return Err(std::io::Error::last_os_error()); }
+    v.truncate(n as usize);
+    Ok(v)
+}
+
 #[async_trait]
 impl Machine for LocalMachine {
     fn id(&self) -> &MachineId {
@@ -210,17 +354,34 @@ impl Machine for LocalMachine {
     }
 
     async fn rename(&self, from: &str, to: &str) -> FsResult<()> {
-        // A case-only rename targets the same file on case-insensitive disks.
-        let same_file = cfg!(any(windows, target_os = "macos")) && from.eq_ignore_ascii_case(to);
-        if !same_file && tokio::fs::symlink_metadata(to).await.is_ok() {
-            return Err(FsError::Exists);
-        }
-        Ok(tokio::fs::rename(from, to).await?)
+        let (from, to) = (from.to_owned(), to.to_owned());
+        Ok(tokio::task::spawn_blocking(move || rename_new(&from, &to)).await.map_err(FsError::other)??)
     }
 
     async fn replace(&self, from: &str, to: &str) -> FsResult<bool> {
-        tokio::fs::rename(from, to).await?;
-        Ok(true)
+        let (from, to) = (from.to_owned(), to.to_owned());
+        match tokio::task::spawn_blocking(move || rename_over(&from, &to)).await.map_err(FsError::other)? {
+            // Files that are mounted by themselves, as in containers.
+            Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => Ok(false),
+            r => Ok(r.map(|()| true)?),
+        }
+    }
+
+    async fn settle(&self, path: &str) -> FsResult<()> {
+        // Windows only does this for files opened for writing, which a
+        // read-only one cannot be. What was written has been flushed already.
+        let f = tokio::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(path).await;
+        if cfg!(windows) && f.is_err() { return Ok(()); }
+        Ok(f?.sync_all().await?)
+    }
+
+    async fn keep_metadata(&self, old: &str, new: &str) -> FsResult<bool> {
+        let (old, new) = (old.to_owned(), new.to_owned());
+        Ok(tokio::task::spawn_blocking(move || copy_metadata(&old, &new)).await.map_err(FsError::other)??)
+    }
+
+    async fn remove_dir(&self, path: &str) -> FsResult<()> {
+        Ok(tokio::fs::remove_dir(path).await?)
     }
 
     async fn mkdir(&self, path: &str) -> FsResult<()> {
@@ -333,5 +494,51 @@ fn terminate_group(pid: Option<u32>, force: bool) {
             c.arg("/F");
         }
         let _ = c.output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nothing_is_replaced_by_renaming() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| crate::path::from_native(&d.path().join(n));
+        let read = |n: &str| std::fs::read_to_string(d.path().join(n)).unwrap();
+        let m = LocalMachine::default();
+        for n in ["a", "b"] { std::fs::write(d.path().join(n), n).unwrap(); }
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        assert_eq!(m.rename(&at("a"), &at("b")).await, Err(FsError::Exists));
+        assert_eq!(m.rename(&at("dir"), &at("b")).await, Err(FsError::Exists));
+        assert!(m.rename(&at("a"), &at("dir")).await.is_err());
+        assert_eq!((read("a"), read("b")), ("a".into(), "b".into()));
+        m.rename(&at("a"), &at("c")).await.unwrap();
+        // The same name in other letters is no other file.
+        m.rename(&at("c"), &at("C")).await.unwrap();
+        assert!(m.list(&at("")).await.unwrap().iter().any(|e| e.name == "C"));
+        m.rename(&at("dir"), &at("DIR")).await.unwrap();
+        assert_eq!(read("C"), "a");
+        assert_eq!(m.rename(&at("none"), &at("x")).await, Err(FsError::NotFound));
+
+        // Many at once: one wins, and nobody's file is lost.
+        for i in 0..32 { std::fs::write(d.path().join(format!("r{i}")), i.to_string()).unwrap(); }
+        let done = futures::future::join_all((0..32).map(|i| { let (f, t) = (at(&format!("r{i}")), at("one")); async move { LocalMachine::default().rename(&f, &t).await.is_ok() } })).await;
+        assert_eq!(done.iter().filter(|d| **d).count(), 1);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('r')).count(), 31);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn renaming_without_help_of_the_system() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |n: &str| d.path().join(n).to_str().unwrap().to_owned();
+        for n in ["a", "b"] { std::fs::write(at(n), n).unwrap(); }
+        assert_eq!(rename_linked(&at("a"), &at("b")).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        rename_linked(&at("a"), &at("c")).unwrap();
+        assert!(std::fs::metadata(at("a")).is_err() && std::fs::read(at("c")).unwrap() == b"a" && std::fs::read(at("b")).unwrap() == b"b");
+        // Two names of one file are two files here.
+        std::fs::hard_link(at("b"), at("B")).unwrap_or(());
+        if std::fs::read_dir(d.path()).unwrap().count() == 3 { assert!(!only_case(&at("b"), &at("B"))); assert!(rename_new(&at("b"), &at("B")).is_err()); }
     }
 }

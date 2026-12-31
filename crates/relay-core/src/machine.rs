@@ -268,8 +268,18 @@ pub trait Machine: Send + Sync {
     async fn replace(&self, from: &str, to: &str) -> FsResult<bool>;
     async fn mkdir(&self, path: &str) -> FsResult<()>;
     async fn remove_file(&self, path: &str) -> FsResult<()>;
+    /// Removes a directory that is empty, and fails for any other.
+    async fn remove_dir(&self, path: &str) -> FsResult<()>;
     /// Removes a directory and its contents without following symlinks.
     async fn remove_tree(&self, path: &str) -> FsResult<()>;
+
+    /// Makes what was written to a file outlast a failure of the machine, as
+    /// far as it can. Called before the only other copy is deleted.
+    async fn settle(&self, _path: &str) -> FsResult<()> { Ok(()) }
+    /// Gives `new`, which is about to replace `old`, what a file has besides its
+    /// content, owner and mode, such as access lists. `Ok(false)` means that
+    /// replacing the file would lose something.
+    async fn keep_metadata(&self, _old: &str, _new: &str) -> FsResult<bool> { Ok(true) }
 
     async fn open_read(&self, path: &str) -> FsResult<Reader>;
     /// Opens a new file for streaming; fails if it already exists.

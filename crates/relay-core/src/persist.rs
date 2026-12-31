@@ -54,10 +54,16 @@ pub fn private_dir(p: &Path) -> std::io::Result<()> {
 
 /// Atomic replacement. Temporary files are created with owner-only access.
 pub fn write_atomic(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(p, |w| w.write_all(data))
+}
+
+/// The same for content that is produced while it is written.
+pub fn write_atomic_with(p: &Path, f: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> std::io::Result<()> {
     let dir = p.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let mut t = tempfile::NamedTempFile::new_in(dir)?;
-    t.write_all(data)?;
+    let mut t = std::io::BufWriter::with_capacity(64 << 10, tempfile::NamedTempFile::new_in(dir)?);
+    f(&mut t)?;
+    let t = t.into_inner().map_err(|e| e.into_error())?;
     t.as_file().sync_all()?;
     t.persist(p).map_err(|e| e.error)?;
     Ok(())
