@@ -123,8 +123,10 @@ fn run() -> anyhow::Result<()> {
     dirs.create()?;
     if instance::forward(&dirs, &open) { return Ok(()); }
     let [w, h] = app::window_size(&dirs);
+    // On macOS, the one of the application itself is to stay.
+    let icon = if cfg!(target_os = "macos") { egui::IconData::default() } else { icons::window_icon() };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Relay").with_app_id("relay").with_icon(icons::window_icon()).with_inner_size([w, h]).with_min_inner_size([480.0, 320.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_title("Relay").with_app_id("relay").with_icon(icon).with_inner_size([w, h]).with_min_inner_size([480.0, 320.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("Relay", options, Box::new(move |cc| {
