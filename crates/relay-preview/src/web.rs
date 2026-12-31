@@ -198,6 +198,8 @@ impl Chrome {
             if let Some(v) = std::env::var_os(k) { c.env(k, v); }
         }
         for k in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"] { c.env(k, dir); }
+        // Without them the browser takes any profile for the user's own, and refuses to be controlled.
+        if cfg!(windows) { for n in ["Local", "Roaming"] { std::fs::create_dir_all(dir.join("AppData").join(n))?; } }
         // For the user's fonts.
         if cfg!(target_os = "linux") && let Some(d) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share"))) { c.env("XDG_DATA_HOME", d); }
         #[cfg(windows)]
