@@ -55,6 +55,15 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
                     row(ui, "End files with a newline", |ui| { ui.checkbox(&mut s.final_newline, ""); });
                     row(ui, "Browser for HTML previews", |ui| { ui.add(TextEdit::singleline(&mut s.preview_browser).hint_text("Found automatically: Chromium, Chrome, Edge, Brave").desired_width(300.0)); });
                     row(ui, "Largest file to open (MB)", |ui| { ui.add(DragValue::new(&mut s.max_file_mb).range(1..=2048)); });
+                    row(ui, "Keep earlier versions of saved files", |ui| {
+                        ui.checkbox(&mut s.local_history, "").on_hover_text("Local history: replaced versions of files, from servers too, are kept unencrypted on this computer.");
+                        if ui.button("Clear Local History…").clicked() {
+                            a.confirm("Clear local history?", "All earlier versions of files that Relay keeps on this computer are deleted. The files themselves are not touched. This cannot be undone.", "Clear", |a| {
+                                let h = a.history.clone();
+                                a.blocking(move || h.wipe(), |a, r| match r { Ok(()) => a.info("Local history cleared"), Err(e) => a.error(format!("Not all of the local history could be deleted: {e}")) });
+                            });
+                        }
+                    });
                     row(ui, "Local history: versions per file", |ui| { ui.add(DragValue::new(&mut s.history_versions).range(1..=1000)); });
                     row(ui, "Local history: days", |ui| { ui.add(DragValue::new(&mut s.history_days).range(1..=3650)); });
                 }),

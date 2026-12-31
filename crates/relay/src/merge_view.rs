@@ -184,25 +184,24 @@ pub fn show(a: &mut App, ui: &mut Ui, id: DocId) {
         for i in changes { if m.session.chunks[i].kind != ChunkKind::Conflict { m.choose(i, Choice::Base); } }
     }
     a.docs.get_mut(&id).unwrap().merge = Some(m);
+    let kept = a.docs[&id].d.location.clone().is_some_and(|l| a.history_of(&l).is_some());
     if save {
         let l = a.docs[&id].d.location.clone().map(|l| a.describe(&l)).unwrap_or_default();
-        a.confirm("Save merged result?", format!("This writes the result to\n{l}\n\nBoth versions stay in local history. If the file changes again before saving, nothing is overwritten."), "Save", move |a| a.finish_merge(id));
+        a.confirm("Save merged result?", format!("This writes the result to\n{l}\n\n{} If the file changes again before saving, nothing is overwritten.", if kept { "Both versions stay in local history." } else { "Relay keeps no history of this file." }), "Save", move |a| a.finish_merge(id));
     }
     if postpone { postpone_merge(a, id); }
     if take_remote {
-        a.confirm("Discard your changes?", "The document will show the version from its machine. Your version stays in local history.", "Discard Mine", move |a| {
+        a.confirm("Discard your changes?", format!("The document will show the version from its machine. {}", if kept { "Your version stays in local history." } else { "Your version is not kept in a local history; until the document is closed, Undo brings it back." }), "Discard Mine", move |a| a.with_both(id, |a, id| {
             let Some(d) = a.docs.get_mut(&id) else { return };
-            let (Some(c), Some(l)) = (d.d.conflict.take(), d.d.location.clone()) else { return };
-            if let Ok(b) = relay_core::text::encode(&d.d.buffer.text(), &d.d.format) && let Err(e) = a.history.record(&l, &b, "local") { a.docs.get_mut(&id).unwrap().d.conflict = Some(c); return a.error(format!("Your version could not be kept in local history, so nothing was changed: {e}")); }
-            let d = a.docs.get_mut(&id).unwrap();
+            let Some(c) = d.d.conflict.take() else { return };
             d.merge = None;
             d.d.pending = None;
             d.d.buffer.set_text(&c.remote_text);
             let r = d.d.buffer.revision();
             d.d.buffer.mark_saved(r);
-            (d.d.base, d.d.base_text) = (Some(c.remote), c.remote_text);
+            (d.d.base, d.d.base_text) = (Some(c.remote), d.d.buffer.rope().clone());
             a.sync_doc(id);
-        });
+        }));
     }
 }
 

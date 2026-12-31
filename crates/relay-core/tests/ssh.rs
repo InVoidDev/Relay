@@ -30,9 +30,9 @@ fn files_commands_and_terminals() {
         m.create_new(&p("run.sh"), b"one", Some(0o755)).await.unwrap();
         assert_eq!(m.create_new(&p("run.sh"), b"x", None).await, Err(FsError::Exists));
         let l = sync::load(&*m, &p("run.sh"), 100).await.unwrap();
-        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash, l.base.stat.size), b"two").await.unwrap(), sync::Saved::Ok(_)));
+        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash, l.base.stat.size), b"two", None).await.unwrap(), sync::Saved::Ok(_)));
         assert_eq!(m.stat(&p("run.sh")).await.unwrap().mode, Some(0o755));
-        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash, l.base.stat.size), b"three").await.unwrap(), sync::Saved::Conflict(_)));
+        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash, l.base.stat.size), b"three", None).await.unwrap(), sync::Saved::Conflict(_)));
         assert_eq!(m.list(&d).await.unwrap().len(), 1, "temporary files remain");
         assert_eq!(m.stat(&p("nope")).await, Err(FsError::NotFound));
         m.mkdir(&p("dir")).await.unwrap();
@@ -52,7 +52,7 @@ fn files_commands_and_terminals() {
         let hits = Arc::new(Mutex::new(vec![]));
         let h = hits.clone();
         let q = search::Query { text: "TW".into(), ..Default::default() };
-        search::grep(m.clone(), d.clone(), q, vec![], Default::default(), search::Budget::new(100_000), move |v| h.lock().unwrap().extend(v)).await.unwrap();
+        search::grep(m.clone(), d.clone(), q, vec![], Default::default(), search::Budget::new(9999), move |v| h.lock().unwrap().extend(v)).await.unwrap();
         assert_eq!(hits.lock().unwrap()[0].location, Location::new(id.clone(), p("dir/é 'q'.sh")));
 
         // Cancelling ends the whole process tree, not only the shell.
@@ -174,8 +174,8 @@ fn interrupted_connection_recovers_and_synchronises() {
     assert!(t.elapsed() < Duration::from_millis(100), "offline operations must fail fast");
     for d in &mut docs[1..] {
         d.buffer.insert("mine ", relay_core::buffer::Group::Single);
-        let j = d.save().unwrap().unwrap();
-        let r = f.engine.rt.block_on(sync::save(&*m, &j.location.path, j.expect.clone(), &j.data));
+        let j = d.save().unwrap();
+        let r = f.engine.rt.block_on(sync::save(&*m, &j.location.path, j.expect.clone(), &j.data().unwrap(), None));
         assert_eq!(d.finish_save(j, r), Outcome::Deferred);
     }
     std::fs::write(path("clean"), "one\ntwo\nTHREE\n").unwrap();
@@ -188,7 +188,7 @@ fn interrupted_connection_recovers_and_synchronises() {
         let now = f.engine.rt.block_on(sync::load(&*m, &path(n), 1000));
         results.push(match d.reconcile(now) {
             Reconcile::Save(j) => {
-                let r = f.engine.rt.block_on(sync::save(&*m, &j.location.path, j.expect.clone(), &j.data));
+                let r = f.engine.rt.block_on(sync::save(&*m, &j.location.path, j.expect.clone(), &j.data().unwrap(), None));
                 format!("{:?}", d.finish_save(*j, r))
             }
             r => format!("{r:?}"),

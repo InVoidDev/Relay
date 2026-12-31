@@ -72,6 +72,7 @@ pub fn store(a: &mut App, mut h: HostProfile, password: Option<Secret>, keep: bo
     a.engine.password_once(&id.0, once);
     // What was allowed there was allowed to another computer or account.
     if moved { a.distrust(&id); }
+    a.recheck_copies(&id);
     a.ws.member_mut(&id);
     if connect { a.join(&id); }
     Ok(())

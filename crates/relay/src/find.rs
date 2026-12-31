@@ -155,7 +155,7 @@ pub fn bar(a: &mut App, ui: &mut egui::Ui) {
 #[derive(Default)]
 pub struct SearchTab {
     pub query: Query,
-    with: String,
+    pub with: String,
     /// Limits the search to one location.
     pub scope: Option<Location>,
     hits: Vec<Hit>,
@@ -163,13 +163,19 @@ pub struct SearchTab {
     running: usize,
     stop: Arc<AtomicBool>,
     run: u64,
+    /// What `hits` were found with. Replacing goes by this alone.
+    found: Option<(Query, Option<Location>)>,
     message: String,
     fresh: bool,
 }
 
 const MAX_HITS: usize = 20_000;
 
-impl SearchTab { pub fn focus(&mut self) { self.fresh = true; } }
+impl SearchTab {
+    pub fn focus(&mut self) { self.fresh = true; }
+    /// Whether the results are complete and belong to what is typed now.
+    fn replaceable(&self) -> bool { !self.hits.is_empty() && self.running == 0 && self.found.as_ref().is_some_and(|f| f.0 == self.query && f.1 == self.scope) }
+}
 
 fn tab_of(a: &mut App, tab: u64) -> Option<&mut SearchTab> {
     a.tab_by_id(tab).and_then(|t| if let TabKind::Search(s) = &mut t.kind { Some(&mut **s) } else { None })
@@ -179,13 +185,14 @@ fn start(a: &mut App, tab: u64) {
     let (ex, roots) = (a.settings.exclude.clone(), a.ws.roots().collect::<Vec<_>>());
     let Some(s) = tab_of(a, tab) else { return };
     s.stop.store(true, Ordering::Relaxed);
-    if s.query.text.is_empty() { return; }
     s.stop = Arc::default();
     s.run += 1;
     s.hits.clear();
-    (s.files, s.message, s.running) = (0, String::new(), 0);
+    (s.files, s.message, s.running, s.found) = (0, String::new(), 0, None);
+    if s.query.text.is_empty() { return; }
     if let Err(e) = s.query.compile() { s.message = e; return; }
     let (q, stop, run) = (s.query.clone(), s.stop.clone(), s.run);
+    s.found = Some((q.clone(), s.scope.clone()));
     let all: Vec<Location> = match &s.scope {
         Some(l) => vec![l.clone()],
         // A root inside another one would report everything twice.
@@ -206,7 +213,7 @@ fn start(a: &mut App, tab: u64) {
         let title = a.engine.title(&r.machine);
         let f = search::grep(m, r.path, q, ex, stop2, budget.clone(), move |h| post(Box::new(move |a| if let Some(s) = tab_of(a, tab).filter(|s| s.run == run) {
             for h in h { if s.hits.last().is_none_or(|l| l.location != h.location) { s.files += 1; } s.hits.push(h); }
-            if s.hits.len() > MAX_HITS && !s.stop.swap(true, Ordering::Relaxed) { s.message = format!("Stopped after {MAX_HITS} results"); }
+            if s.hits.len() >= MAX_HITS && !s.stop.swap(true, Ordering::Relaxed) { s.message = format!("Stopped after {MAX_HITS} results"); }
         })));
         a.task(f, move |a, r| if let Some(s) = tab_of(a, tab).filter(|s| s.run == run) { s.running -= 1; if let Err(e) = r { s.message = format!("{title}: {e}"); } });
     }
@@ -228,7 +235,7 @@ pub fn show(a: &mut App, ui: &mut egui::Ui, tab: u64, s: &mut SearchTab) {
         ui.horizontal(|ui| {
             ui.add_space(left);
             ui.add(TextEdit::singleline(&mut s.with).hint_text("Replace").desired_width((ui.available_width() - 100.0).max(100.0)).font(egui::TextStyle::Monospace));
-            replace = ui.add_enabled(!s.hits.is_empty() && s.running == 0, egui::Button::new("Replace All").min_size(vec2(82.0, 0.0))).clicked();
+            replace = ui.add_enabled(s.replaceable(), egui::Button::new("Replace All").min_size(vec2(82.0, 0.0))).on_disabled_hover_text("Search first. Only what is listed below is replaced.").clicked();
         });
         if let Some(l) = s.scope.clone() {
             ui.horizontal(|ui| { ui.label(RichText::new(format!("in {}", a.describe(&l))).color(t.muted)); if ui.small_button("Search everywhere").clicked() { s.scope = None; go = true; } });
@@ -275,36 +282,46 @@ pub fn show(a: &mut App, ui: &mut egui::Ui, tab: u64, s: &mut SearchTab) {
     if replace { ask_replace(a, tab, s); }
 }
 
+/// `text` with all matches replaced, or `None` if nothing changes.
+fn replaced(q: &Query, re: &regex::Regex, text: &str, with: &str) -> Option<String> {
+    // Empty matches are not shown among the results either.
+    let new = re.replace_all(text, |c: &regex::Captures| if c[0].is_empty() { String::new() } else { q.replacement(c, with) });
+    (new != text).then(|| new.into_owned())
+}
+
 fn ask_replace(a: &mut App, tab: u64, s: &SearchTab) {
+    let Some((q, _)) = s.found.clone().filter(|_| s.replaceable()) else { return };
     let mut files: Vec<Location> = s.hits.iter().map(|h| h.location.clone()).collect();
     files.sort();
     files.dedup();
     let blocked = files.iter().filter(|l| a.read_only(l)).count();
     files.retain(|l| !a.read_only(l));
-    let mut names: Vec<String> = files.iter().map(|l| a.engine.title(&l.machine)).collect();
-    names.dedup();
-    let note = if blocked > 0 { format!(" {blocked} read-only file(s) will be skipped.") } else { String::new() };
-    let text = format!("Replace “{}” with “{}” in {} file(s) on {}? Previous versions are kept in local history.{note}", s.query.text, s.with, files.len(), names.join(", "));
-    let (q, with, limit) = (s.query.clone(), s.with.clone(), a.settings.max_file_mb << 20);
+    if files.is_empty() { return a.info("All of these files are read-only."); }
+    let mut text = format!("Replace “{}” with “{}” in {} file{}:\n\n", q.text, s.with, files.len(), if files.len() == 1 { "" } else { "s" });
+    for l in files.iter().take(12) { text.push_str(&format!("•  {}\n", a.describe(l))); }
+    if files.len() > 12 { text.push_str(&format!("•  and {} more\n", files.len() - 12)); }
+    let kept = files.iter().filter(|l| a.history_of(l).is_some()).count();
+    text.push_str(if kept == files.len() { "\nTheir previous versions are kept in local history." } else if kept == 0 { "\nTheir previous versions are not kept. This cannot be undone." } else { "\nThe previous versions of some of them are not kept. This cannot be undone everywhere." });
+    if !s.message.is_empty() { text.push_str(&format!("\n\nThe search was not complete ({}). Files that are not listed stay as they are.", s.message)); }
+    if blocked > 0 { text.push_str(&format!("\n\n{blocked} read-only file(s) will be skipped.")); }
+    let (with, limit) = (s.with.clone(), a.settings.max_file_mb << 20);
     a.confirm("Replace in files?", text, "Replace", move |a| {
         let engine = a.engine.clone();
-        let history = a.history.clone();
         // Files with unsaved edits are left to the user.
-        let dirty: Vec<Location> = a.docs.values().filter(|d| d.d.dirty()).filter_map(|d| d.d.location.clone()).collect();
+        let busy: Vec<Location> = a.docs.values().filter(|d| d.d.dirty() || d.d.saving).filter_map(|d| d.d.location.clone()).collect();
+        let files: Vec<_> = files.into_iter().filter(|l| !a.read_only(l)).map(|l| (a.keep(&l, true), l)).collect();
         a.task(async move {
             let Ok(re) = q.compile() else { return (0, vec![]) };
             let (mut done, mut failed) = (0, Vec::new());
-            for l in files {
-                if dirty.contains(&l) { failed.push(format!("{}: has unsaved changes", l.name())); continue; }
+            for (keep, l) in files {
+                if busy.contains(&l) { failed.push(format!("{}: has unsaved changes", l.name())); continue; }
                 let m = engine.machine(&l.machine);
                 let r = async {
                     let x = sync::load(&*m, &l.path, limit).await.map_err(|e| e.to_string())?;
                     let (t, f) = text::decode(&x.data, None).map_err(|e| e.to_string())?;
-                    let new = re.replace_all(&t, |c: &regex::Captures| q.replacement(c, &with)).into_owned();
-                    if new == t { return Ok(false); }
+                    let Some(new) = replaced(&q, &re, &t, &with) else { return Ok(false) };
                     let bytes = text::encode(&new, &f).map_err(|e| e.to_string())?;
-                    history.record(&l, &x.data, "previous").map_err(|e| e.to_string())?;
-                    match sync::save(&*m, &l.path, sync::Expect::Version(x.base.hash, x.base.stat.size), &bytes).await.map_err(|e| e.to_string())? {
+                    match sync::save(&*m, &l.path, sync::Expect::Version(x.base.hash, x.base.stat.size), &bytes, Some(&keep)).await.map_err(|e| e.to_string())? {
                         sync::Saved::Ok(_) => Ok(true),
                         _ => Err("changed at the same time".to_owned()),
                     }
@@ -313,6 +330,7 @@ fn ask_replace(a: &mut App, tab: u64, s: &SearchTab) {
             }
             (done, failed)
         }, move |a, (done, failed)| {
+            a.tell();
             a.info(format!("Replaced in {done} file(s)"));
             if !failed.is_empty() { a.error(format!("Not replaced: {}", failed.join("; "))); }
             for id in a.docs.keys().copied().collect::<Vec<_>>() { a.check(id, true); }
@@ -331,5 +349,15 @@ mod tests {
         assert_eq!(find_all(&q, "aéb éc é", 10).unwrap(), [1..3, 4..6]);
         assert_eq!(find_all(&q, "aéb éc é", 1).unwrap().len(), 1);
         assert!(find_all(&Query { text: "(".into(), regex: true, ..Default::default() }, "x", 1).is_err());
+    }
+
+    #[test]
+    fn replacing_leaves_out_what_is_not_shown() {
+        let q = |t: &str, regex| Query { text: t.into(), regex, ..Default::default() };
+        let go = |q: Query, t, with| replaced(&q, &q.compile().unwrap(), t, with);
+        assert_eq!(go(q("b*", true), "abba", "x").as_deref(), Some("axa"), "nothing is put between other characters");
+        assert_eq!(go(q("x*", true), "abc", "-"), None);
+        assert_eq!(go(q("a", false), "aba", "a"), None);
+        assert_eq!(go(q("(a)(b)", true), "ab", "$2$1").as_deref(), Some("ba"));
     }
 }

@@ -346,7 +346,7 @@ fn local_history(a: &mut App) {
             }
         })
     }).collect();
-    if e.is_empty() { return a.note("No history for this file yet"); }
+    if e.is_empty() { return a.note(if a.history_of(&l).is_some() { "No history for this file yet" } else { "Relay keeps no local history of this file" }); }
     a.palette = Some(Palette::list("Local history", e));
 }
 

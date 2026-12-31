@@ -503,11 +503,11 @@ fn reopen(a: &mut App, id: u64, enc: &'static str) {
     let (m, limit, p) = (a.engine.machine(&l.machine), a.settings.max_file_mb << 20, l.path.clone());
     a.task(async move { relay_core::sync::load(&*m, &p, limit).await }, move |a, r| {
         match r.map_err(|e| e.to_string()).and_then(|x| relay_core::document::Document::from_loaded(l, x, Some(enc)).map_err(|e| e.to_string())) {
-            Ok(new) => if let Some(d) = a.docs.get_mut(&id).filter(|d| !d.d.dirty()) {
-                d.d.buffer.set_text(&new.base_text);
+            Ok(new) => if let Some(d) = a.docs.get_mut(&id).filter(|d| !d.d.dirty() && !d.d.saving) {
+                d.d.buffer.set_text(&new.base_text.to_string());
                 let r = d.d.buffer.revision();
                 d.d.buffer.mark_saved(r);
-                (d.d.base, d.d.base_text, d.d.format) = (new.base, new.base_text, new.format);
+                (d.d.base, d.d.base_text, d.d.format) = (new.base, d.d.buffer.rope().clone(), new.format);
             },
             Err(e) => a.error(e),
         }

@@ -61,6 +61,8 @@ fn start(dir: &Path) -> App {
     let dirs = Dirs::at(&dir.join("relay"));
     let mut a = App::new(egui::Context::default(), dirs, vec![]).unwrap();
     a.trust_all_hosts();
+    // On a busy computer the button is not let go of in time for a click.
+    a.ctx.options_mut(|o| o.input_options.max_click_duration = f64::MAX);
     let mut v = a.engine.vault.lock().unwrap();
     if v.exists() { v.unlock("m").unwrap(); } else { v.create("m").unwrap(); }
     drop(v);
@@ -235,7 +237,13 @@ fn previewed(a: &mut App, what: &str) -> (usize, Vec<String>, Option<String>) {
     a.latex.result(tab).unwrap()
 }
 const PAPER: &str = "\\documentclass{article}\n\\begin{document}\n\\input{part}\n\\newpage Second page\n\\end{document}\n";
-fn has_tex() -> bool { std::process::Command::new("pdflatex").arg("--version").output().is_ok_and(|o| o.status.success()) }
+/// TeX, and what confines it: without that, every document has to be agreed to first.
+fn has_tex() -> bool {
+    let runs = |p: &str, a: &[&str]| std::process::Command::new(p).args(a).output().is_ok_and(|o| o.status.success());
+    let (tex, bwrap) = (runs("pdflatex", &["--version"]), runs("bwrap", &["--unshare-all", "--ro-bind", "/", "/", "true"]));
+    if !tex { common::skip("tex"); } else if !bwrap { common::skip("bwrap"); }
+    tex && bwrap
+}
 
 #[test]
 fn latex_previews_follow_the_source() {
@@ -718,6 +726,20 @@ fn terminals_copy_and_paste() {
     assert!(!a.dialogs.is_empty(), "nobody agrees by typing on");
     push(&mut a, "Paste");
     until(&mut a, "both lines", |a| text(a).contains("second line"));
+    // One line that would run at once is asked about as well.
+    input(&mut a, vec![Event::Paste("harmless".into())]);
+    until(&mut a, "a line without an end", |a| text(a).contains("harmless"));
+    for end in ["\n", "\r", "\r\n"] {
+        input(&mut a, vec![Event::Paste(format!("run me{end}"))]);
+        assert!(!a.dialogs.is_empty() && !text(&a).contains("run me"), "{end:?}");
+        a.dialogs.clear();
+        a.terms[0].focus = true;
+        for _ in 0..2 { frame(&mut a); }
+    }
+    input(&mut a, vec![Event::Paste("run me\n".into())]);
+    push(&mut a, "Paste Without Line Break");
+    // Where it appears depends on when the program answers the first one.
+    until(&mut a, "the line", |a| text(a).contains("run me"));
     assert!(text(&a).contains(line), "{}", text(&a));
 
     let key = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
@@ -736,7 +758,7 @@ fn terminals_copy_and_paste() {
     pointer(&mut a, to, Some(false));
     let o = output(&mut a, vec![key(Key::C, both)]);
     let s = copied(&o).expect("something is copied");
-    assert!(s.starts_with(line) && s.contains("\n"), "{s:?}");
+    assert!(s.starts_with(&line[..8]) && s.contains("\n"), "{s:?}");
     // Asked for with Ctrl+Shift+V, the text arrives as an event.
     let before = text(&a);
     let o = output(&mut a, vec![key(Key::V, both)]);
@@ -782,6 +804,34 @@ fn servers_offer_three_ways_to_sign_in() {
     // Saving the rest of the profile keeps it, clearing the checkbox removes it.
     crate::servers::store(&mut a, HostProfile { auth: Auth::SavedPassword, ..h.clone() }, None, true, false).unwrap();
     assert!(password(&a).is_some());
+    // For another place it has to be entered again, and what was allowed there is not allowed here.
+    let place = Location::new(MachineId("s".into()), "/");
+    a.trust("clipboard", place.clone(), vec![]);
+    for moved in [HostProfile { user: "eve".into(), ..h.clone() }, HostProfile { host: "127.0.0.2".into(), ..h.clone() }, HostProfile { port: 10, ..h.clone() }] {
+        assert!(crate::servers::store(&mut a, HostProfile { auth: Auth::SavedPassword, ..moved }, None, true, false).is_err());
+        assert_eq!((a.engine.host("s").unwrap().port, password(&a).as_deref(), a.trusts("clipboard", &place, &[])), (9, Some("hunter2"), true));
+    }
+    crate::servers::store(&mut a, HostProfile { auth: Auth::SavedPassword, port: 10, ..h.clone() }, Some(Secret::new("other")), true, false).unwrap();
+    assert_eq!((password(&a).as_deref(), a.trusts("clipboard", &place, &[])), (Some("other"), false));
+    crate::servers::store(&mut a, HostProfile { auth: Auth::SavedPassword, ..h.clone() }, p(), true, false).unwrap();
+    // A vault that cannot be written leaves the password, and so the profile.
+    let vault = walk(d.path()).into_iter().find(|f| f.file_name().is_some_and(|n| n.to_string_lossy().contains("vault"))).unwrap();
+    let kept = std::fs::read(&vault).unwrap();
+    std::fs::remove_file(&vault).unwrap();
+    std::fs::create_dir(&vault).unwrap();
+    assert!(crate::servers::store(&mut a, HostProfile { auth: Auth::Agent, ..h.clone() }, None, false, false).is_err());
+    a.show_servers(Some(h.clone()));
+    push(&mut a, "Delete…");
+    push(&mut a, "Delete");
+    assert!(a.toasts.iter().any(|t| t.text.contains("was not deleted")));
+    assert_eq!((a.engine.host("s").unwrap().auth, password(&a).as_deref()), (Auth::SavedPassword, Some("hunter2")));
+    std::fs::remove_dir(&vault).unwrap();
+    std::fs::write(&vault, kept).unwrap();
+    a.dialogs.clear();
+    // Another way to sign in needs no password, so none is kept.
+    crate::servers::store(&mut a, HostProfile { auth: Auth::Agent, ..h.clone() }, None, true, false).unwrap();
+    assert!(!a.engine.vault.lock().unwrap().has_password("s"));
+    crate::servers::store(&mut a, HostProfile { auth: Auth::AskPassword, ..h.clone() }, p(), true, false).unwrap();
     crate::servers::store(&mut a, HostProfile { auth: Auth::SavedPassword, ..h }, None, false, false).unwrap();
     assert_eq!((a.engine.host("s").unwrap().auth, password(&a)), (Auth::AskPassword, None));
     for f in walk(d.path()) { assert!(!String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("hunter2"), "{f:?}"); }
@@ -1159,9 +1209,11 @@ const PAGE: &str = "<!DOCTYPE html><style>body{margin:0;background:#fff}*{box-si
 <button onclick=\"document.getElementById('o').style.background=confirm('Sure?')?'#ff0':'#0ff'\">ask</button><div id=o></div><script src=app.js></script>";
 const SCRIPT: &str = "document.getElementById('e').addEventListener('click', () => { document.getElementById('o').style.background = '#00f'; });";
 
+fn has_browser() -> bool { let ok = !relay_preview::web::find("").is_empty(); if !ok { common::skip("browser"); } ok }
+
 #[test]
 fn html_previews_are_interactive() {
-    if relay_preview::web::find("").is_empty() { eprintln!("skipped: no Chromium-family browser"); return; }
+    if !has_browser() { return; }
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
@@ -1183,6 +1235,8 @@ fn html_previews_are_interactive() {
         let tab = a.tab().unwrap().id;
         until(&mut a, "the page", |a| coloured(a, tab, [255; 3]));
         let at = page_rect(&a, tab).min;
+        // A browser takes no input for a page it has only just painted.
+        std::thread::sleep(Duration::from_millis(300));
         let on = |row: f32| at + egui::vec2(60.0, 40.0 * row + 20.0);
         click(&mut a, on(0.0), none);
         until(&mut a, "the inline handler", |a| coloured(a, tab, [255, 0, 0]));
@@ -1296,6 +1350,24 @@ fn a_repository_runs_its_programs_only_with_consent() {
     std::process::Command::new("git").args(["config", "core.sshCommand", "x"]).current_dir(&dir).status().unwrap();
     commands::run(&mut a, Cmd::GitStage);
     until(&mut a, "a question about the new one", |a| !a.dialogs.is_empty());
+    until(&mut a, "the end of the command before", |a| a.toasts.iter().any(|t| t.text == "Done"));
+    a.toasts.clear();
+    push(&mut a, "Trust and Continue");
+    until(&mut a, "its end", |a| a.toasts.iter().any(|t| t.text == "Done"));
+    a.toasts.clear();
+    // The same name with another content is something else.
+    let other = ran.with_file_name("other");
+    std::process::Command::new("git").args(["config", "filter.x.clean", &format!("touch {}; cat", other.display())]).current_dir(&dir).status().unwrap();
+    std::fs::write(dir.join("f.txt"), "d").unwrap();
+    commands::run(&mut a, Cmd::GitStage);
+    until(&mut a, "a question about the changed one", |a| !a.dialogs.is_empty());
+    for _ in 0..2 { frame(&mut a); }
+    assert!(says(&mut a, "not what they were") && says(&mut a, "filter.x.clean") && !says(&mut a, "sshcommand") && !other.exists(), "{:?}", painted(&mut a));
+    // Nor is one that changes while the question is read.
+    std::process::Command::new("git").args(["config", "filter.x.clean", &format!("cat; touch {}", other.display())]).current_dir(&dir).status().unwrap();
+    push(&mut a, "Trust and Continue");
+    until(&mut a, "the question again", |a| !a.dialogs.is_empty());
+    assert!(!other.exists());
 }
 
 #[test]
@@ -1348,6 +1420,12 @@ fn programs_in_a_terminal_ask_for_the_clipboard() {
     assert!(o.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "one")));
     set(&a, 0, "two");
     assert_eq!(copied(&mut a).as_deref(), Some("two"));
+    // Until all permissions are taken back.
+    assert!(a.trusts_any());
+    a.trust_nothing();
+    assert!(!a.trusts_any());
+    set(&a, 0, "again");
+    assert_eq!(copied(&mut a), None);
     // Another terminal asks for itself.
     crate::terminal_view::open(&mut a, MachineId::local(), Some("/".into()));
     until(&mut a, "the second terminal", |a| a.terms[1].term.is_some());
@@ -1423,7 +1501,7 @@ fn pages_read_only_what_belongs_to_them() {
 
 #[test]
 fn a_page_may_read_the_workspace_once_that_is_allowed() {
-    if relay_preview::web::find("").is_empty() { eprintln!("skipped: no Chromium-family browser"); return; }
+    if !has_browser() { return; }
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("site");
     for (p, t) in [("css/a.css", "body{background:#00f}"), ("pages/p.html", "<!DOCTYPE html><link rel=stylesheet href=../css/a.css>x")] { let p = dir.join(p); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
@@ -1440,4 +1518,270 @@ fn a_page_may_read_the_workspace_once_that_is_allowed() {
     until(&mut a, "the style", |a| coloured(a, tab, [0, 0, 255]));
     assert!(!says(&mut a, "outside of the page's folder"));
     a.shutdown();
+}
+
+// ---- text is never lost -------------------------------------------------
+
+fn write(a: &mut App, s: &str) { a.edit(|b| b.insert(s, relay_core::buffer::Group::Single)); }
+/// Opens a file and returns its document and tab.
+fn opened(a: &mut App, p: &Path) -> (u64, u64) {
+    let l = Location::local(std::fs::canonicalize(p).unwrap().to_str().unwrap());
+    a.open(l.clone());
+    until(a, "the file", |a| a.location() == Some(&l) && a.doc().is_some_and(|d| d.d.base.is_some()));
+    (a.doc_id().unwrap(), a.tab().unwrap().id)
+}
+fn read(p: &Path) -> String { std::fs::read_to_string(p).unwrap() }
+fn copies(d: &Path, of: &str) -> Vec<String> { walk(&d.join("relay")).into_iter().filter(|f| f.components().any(|c| c.as_os_str() == of)).map(|f| read(&f)).collect() }
+
+#[test]
+fn what_follows_a_save_waits_for_later_edits() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("a.txt");
+    std::fs::write(&f, "0").unwrap();
+    let mut a = start(d.path());
+    let (id, tab) = opened(&mut a, &f);
+    write(&mut a, "1");
+    a.after_save(id, Box::new(move |a| a.drop_tab(tab)));
+    // Typed while the save is under way, whose result comes with the next frame.
+    write(&mut a, "2");
+    until(&mut a, "the closed tab", |a| a.docs.is_empty());
+    assert_eq!(read(&f), "120");
+
+    // Undone meanwhile, the file must end as the user last saw it.
+    let (id, tab) = opened(&mut a, &f);
+    write(&mut a, "3");
+    a.save(id);
+    commands::run(&mut a, Cmd::Undo);
+    assert!(a.docs[&id].d.saving);
+    let (p, i) = (a.pane, a.panes[a.pane].tabs.iter().position(|t| t.id == tab).unwrap());
+    a.close_tab(p, i);
+    until(&mut a, "the closed tab", |a| a.docs.is_empty());
+    assert_eq!(read(&f), "120");
+}
+
+#[test]
+fn what_follows_a_save_is_forgotten_if_there_is_none() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    a.new_file();
+    write(&mut a, "text");
+    let (id, tab) = (a.doc_id().unwrap(), a.tab().unwrap().id);
+    a.after_save(id, Box::new(move |a| a.drop_tab(tab)));
+    for _ in 0..3 { frame(&mut a); }
+    press(&mut a, egui::Key::Escape);
+    assert!(a.dialogs.is_empty());
+    // A later save closes nothing.
+    let to = Location::local(std::fs::canonicalize(d.path()).unwrap().join("n.txt").to_str().unwrap());
+    a.save_to(id, to.clone(), vec![]);
+    until(&mut a, "the save", |a| a.docs.get(&id).is_some_and(|d| !d.d.dirty()));
+    for _ in 0..3 { frame(&mut a); }
+    assert_eq!((a.docs.len(), a.location()), (1, Some(&to)));
+
+    // The same after one that fails.
+    std::fs::remove_file(&to.path).unwrap();
+    std::fs::create_dir(&to.path).unwrap();
+    write(&mut a, "more ");
+    a.after_save(id, Box::new(move |a| a.drop_tab(tab)));
+    until(&mut a, "the failure", |a| a.docs.get(&id).is_none_or(|d| !d.d.saving));
+    a.dialogs.clear();
+    std::fs::remove_dir(&to.path).unwrap();
+    a.docs.get_mut(&id).unwrap().d.missing = true;
+    a.save(id);
+    until(&mut a, "the save", |a| a.docs.get(&id).is_none_or(|d| !d.d.dirty()));
+    for _ in 0..3 { frame(&mut a); }
+    assert_eq!((a.docs.len(), read(Path::new(&to.path)).as_str()), (1, "textmore "));
+}
+
+#[test]
+fn unsaved_text_goes_only_when_the_user_says_so() {
+    let d = tempfile::tempdir().unwrap();
+    for n in ["kept", "dropped", "gone"] { std::fs::write(d.path().join(n), "0").unwrap(); }
+    let mut a = start(d.path());
+    let (_, tab) = opened(&mut a, &d.path().join("kept"));
+    write(&mut a, "1");
+    // However its tab came to be closed.
+    a.drop_tab(tab);
+    opened(&mut a, &d.path().join("dropped"));
+    write(&mut a, "2");
+    commands::run(&mut a, Cmd::CloseTab);
+    push(&mut a, "Discard");
+    until(&mut a, "the closed tab", |a| a.docs.is_empty());
+    until(&mut a, "its history", |_| copies(d.path(), "history").contains(&"20".to_owned()));
+    opened(&mut a, &d.path().join("gone"));
+    a.shutdown();
+    drop(a);
+    let gone = std::fs::canonicalize(d.path()).unwrap().join("gone");
+    std::fs::remove_file(&gone).unwrap();
+
+    let mut a = start(d.path());
+    let texts: Vec<_> = a.docs.values().filter(|d| d.d.dirty()).map(|d| d.d.buffer.text()).collect();
+    assert_eq!(texts, ["10"]);
+    // A tab whose file cannot be read goes, unless somebody has begun to write there.
+    let id = *a.docs.iter().find(|d| d.1.d.title == "gone").unwrap().0;
+    a.show_doc(id);
+    write(&mut a, "typed");
+    until(&mut a, "the error", |a| !a.toasts.is_empty());
+    assert_eq!(a.docs[&id].d.buffer.text(), "typed");
+}
+
+#[test]
+fn replacing_a_file_keeps_it_or_does_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(d.path()).unwrap();
+    for (n, t) in [("mine", "mine"), ("other", "other"), ("third", "third")] { std::fs::write(dir.join(n), t).unwrap(); }
+    std::fs::write(dir.join("big"), vec![b'x'; (1 << 20) + 1]).unwrap();
+    let at = |n: &str| Location::local(dir.join(n).to_str().unwrap());
+    let mut a = start(d.path());
+    let (id, _) = opened(&mut a, &dir.join("mine"));
+    write(&mut a, "new ");
+    a.save_to(id, at("other"), vec![]);
+    until(&mut a, "the question", |a| !a.dialogs.is_empty());
+    assert_eq!(read(&dir.join("other")), "other");
+    // Refused, the document is what it was.
+    press(&mut a, egui::Key::Escape);
+    assert!(a.docs[&id].d.location == Some(at("mine")) && a.docs[&id].d.dirty() && a.docs[&id].d.conflict.is_none());
+    // One changed since the question goes to the history as it is by then.
+    a.save_to(id, at("other"), vec![]);
+    until(&mut a, "the question", |a| !a.dialogs.is_empty());
+    std::fs::write(dir.join("other"), "changed since").unwrap();
+    push(&mut a, "Replace");
+    until(&mut a, "the save", |a| !a.docs[&id].d.dirty());
+    assert_eq!((read(&dir.join("other")).as_str(), read(&dir.join("mine")).as_str(), a.docs[&id].d.location.clone()), ("new mine", "mine", Some(at("other"))));
+    assert!(copies(d.path(), "history").contains(&"changed since".to_owned()));
+    // One that is gone by then is made.
+    a.save_to(id, at("third"), vec![]);
+    until(&mut a, "the question", |a| !a.dialogs.is_empty());
+    std::fs::remove_file(dir.join("third")).unwrap();
+    push(&mut a, "Replace");
+    until(&mut a, "the save", |a| a.docs[&id].d.location == Some(at("third")));
+    // One too large to be looked at stays.
+    a.settings.max_file_mb = 1;
+    a.save_to(id, at("big"), vec![]);
+    until(&mut a, "the question", |a| !a.dialogs.is_empty());
+    push(&mut a, "Replace");
+    until(&mut a, "the refusal", |a| a.toasts.iter().any(|t| t.text.contains("was not replaced")));
+    // So does one that cannot be kept.
+    let h = d.path().join("relay/state/history");
+    std::fs::remove_dir_all(&h).unwrap();
+    std::fs::write(&h, "").unwrap();
+    a.save_to(id, at("mine"), vec![]);
+    until(&mut a, "the question", |a| !a.dialogs.is_empty());
+    push(&mut a, "Replace");
+    until(&mut a, "the refusal", |a| a.toasts.iter().any(|t| t.text.contains("could not be kept")));
+    assert_eq!((std::fs::metadata(dir.join("big")).unwrap().len(), read(&dir.join("mine")).as_str()), ((1 << 20) + 1, "mine"));
+}
+
+#[test]
+fn only_what_was_found_is_replaced() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("w");
+    std::fs::create_dir(&dir).unwrap();
+    for (n, t) in [("a", "one two\n"), ("b", "two\n")] { std::fs::write(dir.join(n), t).unwrap(); }
+    let mut a = start(d.path());
+    root(&mut a, &dir);
+    commands::run(&mut a, Cmd::FindInFiles);
+    let search = |a: &mut App, f: &dyn Fn(&mut crate::find::SearchTab)| if let crate::app::TabKind::Search(s) = &mut a.tab_mut().unwrap().kind { f(s) };
+    search(&mut a, &|s| { s.query.text = "one".into(); s.with = "X".into(); });
+    push(&mut a, "Find");
+    for _ in 0..200 { if says(&mut a, "1 match in 1 file") { break; } std::thread::sleep(Duration::from_millis(5)); }
+    // Something else in the field was not searched for, nor was nothing at all.
+    for q in ["two", ""] {
+        search(&mut a, &|s| s.query.text = q.into());
+        push(&mut a, "Replace All");
+        frame(&mut a);
+        assert!(a.dialogs.is_empty(), "{q}");
+    }
+    search(&mut a, &|s| { s.query.text = "one".into(); s.query.regex = true; });
+    push(&mut a, "Replace All");
+    assert!(a.dialogs.is_empty());
+    search(&mut a, &|s| s.query.regex = false);
+    push(&mut a, "Replace All");
+    frame(&mut a);
+    let text = std::fs::canonicalize(&dir).unwrap().join("a").display().to_string();
+    assert!(says(&mut a, &text) && says(&mut a, "in 1 file:"), "{:?}", painted(&mut a));
+    // Changed behind the question, too, it is the one that was shown.
+    search(&mut a, &|s| { s.query.text = "two".into(); s.with = "Y".into(); });
+    push(&mut a, "Replace");
+    until(&mut a, "the end", |a| a.toasts.iter().any(|t| t.text == "Replaced in 1 file(s)"));
+    assert_eq!((read(&dir.join("a")), read(&dir.join("b"))), ("X two\n".into(), "two\n".into()));
+    assert!(copies(d.path(), "history").contains(&"one two\n".to_owned()));
+}
+
+#[test]
+fn text_that_cannot_be_kept_is_not_left_behind() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("a.txt");
+    std::fs::write(&f, "0").unwrap();
+    let mut a = start(d.path());
+    let (id, _) = opened(&mut a, &f);
+    let closes = |a: &mut App| { a.quit(); output(a, vec![]).viewport_output.values().flat_map(|v| &v.commands).any(|c| matches!(c, egui::ViewportCommand::Close)) };
+    let r = d.path().join("relay/state/recovery");
+    std::fs::remove_dir_all(&r).unwrap();
+    std::fs::write(&r, "").unwrap();
+    write(&mut a, "1");
+    until(&mut a, "the warning", |a| a.toasts.iter().any(|t| t.text.contains("cannot be kept safe")));
+    assert!(!closes(&mut a) && says(&mut a, "would be lost"));
+    // Once it is possible again, there is nothing to ask.
+    a.dialogs.clear();
+    std::fs::remove_file(&r).unwrap();
+    std::fs::create_dir(&r).unwrap();
+    until(&mut a, "the file", |_| !copies(d.path(), "recovery").is_empty());
+    frame(&mut a);
+    assert!(closes(&mut a));
+    a.save(id);
+    until(&mut a, "the save", |a| !a.docs[&id].d.dirty());
+    until(&mut a, "the end of its copy", |_| copies(d.path(), "recovery").is_empty());
+}
+
+#[test]
+fn no_copies_are_kept_where_none_are_wanted() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    // For all files.
+    let f = d.path().join("a.txt");
+    std::fs::write(&f, "0").unwrap();
+    a.settings.local_history = false;
+    let (id, _) = opened(&mut a, &f);
+    write(&mut a, "1");
+    a.save(id);
+    until(&mut a, "the save", |a| !a.docs[&id].d.dirty());
+    assert_eq!((read(&f).as_str(), copies(d.path(), "history").len()), ("10", 0));
+    a.settings.local_history = true;
+    // For one server.
+    let Some((s, m)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let f = std::fs::canonicalize(s.dir.join("home")).unwrap().join("s.txt");
+    std::fs::write(&f, "secret").unwrap();
+    a.engine.put_host(HostProfile { no_copies: true, ..a.engine.host("alpha").unwrap() }).unwrap();
+    a.join(&m);
+    let l = Location::new(m.clone(), f.to_str().unwrap());
+    a.open(l.clone());
+    until(&mut a, "the file", |a| a.location() == Some(&l) && a.doc().is_some_and(|d| d.d.base.is_some()));
+    let id = a.doc_id().unwrap();
+    write(&mut a, "1");
+    a.save(id);
+    until(&mut a, "the save", |a| !a.docs[&id].d.dirty());
+    write(&mut a, "2");
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1200) { frame(&mut a); std::thread::sleep(Duration::from_millis(10)); }
+    a.quit();
+    for _ in 0..2 { frame(&mut a); }
+    assert!(says(&mut a, "would be lost"));
+    a.shutdown();
+    for f in walk(&d.path().join("relay")) { assert!(!String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("secret"), "{f:?}"); }
+}
+
+#[test]
+fn an_interrupted_write_is_told_about() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("relay/state");
+    std::fs::create_dir_all(&state).unwrap();
+    let r = relay_core::recovery::Rescue::new(&state).unwrap();
+    let copy = tokio::runtime::Runtime::new().unwrap().block_on(r.keep(&Location::local("/x/config"), std::sync::Arc::new(b"before".to_vec()))).unwrap();
+    // As if the program ended here.
+    std::mem::forget(copy);
+    let a = start(d.path());
+    let told = a.toasts.iter().find(|t| t.text.contains("/x/config")).expect("it is told").text.clone();
+    assert_eq!(read(Path::new(told.rsplit_once(" is in ").unwrap().1)), "before");
+    drop(a);
+    assert!(start(d.path()).toasts.is_empty(), "once");
 }

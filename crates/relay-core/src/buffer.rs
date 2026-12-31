@@ -103,6 +103,8 @@ pub struct Buffer {
     pub version: u64,
     changes: Vec<Change>,
     pub indent: Indent,
+    /// Whether `indent` follows from the text, rather than being a guess.
+    pub indent_found: bool,
     /// Prevents the next edit from merging into the previous undo step.
     seal: bool,
 }
@@ -111,6 +113,7 @@ const UNDO_LIMIT: usize = 5000;
 
 impl Buffer {
     pub fn new(text: &str) -> Self {
+        let found = detect_indent(text);
         Self {
             rope: Rope::from_str(text),
             sels: vec![Sel::caret(0)],
@@ -121,7 +124,8 @@ impl Buffer {
             saved_rev: Some(0),
             version: 0,
             changes: Vec::new(),
-            indent: detect_indent(text).unwrap_or(Indent { width: 4, tabs: false }),
+            indent_found: found.is_some(),
+            indent: found.unwrap_or(Indent { width: 4, tabs: false }),
             seal: false,
         }
     }

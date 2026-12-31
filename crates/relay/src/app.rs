@@ -17,7 +17,7 @@ use relay_core::highlight::{self, LineSpans};
 use relay_core::layout::{Area, Split};
 use relay_core::monitor::Metrics;
 use relay_core::persist::{self, Dirs};
-use relay_core::recovery::{History, Recovery};
+use relay_core::recovery::{History, Keep, Recovery, Rescue};
 use relay_core::settings::{AutoSave, Settings};
 use relay_core::ssh::{Auth, ConnState, HostProfile};
 use relay_core::transfer::Progress;
@@ -56,7 +56,12 @@ pub struct Doc {
     waiting: bool,
     checking: bool,
     pub resave: bool,
-    after_save: Option<Action>,
+    /// What to do once everything in the editor is saved, and only then.
+    after_save: Vec<Action>,
+    /// The user has said that the changes can go.
+    discarded: bool,
+    /// The last attempt to write a recovery file failed.
+    unkept: bool,
     pub merge: Option<MergeUi>,
     /// A merge put aside with its choices.
     pub postponed: Option<MergeUi>,
@@ -138,6 +143,7 @@ pub struct App {
     pub store: Store,
     pub recovery: Arc<Recovery>,
     pub history: Arc<History>,
+    pub rescue: Arc<Rescue>,
     global: Global,
     /// The visible workspace; `rooms` has the others visited so far, `spaces`
     /// the ids and names of all in their order.
@@ -212,6 +218,7 @@ impl App {
         let store = Store::new(&dirs.config)?;
         let recovery = Arc::new(Recovery::new(&dirs.state)?);
         let history = Arc::new(History::new(&dirs.state, settings.history_versions.max(1), settings.history_days.max(1))?);
+        let rescue = Rescue::new(&dirs.state)?;
         let h = history.clone();
         // At once and then daily, as Relay may run for weeks.
         std::thread::Builder::new().name("history".into()).spawn(move || loop { h.clean(); std::thread::sleep(Duration::from_secs(86400)); })?;
@@ -225,7 +232,7 @@ impl App {
         let (keymap, w2) = Keymap::new(&settings.keys);
         let now = Instant::now();
         let mut a = Self {
-            ctx, engine, tx, rx, highlighter, settings, themes, theme, keymap, store, recovery, history, global, ws, rooms: HashMap::new(), spaces, rooms_changed: false,
+            ctx, engine, tx, rx, highlighter, settings, themes, theme, keymap, store, recovery, history, rescue, global, ws, rooms: HashMap::new(), spaces, rooms_changed: false,
             docs: BTreeMap::new(), panes: vec![Pane::default()], pane: 0, next_id: 1, untitled: 0, closed: vec![],
             opening: HashMap::new(), peek: None, queued: vec![], tree: Tree::default(), git: HashMap::new(), metrics: HashMap::new(),
             terms: vec![], term_active: 0, term_focus: false, web_focus: false, build: None, build_choice: HashMap::new(), palette: None,
@@ -238,6 +245,7 @@ impl App {
         a.apply_settings();
         for w in w1.into_iter().chain(w2) { a.error(w); }
         a.restore_layout(true);
+        for (l, p) in a.rescue.left() { let d = a.describe(&l); a.error(format!("Relay ended while it was writing {d}. If that file is damaged, its previous content is in {}", p.display())); }
         for h in a.engine.hosts() {
             let wanted = a.ws.connected.contains(&MachineId(h.id.clone())) && a.settings.reconnect_at_startup;
             if h.connect_at_startup || wanted { a.connect(&MachineId(h.id)); }
@@ -611,14 +619,14 @@ impl App {
 
     pub fn add_doc(&mut self, mut d: Document) -> DocId {
         let id = self.id();
-        if !self.settings.detect_indentation || relay_core::buffer::detect_indent(&d.base_text).is_none() {
+        if !self.settings.detect_indentation || !d.buffer.indent_found {
             d.buffer.indent = relay_core::buffer::Indent { width: self.settings.tab_width.clamp(1, 16), tabs: self.settings.use_tabs };
         }
         let n = d.buffer.lines();
         let old = Instant::now() - Duration::from_secs(1);
         self.docs.insert(id, Doc {
             d, spans: vec![Arc::from([]); n], spans_gen: 0, git_base: None, hunks: vec![], changed_at: None, hunks_stale: false,
-            recover: false, has_recovery: false, checked: old, waiting: false, restore_cursor: 0, checking: false, resave: false, after_save: None, merge: None, postponed: None,
+            recover: false, has_recovery: false, checked: old, waiting: false, restore_cursor: 0, checking: false, resave: false, after_save: vec![], discarded: false, unkept: false, merge: None, postponed: None,
         });
         self.highlight(id, 0);
         self.refresh_doc_git(id);
@@ -716,59 +724,73 @@ impl App {
 
     // ---- saving ---------------------------------------------------------
 
+    /// Whether earlier versions and unsaved text of this file may be kept on this computer.
+    pub fn may_copy(&self, l: &Location) -> bool { l.machine.is_local() || !self.engine.host(&l.machine.0).is_some_and(|h| h.no_copies) }
+    /// The local history, if this file has one.
+    pub fn history_of(&self, l: &Location) -> Option<Arc<History>> { (self.settings.local_history && self.may_copy(l)).then(|| self.history.clone()) }
+    pub fn keep(&self, l: &Location, strict: bool) -> Keep { Keep { location: l.clone(), history: self.history_of(l), strict, rescue: self.rescue.clone() } }
+    /// Tells about saves that did not go as usual.
+    pub fn tell(&mut self) { for n in self.rescue.notices() { self.error(n); } }
+
     pub fn save(&mut self, id: DocId) {
+        // Whatever waits for this save waits for no other, unless it starts.
+        let then = self.docs.get_mut(&id).map(|d| std::mem::take(&mut d.after_save)).unwrap_or_default();
+        self.save_then(id, then);
+    }
+    fn save_then(&mut self, id: DocId, then: Vec<Action>) {
         self.keep_doc(id);
-        let Some(d) = self.docs.get_mut(&id) else { return };
+        let Some(d) = self.docs.get(&id) else { return };
         let moving = d.d.location.clone().is_some_and(|l| self.is_moving(&l));
         let d = self.docs.get_mut(&id).unwrap();
-        if d.d.saving || moving { d.resave = true; return; }
+        if d.d.saving || moving { d.resave = true; d.after_save.extend(then); return; }
         if d.merge.is_some() { return self.info("Resolve or postpone the merge first."); }
         if d.d.conflict.is_some() { return self.open_merge(id); }
-        let Some(l) = d.d.location.clone() else { return self.save_as(id) };
+        let Some(l) = d.d.location.clone() else { return self.save_as_then(id, then) };
         if self.deny_read_only(&l) { return; }
         let (trim, eof) = (self.settings.trim_on_save, self.settings.final_newline);
         let d = self.docs.get_mut(&id).unwrap();
         tidy(&mut d.d.buffer, trim, eof);
-        match d.d.save() {
-            Some(Ok(j)) => self.run_save(id, j),
-            Some(Err(e)) => self.error(format!("{}: {e}", l.name())),
-            None => {}
-        }
+        if let Some(j) = d.d.save() { d.after_save = then; self.run_save(id, j, false); }
     }
 
-    pub fn run_save(&mut self, id: DocId, j: SaveJob) {
-        let m = self.engine.machine(&j.location.machine);
-        let (h, l) = (self.history.clone(), j.location.clone());
-        let d = &self.docs[&id].d;
-        // The version about to be replaced stays recoverable.
-        let old = d.base.is_some().then(|| text::encode(&d.base_text, &d.format).ok()).flatten();
+    /// `strict`: only if the version being replaced can be kept.
+    pub fn run_save(&mut self, id: DocId, j: SaveJob, strict: bool) {
+        let (m, keep) = (self.engine.machine(&j.location.machine), self.keep(&j.location, strict));
         self.task(async move {
-            if let Some(o) = old {
-                let (h, l) = (h.clone(), l.clone());
-                let _ = tokio_blocking(move || h.record(&l, &o, "previous")).await;
-            }
-            let r = sync::save(&*m, &j.location.path, j.expect.clone(), &j.data).await;
-            if matches!(r, Ok(sync::Saved::Ok(_))) {
-                let data = j.data.clone();
-                let _ = tokio_blocking(move || h.record(&l, &data, "saved")).await;
-            }
+            let k = j.clone();
+            let r = match tokio_blocking(move || k.data()).await {
+                Some(Ok(data)) => {
+                    let r = sync::save(&*m, &j.location.path, j.expect.clone(), &data, Some(&keep)).await;
+                    if matches!(r, Ok(sync::Saved::Ok(_))) && let Some(h) = keep.history.clone() {
+                        let l = j.location.clone();
+                        let _ = tokio_blocking(move || h.record(&l, &data, "saved")).await;
+                    }
+                    r
+                }
+                Some(Err(e)) => Err(FsError::Other(e.to_string())),
+                None => Err(FsError::Other("the text could not be prepared".into())),
+            };
             (j, r)
         }, move |a, (j, r)| a.saved(id, j, r));
     }
 
     fn saved(&mut self, id: DocId, j: SaveJob, r: relay_core::FsResult<sync::Saved>) {
+        self.tell();
         let Some(d) = self.docs.get_mut(&id) else { return };
         let (l, new_place) = (j.location.clone(), d.d.location.as_ref() != Some(&j.location));
         let old_syntax = d.d.syntax.clone();
-        let o = d.d.finish_save(j.clone(), r);
+        let o = d.d.finish_save(j, r);
         d.recover = true;
         d.changed_at = Some(Instant::now() - Duration::from_secs(5));
-        let resave = std::mem::take(&mut d.resave);
+        let (resave, then) = (std::mem::take(&mut d.resave), std::mem::take(&mut d.after_save));
         let title = self.engine.title(&l.machine);
         match o {
             Outcome::Saved => {
                 self.note(format!("Saved {}", self.describe(&l)));
                 if new_place {
+                    // A merge was about the file it has left.
+                    let d = self.docs.get_mut(&id).unwrap();
+                    (d.merge, d.postponed) = (None, None);
                     if d_syntax(self, id) != old_syntax { let s = d_syntax(self, id); self.set_syntax(id, &s); }
                     if let Some(p) = l.parent() { self.refresh_dir(p); }
                     self.on_tab_shown();
@@ -777,61 +799,74 @@ impl App {
                 self.refresh_repo_of(&l);
                 self.previews.invalidate();
                 self.latex.invalidate();
-                if resave { return self.save(id); }
-                if let Some(f) = self.docs.get_mut(&id).and_then(|d| d.after_save.take()) { f(self); }
+                // What was typed meanwhile is not saved yet.
+                if self.docs[&id].d.dirty() { if resave || !then.is_empty() { self.save_then(id, then); } return; }
+                for f in then { f(self); }
             }
-            Outcome::Deferred => self.info(format!("{title} is unreachable. {} is kept safely here and will be saved after reconnecting.", l.name())),
+            Outcome::Deferred => {
+                // The newest text is the one to be saved later.
+                if resave && self.docs[&id].d.buffer.modified() { return self.save(id); }
+                self.info(format!("{title} is unreachable. {} is kept safely here and will be saved after reconnecting.", l.name()));
+            }
             Outcome::Conflict => { self.info(format!("{} was changed on {title} in the meantime.", l.name())); self.open_merge(id); }
-            Outcome::Missing => self.ask_recreate(id, &l),
+            Outcome::Missing => self.ask_recreate(id, &l, then),
             Outcome::Exists => {
-                let text = format!("{} already exists. Replace it?", self.describe(&l));
-                self.confirm("Replace file?", text, "Replace", move |a| a.save_over(id, l));
+                let kept = if self.history_of(&l).is_some() { "Its present content stays in local history." } else { "Its present content will be lost." };
+                let text = format!("{} already exists. Replace it? {kept}", self.describe(&l));
+                self.confirm("Replace file?", text, "Replace", move |a| a.save_over(id, l, then));
             }
+            Outcome::Vacant => self.save_to(id, l, then),
             Outcome::Failed(e) => { let d = self.describe(&l); self.error(format!("Could not save {d}: {e}")); }
         }
-        if let Some(d) = self.docs.get_mut(&id) { d.after_save = None; }
     }
 
-    fn ask_recreate(&mut self, id: DocId, l: &Location) {
+    fn ask_recreate(&mut self, id: DocId, l: &Location, then: Vec<Action>) {
         let text = format!("{} was deleted or moved on {}. Your text is still open here.", l.name(), self.engine.title(&l.machine));
-        self.confirm("File no longer exists", text, "Create It Again", move |a| a.save(id));
+        self.confirm("File no longer exists", text, "Create It Again", move |a| a.save_then(id, then));
     }
 
-    pub fn save_as(&mut self, id: DocId) {
+    pub fn save_as(&mut self, id: DocId) { self.save_as_then(id, vec![]); }
+    fn save_as_then(&mut self, id: DocId, then: Vec<Action>) {
         let Some(d) = self.docs.get(&id) else { return };
         let (dir, name) = match &d.d.location {
             Some(l) => (l.parent(), l.name().to_owned()),
             None => (None, format!("{}.txt", d.d.title)),
         };
         let dir = dir.or_else(|| self.ws.roots().next());
-        self.dialogs.push(Dialog::Browse(crate::dialogs::Browse::new(crate::dialogs::Purpose::Save(name), dir, Box::new(move |a, l| a.save_to(id, l)))));
+        self.dialogs.push(Dialog::Browse(crate::dialogs::Browse::new(crate::dialogs::Purpose::Save(name), dir, Box::new(move |a, l| a.save_to(id, l, then)))));
         self.browse_refresh();
     }
-    fn save_to(&mut self, id: DocId, l: Location) {
+    pub fn save_to(&mut self, id: DocId, l: Location, then: Vec<Action>) {
         if self.deny_read_only(&l) { return; }
         let Some(d) = self.docs.get_mut(&id) else { return };
-        if d.d.location.as_ref() == Some(&l) { return self.save(id); }
-        match d.d.save_as(l, None) { Ok(j) => self.run_save(id, j), Err(e) => self.error(e.to_string()) }
+        if d.d.location.as_ref() == Some(&l) { return self.save_then(id, then); }
+        if d.d.saving { return self.info("The file is still being saved. Try again in a moment."); }
+        let j = d.d.save_as(l, None);
+        d.after_save = then;
+        self.run_save(id, j, false);
     }
-    /// Replaces an existing file the user agreed to overwrite, recording it first.
-    fn save_over(&mut self, id: DocId, l: Location) {
-        let (m, h, p) = (self.engine.machine(&l.machine), self.history.clone(), l.clone());
+    /// Replaces an existing file the user agreed to overwrite: the one that is
+    /// there now, and only if it can be kept in the history.
+    fn save_over(&mut self, id: DocId, l: Location, then: Vec<Action>) {
+        let (m, p, limit) = (self.engine.machine(&l.machine), l.path.clone(), self.settings.max_file_mb << 20);
         self.task(async move {
-            let x = sync::load(&*m, &p.path, u64::MAX).await?;
-            let data = x.data.clone();
-            let _ = tokio_blocking(move || h.record(&p, &data, "replaced")).await;
-            Ok::<_, FsError>(x.base)
+            let stat = m.stat(&p).await?;
+            let (hash, size) = sync::digest(&*m, &p, limit).await?;
+            Ok::<_, FsError>(sync::Base { hash, stat: relay_core::machine::Stat { size, ..stat } })
         }, move |a, r| {
+            let b = match r { Ok(b) => Some(b), Err(FsError::NotFound) => None, Err(e) => { let d = a.describe(&l); return a.error(format!("{d} was not replaced: {e}")); } };
             let Some(d) = a.docs.get_mut(&id) else { return };
-            match r.map_err(|e| e.to_string()).and_then(|b| d.d.save_as(l, Some(b)).map_err(|e| e.to_string())) {
-                Ok(j) => a.run_save(id, j),
-                Err(e) => a.error(e),
-            }
+            if d.d.saving { return a.info("The file is still being saved. Try again in a moment."); }
+            let j = d.d.save_as(l, b);
+            d.after_save = then;
+            a.run_save(id, j, true);
         });
     }
+    /// Runs `f` once the document is saved completely. If that fails or is
+    /// refused, it is forgotten.
     pub fn after_save(&mut self, id: DocId, f: Action) {
-        let Some(d) = self.docs.get_mut(&id) else { return };
-        if d.d.dirty() { d.after_save = Some(f); self.save(id); } else { f(self); }
+        let Some(d) = self.docs.get(&id) else { return };
+        if d.d.dirty() || d.d.saving { self.docs.get_mut(&id).unwrap().after_save.push(f); self.save(id); } else { f(self); }
     }
 
     /// Compares a document with its file. Without `force`, only when the file
@@ -862,10 +897,10 @@ impl App {
             let name = d.d.title.clone();
             match d.d.reconcile(r) {
                 Reconcile::Unchanged => if was_dirty && !d.d.dirty() { d.recover = true; d.changed_at = Some(Instant::now()); },
-                Reconcile::Save(j) => { a.note(format!("Saving {name}…")); a.run_save(id, *j); }
+                Reconcile::Save(j) => { a.note(format!("Saving {name}…")); a.run_save(id, *j, false); }
                 Reconcile::Refreshed => { if !first { a.note(format!("{name} changed on disk and was reloaded")); } a.sync_doc(id); a.refresh_doc_git(id); a.previews.invalidate(); a.latex.invalidate(); }
                 Reconcile::Conflict => a.open_merge(id),
-                Reconcile::Missing => if let Some(l) = a.docs[&id].d.location.clone() { a.ask_recreate(id, &l) },
+                Reconcile::Missing => if let Some(l) = a.docs[&id].d.location.clone() { a.ask_recreate(id, &l, vec![]) },
             }
         });
     }
@@ -881,7 +916,7 @@ impl App {
         if d.merge.is_none() {
             // Continue an earlier merge only if neither side has moved since.
             let old = d.postponed.take().filter(|m| m.is_for(&d.d.buffer.text(), &c.remote_text));
-            d.merge = Some(old.unwrap_or_else(|| MergeUi::new(&d.d.base_text, &d.d.buffer.text(), &c.remote_text, &d.d.syntax)));
+            d.merge = Some(old.unwrap_or_else(|| MergeUi::new(&d.d.base_text.to_string(), &d.d.buffer.text(), &c.remote_text, &d.d.syntax)));
         }
         if let Some(w) = self.elsewhere(|t| t.doc() == Some(id)) {
             let (n, name) = (self.docs[&id].d.title.clone(), self.rooms[&w].ws.name.clone());
@@ -891,18 +926,31 @@ impl App {
         self.show_doc(id);
     }
     pub fn finish_merge(&mut self, id: DocId) {
-        let Some(d) = self.docs.get_mut(&id) else { return };
-        let (Some(m), Some(c), Some(l)) = (d.merge.take(), d.d.conflict.clone(), d.d.location.clone()) else { return };
-        // All inputs stay in local history, whatever was chosen.
-        let f = d.d.format.clone();
-        let versions = [("local", d.d.buffer.text()), ("remote", c.remote_text)];
-        let h = self.history.clone();
-        let l2 = l.clone();
-        self.engine.rt.spawn_blocking(move || for (n, t) in versions { if let Ok(b) = text::encode(&t, &f) { let _ = h.record(&l2, &b, n); } });
+        let Some(l) = self.docs.get(&id).and_then(|d| d.d.location.clone()) else { return };
         if self.deny_read_only(&l) { return; }
-        let r = self.docs.get_mut(&id).unwrap().d.resolve(&m.result.text());
-        self.sync_doc(id);
-        match r { Some(Ok(j)) => self.run_save(id, j), Some(Err(e)) => self.error(e.to_string()), None => {} }
+        self.with_both(id, |a, id| {
+            let Some(d) = a.docs.get_mut(&id) else { return };
+            let Some(m) = d.merge.take() else { return };
+            let j = d.d.resolve(&m.result.text());
+            a.sync_doc(id);
+            if let Some(j) = j { a.run_save(id, j, false); }
+        });
+    }
+    /// Puts both sides of a conflict into local history, whatever was chosen,
+    /// and only then goes on; unless one of them has changed meanwhile.
+    pub fn with_both(&mut self, id: DocId, then: impl FnOnce(&mut App, DocId) + Send + 'static) {
+        let Some(d) = self.docs.get(&id) else { return };
+        let (Some(c), Some(l)) = (&d.d.conflict, d.d.location.clone()) else { return };
+        let Some(h) = self.history_of(&l) else { return then(self, id) };
+        let (text, remote, f, seen) = (d.d.buffer.rope().clone(), c.remote_text.clone(), d.d.format.clone(), (d.d.buffer.version, c.remote.hash));
+        self.blocking(move || {
+            for (n, b) in [("local", text::encode_rope(&text, &f)), ("remote", text::encode(&remote, &f))] { h.record(&l, &b.map_err(|e| e.to_string())?, n).map_err(|e| e.to_string())?; }
+            Ok::<_, String>(())
+        }, move |a, r| {
+            if let Err(e) = r { return a.error(format!("Both versions could not be kept in local history, so nothing was changed: {e}")); }
+            if a.docs.get(&id).is_some_and(|d| d.d.conflict.as_ref().is_some_and(|c| (d.d.buffer.version, &c.remote.hash) == (seen.0, &seen.1))) { then(a, id); }
+            else { a.info("One of the versions has changed meanwhile. Please look again."); }
+        });
     }
 
     // ---- closing --------------------------------------------------------
@@ -914,7 +962,9 @@ impl App {
         let shared = self.all_tabs().filter(|t| t.doc() == Some(id)).count() > 1;
         let d = &self.docs[&id];
         let empty_untitled = d.d.location.is_none() && d.d.buffer.is_empty();
-        if shared || !d.d.dirty() || empty_untitled { return self.drop_tab(tab); }
+        if shared || empty_untitled { return self.drop_tab(tab); }
+        // Undone while it was being saved: the file would be left with the other text.
+        if !d.d.dirty() { return if d.d.saving { self.after_save(id, Box::new(move |a| a.drop_tab(tab))) } else { self.drop_tab(tab) }; }
         let text = if d.d.pending.is_some() {
             format!("{} has a save waiting for its server. Closing it discards that save and your changes.", d.d.title)
         } else { format!("Save changes to {} before closing?", d.d.title) };
@@ -923,8 +973,11 @@ impl App {
             buttons: vec![
                 ("Save".into(), Box::new(move |a: &mut App| a.after_save(id, Box::new(move |a| a.drop_tab(tab))))),
                 ("Discard".into(), Box::new(move |a: &mut App| {
-                    if let Some(d) = a.docs.get(&id) && let (Some(l), Ok(b)) = (&d.d.location, text::encode(&d.d.buffer.text(), &d.d.format)) {
-                        let _ = a.history.record(l, &b, "discarded");
+                    let Some(d) = a.docs.get_mut(&id) else { return };
+                    d.discarded = true;
+                    let (l, t, f) = (d.d.location.clone(), d.d.buffer.rope().clone(), d.d.format.clone());
+                    if let Some((l, h)) = l.and_then(|l| a.history_of(&l).map(|h| (l, h))) {
+                        a.blocking(move || text::encode_rope(&t, &f).map(|b| h.record(&l, &b, "discarded")), |a, r| if let Ok(Err(e)) = r { a.error(format!("The discarded text could not be kept in local history: {e}")); });
                     }
                     a.drop_tab(tab);
                 })),
@@ -948,10 +1001,24 @@ impl App {
         self.on_tab_shown();
     }
 
-    /// Lets go of a document that no tab shows.
+    /// Lets go of a document that no tab shows. Changes that the user has not
+    /// given up stay on this computer and are offered at the next start.
     pub fn forget_doc(&mut self, id: DocId) {
-        if let Some(d) = self.docs.remove(&id) { self.recovery.clear(&d.d.key); }
+        if let Some(d) = self.docs.remove(&id) {
+            let (r, ticket) = (self.recovery.clone(), self.recovery.ticket());
+            if worth_keeping(&d) && !d.discarded && d.d.location.as_ref().is_none_or(|l| self.may_copy(l)) {
+                if let Err(e) = r.store(ticket, &d.d.snapshot()) { self.error(format!("The unsaved text of {} could not be kept: {e}", d.d.title)); }
+            } else {
+                r.leave(&d.d.key);
+                self.engine.rt.spawn_blocking(move || if let Err(e) = r.clear(ticket, &d.d.key) { log::warn!("cannot remove recovery data: {e}"); });
+            }
+        }
         let _ = self.highlighter.send(highlight::Msg::Forget(id));
+    }
+
+    /// Looks again at what is kept of the files of a server.
+    pub fn recheck_copies(&mut self, m: &MachineId) {
+        for d in self.docs.values_mut().filter(|d| d.d.location.as_ref().is_some_and(|l| l.machine == *m)) { d.recover = true; d.changed_at.get_or_insert(Instant::now()); }
     }
 
     // ---- sessions -------------------------------------------------------
@@ -1091,6 +1158,8 @@ impl App {
                     a.highlight(id, 0);
                     a.refresh_doc_git(id);
                 }
+                // Somebody has started to write there.
+                Err(e) if a.docs.get(&id).is_some_and(|d| d.d.dirty() || !d.d.buffer.is_empty()) => { let n = a.describe(&l); a.error(format!("{n}: {e}")); }
                 Err(e) => {
                     let tabs: Vec<u64> = a.all_tabs().filter(|t| t.doc() == Some(id)).map(|t| t.id).collect();
                     let n = a.describe(&l);
@@ -1115,30 +1184,56 @@ impl App {
 
     /// Writes recovery files for documents with unsaved state.
     fn flush_recovery(&mut self, all: bool) {
-        for d in self.docs.values_mut() {
-            let due = d.changed_at.is_some_and(|t| t.elapsed() > Duration::from_millis(700));
-            if !d.recover || !(all || due) { continue; }
+        let ids: Vec<DocId> = self.docs.iter().filter(|(_, d)| d.recover && (all || d.changed_at.is_some_and(|t| t.elapsed() > Duration::from_millis(700)))).map(|d| *d.0).collect();
+        for id in ids {
+            let may = self.docs[&id].d.location.as_ref().is_none_or(|l| self.may_copy(l));
+            let (r, post) = (self.recovery.clone(), self.poster());
+            let d = self.docs.get_mut(&id).unwrap();
             d.recover = false;
-            let worth = d.d.dirty() && !(d.d.location.is_none() && d.d.buffer.is_empty());
-            if worth {
+            // Decided here, in this order, whatever order the workers take.
+            let ticket = r.ticket();
+            if may && worth_keeping(d) {
                 d.has_recovery = true;
-                let (s, r) = (d.d.snapshot(), self.recovery.clone());
-                let write = move || if let Err(e) = r.store(&s) { log::error!("cannot write recovery data: {e}"); };
+                let s = d.d.snapshot();
+                let write = move || {
+                    let r = r.store(ticket, &s).map_err(|e| e.to_string());
+                    if let Err(e) = &r { log::error!("cannot write recovery data: {e}"); }
+                    post(Box::new(move |a| a.recovery_written(id, r)));
+                };
                 if all { write() } else { self.engine.rt.spawn_blocking(write); }
             } else if d.has_recovery {
-                d.has_recovery = false;
-                let (k, r) = (d.d.key.clone(), self.recovery.clone());
-                if all { r.clear(&k) } else { self.engine.rt.spawn_blocking(move || r.clear(&k)); }
+                (d.has_recovery, d.unkept) = (false, false);
+                let k = d.d.key.clone();
+                r.leave(&k);
+                let clear = move || if let Err(e) = r.clear(ticket, &k) { log::warn!("cannot remove recovery data: {e}"); };
+                if all { clear() } else { self.engine.rt.spawn_blocking(clear); }
             }
         }
     }
+    fn recovery_written(&mut self, id: DocId, r: Result<(), String>) {
+        let Some(d) = self.docs.get_mut(&id) else { return };
+        d.unkept = r.is_err();
+        let Err(e) = r else { return };
+        // Tried again soon.
+        if !d.recover { (d.recover, d.changed_at) = (true, Some(Instant::now() + Duration::from_secs(5))); }
+        let n = d.d.title.clone();
+        self.error(format!("The unsaved text of {n} cannot be kept safe on this computer: {e}. Save it soon."));
+    }
 
+    /// Asks before unsaved text would be lost, or put aside.
+    fn may_quit(&mut self) -> bool {
+        if self.quitting { return true; }
+        let lost: Vec<String> = self.docs.values().filter(|d| worth_keeping(d) && (d.unkept || !d.d.location.as_ref().is_none_or(|l| self.may_copy(l)))).map(|d| d.d.title.clone()).collect();
+        let dirty: Vec<String> = self.docs.values().filter(|d| worth_keeping(d)).map(|d| d.d.title.clone()).collect();
+        let text = if !lost.is_empty() { format!("The changes to {} would be lost, as Relay has no copy of them on this computer.", lost.join(", ")) }
+            else if !self.settings.restore_session && !dirty.is_empty() { format!("{} not saved. They will be offered again at the next start.", dirty.join(", ")) }
+            else { return true };
+        // Closing the window again and again does not stack up questions.
+        if !self.dialogs.iter().any(|d| matches!(d, Dialog::Consent { title, .. } if title == QUIT)) { self.consent(QUIT, text, "Quit", |a| { a.quitting = true; a.ctx.send_viewport_cmd(egui::ViewportCommand::Close); }); }
+        false
+    }
     pub fn quit(&mut self) {
-        let dirty: Vec<String> = self.docs.values().filter(|d| d.d.dirty() && !(d.d.location.is_none() && d.d.buffer.is_empty())).map(|d| d.d.title.clone()).collect();
-        if !self.settings.restore_session && !dirty.is_empty() && !self.quitting {
-            let text = format!("{} not saved. They will be offered again at the next start.", dirty.join(", "));
-            return self.confirm("Quit with unsaved changes?", text, "Quit", |a| { a.quitting = true; a.ctx.send_viewport_cmd(egui::ViewportCommand::Close); });
-        }
+        if !self.may_quit() { return; }
         self.quitting = true;
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -1254,10 +1349,7 @@ impl App {
         if !self.transfers.is_empty() { wake = Some(Duration::from_millis(120)); }
         if let Some(w) = wake { self.ctx.request_repaint_after(w); }
 
-        if self.ctx.input(|i| i.viewport().close_requested()) && !self.quitting && !self.settings.restore_session {
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.quit();
-        }
+        if self.ctx.input(|i| i.viewport().close_requested()) && !self.may_quit() { self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }
         for f in self.ctx.input(|i| i.raw.dropped_files.clone()) {
             let p = f.path().to_string_lossy().into_owned(); self.open_arg(&p);
         }
@@ -1266,6 +1358,7 @@ impl App {
     pub fn shutdown(&mut self) {
         for d in self.docs.values_mut() { d.recover = true; }
         self.flush_recovery(true);
+        self.recovery.finish();
         self.save_rooms();
         self.save_session();
         let engine = self.engine.clone();
@@ -1319,6 +1412,9 @@ impl App {
     }
 }
 
+const QUIT: &str = "Quit with unsaved changes?";
+/// Has unsaved text that somebody would miss.
+fn worth_keeping(d: &Doc) -> bool { d.d.dirty() && !(d.d.location.is_none() && d.d.buffer.is_empty()) }
 fn d_syntax(a: &App, id: DocId) -> String { a.docs.get(&id).map(|d| d.d.syntax.clone()).unwrap_or_default() }
 
 pub fn dirs_home() -> std::path::PathBuf {

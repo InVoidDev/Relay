@@ -95,6 +95,48 @@ pub fn decode(bytes: &[u8], forced: Option<&str>) -> Result<(String, Format), Te
     Ok((text, Format { encoding: enc.name().into(), bom: bom_len > 0, eol }))
 }
 
+/// Like `decode`, but without a copy for the usual case.
+pub fn decode_owned(bytes: Vec<u8>, forced: Option<&str>) -> Result<(String, Format), TextError> {
+    let utf8 = forced.is_none_or(|l| Encoding::for_label(l.as_bytes()) == Some(encoding_rs::UTF_8));
+    if !utf8 || Encoding::for_bom(&bytes).is_some() || bytes[..bytes.len().min(8192)].contains(&0) || bytes.contains(&b'\r') { return decode(&bytes, forced); }
+    match String::from_utf8(bytes) {
+        Ok(t) => Ok((t, Format::unix())),
+        Err(e) => decode(e.as_bytes(), forced),
+    }
+}
+
+/// Encodes a rope piece by piece, without having all of it as one string.
+pub fn encode_rope(text: &ropey::Rope, f: &Format) -> Result<Vec<u8>, TextError> {
+    let enc = Encoding::for_label(f.encoding.as_bytes()).ok_or_else(|| TextError::Unknown(f.encoding.clone()))?;
+    if enc != encoding_rs::UTF_8 { return encode(&text.to_string(), f); }
+    let extra = if f.eol == Eol::CrLf { text.len_lines() } else { 0 };
+    let mut out = Vec::with_capacity(text.len_bytes() + extra + 3);
+    if f.bom { out.extend([0xEF, 0xBB, 0xBF]); }
+    for c in text.chunks() {
+        if f.eol == Eol::Lf { out.extend_from_slice(c.as_bytes()); continue; }
+        for (i, line) in c.split('\n').enumerate() {
+            if i > 0 { out.extend_from_slice(b"\r\n"); }
+            out.extend_from_slice(line.as_bytes());
+        }
+    }
+    Ok(out)
+}
+
+/// Ropes as plain strings in JSON, written without building the string first.
+pub mod rope {
+    use ropey::Rope;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(r: &Rope, s: S) -> Result<S::Ok, S::Error> { s.collect_str(r) }
+    pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Rope, D::Error> { Ok(Rope::from(String::deserialize(d)?)) }
+    pub mod option {
+        use super::*;
+        struct Text<'a>(&'a Rope);
+        impl serde::Serialize for Text<'_> { fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.collect_str(self.0) } }
+        pub fn serialize<S: Serializer>(r: &Option<Rope>, s: S) -> Result<S::Ok, S::Error> { match r { Some(r) => s.serialize_some(&Text(r)), None => s.serialize_none() } }
+        pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Option<Rope>, D::Error> { Ok(Option::<String>::deserialize(d)?.map(Rope::from)) }
+    }
+}
+
 pub fn encode(text: &str, f: &Format) -> Result<Vec<u8>, TextError> {
     let enc = Encoding::for_label(f.encoding.as_bytes()).ok_or_else(|| TextError::Unknown(f.encoding.clone()))?;
     let converted;
@@ -128,6 +170,23 @@ pub fn encode(text: &str, f: &Format) -> Result<Vec<u8>, TextError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ropes_encode_like_strings() {
+        let text = "a\nb\r\né\n\n".repeat(3000) + "end";
+        let r = ropey::Rope::from_str(&text);
+        for encoding in ["UTF-8", "UTF-16LE", "windows-1252"] {
+            for bom in [false, true] {
+                for eol in [Eol::Lf, Eol::CrLf] {
+                    let f = Format { encoding: encoding.into(), bom, eol };
+                    assert_eq!(encode_rope(&r, &f), encode(&text, &f), "{f:?}");
+                }
+            }
+        }
+        for b in [&b"plain\n"[..], b"\xef\xbb\xbfbom", b"a\r\nb\r\n", b"caf\xe9", b"\0binary", b"mixed\r\n\n"] {
+            for forced in [None, Some("UTF-8"), Some("windows-1252")] { assert_eq!(decode_owned(b.to_vec(), forced), decode(b, forced)); }
+        }
+    }
 
     #[test]
     fn round_trips() {

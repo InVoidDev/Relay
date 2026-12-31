@@ -46,6 +46,8 @@ pub struct Settings {
     pub terminal_scrollback: usize,
     pub monitoring: bool,
     pub monitor_interval_s: u64,
+    /// Keep earlier versions of saved files on this computer.
+    pub local_history: bool,
     pub history_versions: usize,
     pub history_days: u64,
     pub max_file_mb: u64,
@@ -93,7 +95,7 @@ impl Default for Settings {
             restore_session: true, reconnect_at_startup: true, show_hidden: true,
             exclude: [".git", "node_modules", "target", "__pycache__", ".venv", ".svn", ".hg", ".cache", "dist"].map(String::from).into(),
             terminal_shell: String::new(), terminal_font_size: 13.0, terminal_scrollback: 10_000,
-            monitoring: true, monitor_interval_s: 5, history_versions: 50, history_days: 30, max_file_mb: 256,
+            monitoring: true, monitor_interval_s: 5, local_history: true, history_versions: 50, history_days: 30, max_file_mb: 256,
             vault_autolock_minutes: None, vault_lock_minutes: 0, vault_keychain: false, preview_browser: String::new(), keys: BTreeMap::new(), build_systems: Vec::new(),
             snippets: vec![
                 sn("Rust", "fn", "fn ${1:name}($2) {\n\t$0\n}"),
