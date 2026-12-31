@@ -1,0 +1,133 @@
+//! Live Markdown and HTML previews beside their source.
+
+use crate::app::{App, DocId};
+use egui::{Color32, Rect, RichText, Sense, Ui, vec2};
+use relay_core::document::Document;
+use relay_core::{Location, machine::Machine, path};
+use relay_preview::{Event, Fetch, Preview, Size, Style};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+struct Live {
+    engine: Preview,
+    doc: DocId,
+    loaded: Option<(u64, Style)>,
+    size: Option<Size>,
+    frame: Option<egui::TextureHandle>,
+    scroll: f32,
+    /// The position asked for; may be ahead of the frame shown.
+    target: f32,
+    height: f32,
+    error: Option<String>,
+}
+
+/// Running previews by tab.
+#[derive(Default)]
+pub struct Previews { live: HashMap<u64, Live> }
+
+const MAX_RESOURCE: u64 = 32 << 20;
+
+pub fn supported(d: &Document) -> bool { is_markdown(d) || is_html(d) }
+fn ext(d: &Document) -> String { d.location.as_ref().map(|l| path::extension(&l.path).to_lowercase()).unwrap_or_default() }
+fn is_markdown(d: &Document) -> bool { matches!(ext(d).as_str(), "md" | "markdown" | "mdown" | "mkd") || d.syntax.contains("Markdown") }
+fn is_html(d: &Document) -> bool { matches!(ext(d).as_str(), "html" | "htm" | "xhtml") || d.syntax == "HTML" }
+
+impl Previews {
+    /// Resources may have changed: load everything again.
+    pub fn invalidate(&mut self) { for l in self.live.values_mut() { l.loaded = None; } }
+    pub fn touched(&mut self, _doc: DocId) {}
+    /// Ends previews whose tab no longer shows one.
+    pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); }
+}
+
+/// Reads files of the document's own machine, inside its folder only.
+fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fetch {
+    Arc::new(move |p, reply| {
+        let (m, root) = (m.clone(), root.clone());
+        rt.spawn(async move {
+            let load = async {
+                // Links must not lead out of the folder either.
+                let (root, p) = (m.canonicalize(&root).await.ok()?, m.canonicalize(&path::normalize(&p)).await.ok()?);
+                if !path::is_within(&p, &root) || m.stat(&p).await.ok()?.size > MAX_RESOURCE { return None; }
+                m.read(&p).await.ok()
+            };
+            let r = load.await;
+            let _ = tokio::task::spawn_blocking(move || reply(r)).await;
+        });
+    })
+}
+
+pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
+    let t = a.theme.clone();
+    let hex = |c: Color32| format!("rgb({},{},{})", c.r(), c.g(), c.b());
+    let style = Style { background: hex(t.editor), text: hex(t.text), muted: hex(t.muted), accent: hex(t.syntax[7].lerp_to_gamma(t.accent, 0.3)), raised: hex(t.raised), border: hex(t.border.lerp_to_gamma(t.muted, 0.3)), dark: t.dark };
+    let Some(d) = a.docs.get(&doc) else { return };
+    let at = d.d.location.clone();
+    let (version, text) = (d.d.buffer.version, || d.d.buffer.text());
+    if a.previews.live.get(&tab).is_none_or(|l| l.doc != doc) {
+        let l = at.clone().unwrap_or_else(|| Location::local("/nowhere/file"));
+        let root = a.ws.root_of(&l).or_else(|| l.parent()).unwrap_or_else(|| l.clone());
+        let post = a.poster();
+        let fetch = if at.is_some() { fetcher(a.engine.machine(&l.machine), root.path, a.engine.rt.handle().clone()) } else { Arc::new(|_: String, r: relay_preview::Reply| r(None)) as Fetch };
+        let engine = Preview::new(fetch, move |e| post(Box::new(move |a| on_event(a, tab, e))));
+        a.previews.live.insert(tab, Live { engine, doc, loaded: None, size: None, frame: None, scroll: 0.0, target: 0.0, height: 0.0, error: None });
+    }
+    let (md, p) = (is_markdown(&a.docs[&doc].d), at.as_ref().map_or("/nowhere/file".to_owned(), |l| l.path.clone()));
+    let full = ui.available_rect_before_wrap();
+    let r = ui.interact(full, ui.scope_id().with("preview"), Sense::click());
+    ui.painter().rect_filled(full, 0.0, if md { t.editor } else { Color32::WHITE });
+    let l = a.previews.live.get_mut(&tab).unwrap();
+    if l.loaded.as_ref() != Some(&(version, style.clone())) {
+        if md { l.engine.load_markdown(&text(), &p, &style) } else { l.engine.load_html(text(), &p) }
+        l.loaded = Some((version, style));
+        l.error = None;
+    }
+    let scale = ui.ctx().pixels_per_point();
+    let size = Size { width: (full.width() * scale) as u32, height: (full.height() * scale) as u32, scale };
+    if l.size != Some(size) && size.width > 0 && size.height > 0 { l.engine.resize(size); l.size = Some(size); }
+    if let Some(f) = &l.frame {
+        let s = f.resolution_vec2() / scale;
+        // Shift the last frame while the next one is being drawn.
+        let off = l.scroll - l.target;
+        ui.painter().with_clip_rect(full).image(f.id(), Rect::from_min_size(full.min + vec2(0.0, off), s), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    }
+    if let Some(e) = &l.error { ui.put(full, egui::Label::new(RichText::new(e).color(t.deleted))); }
+    let max = (l.height - full.height()).max(0.0);
+    if r.contains_pointer() {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        let to = (l.target - dy).clamp(0.0, max);
+        if dy != 0.0 && to != l.target { l.target = to; l.engine.scroll_to(to); }
+    }
+    if max > 0.0 {
+        let h = (full.height() * full.height() / l.height).max(24.0);
+        let y = full.min.y + (full.height() - h) * l.target / max;
+        ui.painter().rect_filled(Rect::from_min_size(egui::pos2(full.max.x - 6.0, y), vec2(4.0, h)), 2.0, Color32::from_gray(128).gamma_multiply(0.5));
+    }
+    if r.clicked() && let Some(q) = r.interact_pointer_pos() { l.engine.click(q.x - full.min.x, q.y - full.min.y); }
+}
+
+fn on_event(a: &mut App, tab: u64, e: Event) {
+    let ctx = a.ctx.clone();
+    let Some(l) = a.previews.live.get_mut(&tab) else { return };
+    match e {
+        Event::Frame { width, height, rgba, scroll, content_height } => {
+            let img = egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], &rgba);
+            match &mut l.frame { Some(f) => f.set(img, Default::default()), None => l.frame = Some(ctx.load_texture("preview", img, Default::default())) }
+            // A `#link` moves the page without being asked to.
+            if (l.scroll - l.target).abs() < 0.5 { l.target = scroll; }
+            (l.scroll, l.height) = (scroll, content_height);
+        }
+        Event::Failed(e) => { l.error = Some(e); l.frame = None; }
+        Event::Link(u) => {
+            let base = a.docs.get(&l.doc).and_then(|d| d.d.location.as_ref()?.parent());
+            if u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:") {
+                let text = format!("Open this address in your browser?\n\n{u}");
+                a.confirm("Open link?", text, "Open", move |a| a.ctx.open_url(egui::OpenUrl::new_tab(u)));
+            } else if let Some(b) = base && !u.contains(':') {
+                let p = u.split(['#', '?']).next().unwrap_or("").replace("%20", " ");
+                let to = if p.starts_with('/') { p } else { path::normalize(&path::join(&b.path, &p)) };
+                a.open(Location::new(b.machine, to));
+            }
+        }
+    }
+}

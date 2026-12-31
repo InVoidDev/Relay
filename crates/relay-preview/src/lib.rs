@@ -1,0 +1,205 @@
+//! Renders Markdown and HTML to images, on a thread of its own.
+//!
+//! The engine runs no scripts and has no network or file access: every resource
+//! goes through the `Fetch` callback, which only ever sees plain paths.
+
+use anyrender::ImageRenderer;
+use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::DocumentConfig;
+use blitz_html::HtmlDocument;
+use blitz_traits::net::{Bytes, DataUriNetProvider, NetHandler, NetProvider, Request};
+use blitz_traits::shell::{ColorScheme, Viewport};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, mpsc};
+
+pub type Reply = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
+/// Loads the file at an absolute path of the document's machine.
+pub type Fetch = Arc<dyn Fn(String, Reply) + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Size { pub width: u32, pub height: u32, pub scale: f32 }
+
+/// Colours for Markdown, as CSS values.
+#[derive(Clone, PartialEq)]
+pub struct Style { pub background: String, pub text: String, pub muted: String, pub accent: String, pub raised: String, pub border: String, pub dark: bool }
+
+enum Msg { Load { html: String, path: String }, Size(Size), Scroll(f32), Click(f32, f32), Wake }
+
+#[derive(Debug)]
+pub enum Event {
+    Frame { width: u32, height: u32, rgba: Vec<u8>, scroll: f32, content_height: f32 },
+    /// A link was clicked; `#fragment` links are followed internally.
+    Link(String),
+    Failed(String),
+}
+
+/// A live preview. Dropping it ends its thread.
+pub struct Preview { tx: mpsc::Sender<Msg> }
+
+impl Preview {
+    pub fn new(fetch: Fetch, emit: impl Fn(Event) + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let wake = tx.clone();
+        std::thread::Builder::new().name("preview".into()).stack_size(16 << 20).spawn(move || run(rx, wake, fetch, emit)).expect("cannot start a thread");
+        Self { tx }
+    }
+    pub fn load_html(&self, html: String, path: &str) { let _ = self.tx.send(Msg::Load { html, path: path.into() }); }
+    pub fn load_markdown(&self, text: &str, path: &str, style: &Style) { self.load_html(markdown(text, style), path); }
+    pub fn resize(&self, s: Size) { let _ = self.tx.send(Msg::Size(s)); }
+    pub fn scroll_to(&self, y: f32) { let _ = self.tx.send(Msg::Scroll(y)); }
+    pub fn click(&self, x: f32, y: f32) { let _ = self.tx.send(Msg::Click(x, y)); }
+}
+
+pub fn markdown(text: &str, s: &Style) -> String {
+    use pulldown_cmark::{Options, Parser, html};
+    // Front matter is data, not text.
+    let o = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM | Options::ENABLE_HEADING_ATTRIBUTES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut body = String::new();
+    html::push_html(&mut body, Parser::new_ext(text, o));
+    let Style { background, text, muted, accent, raised, border, .. } = s;
+    format!("<!DOCTYPE html><html><head><style>\
+        html{{background:{background};color:{text};font:15px/1.6 sans-serif}}body{{max-width:820px;margin:0 auto;padding:22px 28px 60px}}\
+        a{{color:{accent}}}h1,h2{{border-bottom:1px solid {border};padding-bottom:.25em}}h1,h2,h3,h4,h5,h6{{line-height:1.25;margin:1.4em 0 .6em}}\
+        code,pre{{font-family:monospace;font-size:13px;background:{raised};border-radius:4px}}code{{padding:2px 4px}}pre{{padding:12px;overflow:auto}}pre code{{padding:0}}\
+        blockquote{{margin:1em 0;padding:0 1em;color:{muted};border-left:3px solid {border}}}img{{max-width:100%}}\
+        table{{border-collapse:collapse}}td,th{{border:1px solid {border};padding:5px 11px}}hr{{border:0;border-top:1px solid {border};margin:1.6em 0}}\
+        </style></head><body>{body}</body></html>")
+}
+
+struct Net { fetch: Fetch, wake: mpsc::Sender<Msg>, data: DataUriNetProvider }
+
+impl NetProvider for Net {
+    fn fetch(&self, id: usize, r: Request, handler: Box<dyn NetHandler>) {
+        let url = r.url.to_string();
+        match r.url.scheme() {
+            "data" => { self.data.fetch(id, r, handler); let _ = self.wake.send(Msg::Wake); }
+            "relay" if r.url.host_str() == Some("doc") => {
+                let wake = self.wake.clone();
+                (self.fetch)(percent_decode(r.url.path()), Box::new(move |b| {
+                    match b { Some(b) => handler.bytes(url, Bytes::from(b)), None => handler.error(url, "not available".into()) }
+                    let _ = wake.send(Msg::Wake);
+                }));
+            }
+            // No network: opening a file must not tell anyone about it.
+            _ => { handler.error(url, "blocked".into()); let _ = self.wake.send(Msg::Wake); }
+        }
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        if let Some(h) = hex { out.push(h); i += 3; } else { out.push(b[i]); i += 1; }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn percent_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: impl Fn(Event)) {
+    let net: Arc<dyn NetProvider> = Arc::new(Net { fetch, wake: wake.clone(), data: DataUriNetProvider::default() });
+    let mut doc: Option<HtmlDocument> = None;
+    let mut size = Size { width: 0, height: 0, scale: 1.0 };
+    let mut renderer: Option<VelloCpuImageRenderer> = None;
+    let mut scroll = 0f32;
+    while let Ok(first) = rx.recv() {
+        // Only the newest of queued loads, sizes and positions matters.
+        let (mut load, mut clicks) = (None, Vec::new());
+        for m in std::iter::once(first).chain(rx.try_iter()) {
+            match m {
+                Msg::Load { html, path } => load = Some((html, path)),
+                Msg::Size(s) => { if s != size { renderer = None; } size = s; }
+                Msg::Scroll(y) => scroll = y,
+                Msg::Click(x, y) => clicks.push((x, y)),
+                Msg::Wake => {}
+            }
+        }
+        // The engine is young; a failure must stay inside this preview.
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let viewport = || Viewport::new(size.width.clamp(1, 8192), size.height.clamp(1, 8192), size.scale, ColorScheme::Light);
+            if let Some((html, path)) = load {
+                doc = Some(HtmlDocument::from_html(&html, DocumentConfig {
+                    viewport: Some(viewport()), base_url: Some(format!("relay://doc{}", percent_encode(&path))), net_provider: Some(net.clone()), ..Default::default()
+                }));
+            }
+            let Some(d) = &mut doc else { return };
+            if size.width == 0 || size.height == 0 { return; }
+            if d.viewport().window_size != viewport().window_size || d.viewport().hidpi_scale != size.scale { d.set_viewport(viewport()); }
+            d.resolve_at_time_origin();
+            if d.has_pending_critical_resources() { return; }
+            for (x, y) in clicks {
+                let link = d.hit(x, y).and_then(|h| d.node_chain(h.node_id).into_iter().find_map(|n| {
+                    let e = d.get_node(n)?.element_data()?;
+                    (&*e.name.local == "a").then(|| e.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.to_string()))?
+                }));
+                match link {
+                    Some(l) if l.starts_with('#') => { d.scroll_to_fragment(&l[1..]); d.resolve_at_time_origin(); scroll = d.viewport_scroll().y as f32; }
+                    Some(l) => emit(Event::Link(l)),
+                    None => {}
+                }
+            }
+            let at = d.viewport_scroll().y;
+            d.scroll_viewport_by(0.0, at - scroll as f64);
+            scroll = d.viewport_scroll().y as f32;
+            let l = d.root_element().final_layout();
+            let content_height = l.size.height.max(l.scrollable_overflow_rect.bottom());
+            let (w, h) = d.viewport().window_size;
+            let r = renderer.get_or_insert_with(|| VelloCpuImageRenderer::new(w, h));
+            r.reset();
+            let mut rgba = Vec::new();
+            r.render_to_vec(|s| blitz_paint::paint_scene(s, d, size.scale as f64, w, h, 0, 0), &mut rgba);
+            emit(Event::Frame { width: w, height: h, rgba, scroll, content_height });
+        }));
+        if r.is_err() { (doc, renderer) = (None, None); emit(Event::Failed("This document could not be displayed.".into())); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[test]
+    fn renders_isolated_with_relative_resources() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        let (tx, rx) = mpsc::channel();
+        let p = Preview::new(Arc::new(move |path, reply| {
+            a.lock().unwrap().push(path.clone());
+            reply((path == "/srv/my site/css/a b.css").then(|| b"body{background:#ff0000;margin:0;height:3000px}".to_vec()));
+        }), move |e| { let _ = tx.send(e); });
+        p.resize(Size { width: 200, height: 100, scale: 1.0 });
+        p.load_html("<html><head><link rel=stylesheet href='../css/a%20b.css'></head><body><a href='other.html' style='display:block;height:50px'>x</a><img src='http://example.com/t.png'><script>document.title='x'</script></body></html>".into(), "/srv/my site/pages/index.html");
+        let height;
+        let frame = loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("no frame") {
+                Event::Frame { rgba, content_height, .. } if content_height > 2000.0 => { height = content_height; break rgba; }
+                Event::Frame { .. } => {}
+                e => panic!("{e:?}"),
+            }
+        };
+        assert!(height >= 3000.0);
+        assert_eq!(frame.len(), 200 * 100 * 4);
+        assert_eq!(&frame[(90 * 200 + 150) * 4..][..4], &[255, 0, 0, 255], "relative stylesheet applies");
+        p.click(5.0, 5.0);
+        let mut link = None;
+        while let Ok(e) = rx.recv_timeout(Duration::from_secs(2)) { if let Event::Link(l) = e { link = Some(l); break; } }
+        assert_eq!(link.as_deref(), Some("other.html"));
+        p.scroll_to(1500.0);
+        let y = loop { if let Event::Frame { scroll, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() && scroll > 0.0 { break scroll; } };
+        assert_eq!(y, 1500.0);
+        assert_eq!(*asked.lock().unwrap(), ["/srv/my site/css/a b.css"], "nothing else is requested");
+    }
+
+    #[test]
+    fn markdown_features() {
+        let s = Style { background: "#fff".into(), text: "#000".into(), muted: "#888".into(), accent: "#00f".into(), raised: "#eee".into(), border: "#ccc".into(), dark: false };
+        let h = markdown("---\ntitle: x\n---\n# Hi\n\n|a|b|\n|-|-|\n|1|2|\n\n- [x] done\n", &s);
+        assert!(h.contains("<h1>Hi</h1>") && h.contains("<table>") && h.contains("checkbox") && !h.contains("title: x"));
+    }
+}

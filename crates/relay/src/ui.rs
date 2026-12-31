@@ -1,0 +1,436 @@
+//! Window chrome: menus, tabs, panes and the status bar.
+
+use crate::app::{App, TabKind};
+use crate::editor::{self, Decor};
+use crate::icons::{self, Icon};
+use crate::keys::Cmd;
+use crate::theme::Theme;
+use egui::{Align, Align2, Button, Color32, FontId, Layout, Panel, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
+use relay_core::MachineId;
+
+const TAB_H: f32 = 30.0;
+
+pub fn show(a: &mut App, ui: &mut Ui) {
+    // Nothing behind a dialog may take the keyboard from it.
+    if !a.dialogs.is_empty() { crate::commands::unfocus_editor(a); for t in &mut a.terms { t.focus = false; } }
+    let t = a.theme.clone();
+    let modal = !a.dialogs.is_empty();
+    if ui.input(|i| i.pointer.any_pressed()) || modal { a.term_focus = false; }
+    let flat = |c: Color32| egui::Frame::new().fill(c);
+    Panel::top("menu").frame(flat(t.chrome).inner_margin(egui::Margin::symmetric(6, 2))).show_separator_line(false).show(ui, |ui| menu(a, ui));
+    Panel::bottom("status").frame(flat(t.chrome)).exact_size(23.0).show_separator_line(false).show(ui, |ui| status(a, ui, &t));
+    if a.ws.layout.sidebar {
+        let r = Panel::left("sidebar").frame(flat(t.sidebar)).default_size(a.ws.layout.sidebar_width).size_range(120.0..=600.0).resizable(true).show(ui, |ui| crate::sidebar::show(a, ui));
+        a.ws.layout.sidebar_width = r.response.rect.width().round();
+    }
+    if a.ws.layout.terminal {
+        let max = (ui.available_height() - 80.0).max(90.0);
+        let r = Panel::bottom("terminal").frame(flat(t.chrome)).default_size(a.ws.layout.terminal_height).size_range(80.0..=max).resizable(true).show(ui, |ui| crate::terminal_view::panel(a, ui));
+        a.ws.layout.terminal_height = r.response.rect.height().round();
+    } else { a.term_focus = false; }
+    if a.find.is_some() && a.doc_id().is_some() {
+        Panel::bottom("find").frame(flat(t.chrome).inner_margin(6.0)).show(ui, |ui| crate::find::bar(a, ui));
+    }
+    let area = ui.available_rect_before_wrap();
+    panes(a, ui, area, &t);
+    let shown: Vec<u64> = a.panes.iter().flat_map(|p| &p.tabs).filter(|t| t.preview).map(|t| t.id).collect();
+    a.previews.keep(&shown);
+    crate::palette::show(a);
+    crate::dialogs::show(a);
+    crate::dialogs::toasts(a);
+    // Focus and scrolling requested late in this frame must not wait for the next event.
+    if a.panes.iter().any(|p| p.tabs.get(p.active).is_some_and(|t| t.view.want_focus || t.view.reveal.is_some())) || modal == a.dialogs.is_empty() { a.ctx.request_repaint(); }
+}
+
+fn menu(a: &mut App, ui: &mut Ui) {
+    use Cmd::*;
+    let menus: &[(&str, &[Option<Cmd>])] = &[
+        ("File", &[Some(NewFile), Some(OpenFile), Some(OpenFolder), None, Some(Save), Some(SaveAs), Some(SaveAll), Some(RevertFile), Some(LocalHistory), None, Some(CloseTab), Some(ReopenTab), None, Some(Quit)]),
+        ("Edit", &[Some(Undo), Some(Redo), None, Some(Indent), Some(Unindent), Some(ToggleComment), None, Some(DuplicateLine), Some(DeleteLine), Some(JoinLines), Some(MoveLineUp), Some(MoveLineDown), Some(SortLines), Some(UpperCase), Some(LowerCase), None, Some(Autocomplete), None, Some(FoldToggle), Some(FoldAll), Some(UnfoldAll)]),
+        ("Selection", &[Some(SelectAll), Some(SelectWord), Some(SelectAllOccurrences), Some(SelectLine), Some(SelectBrackets), Some(SplitLines), None, Some(AddCaretUp), Some(AddCaretDown)]),
+        ("Find", &[Some(Find), Some(Replace), Some(FindNext), Some(FindPrev), None, Some(FindInFiles)]),
+        ("View", &[Some(ToggleSidebar), Some(ToggleTerminal), Some(ToggleMinimap), Some(TogglePreview), None, Some(SplitRight), Some(SplitDown), Some(SplitClose), Some(FocusNextPane), Some(MoveToNextPane), None, Some(ZoomIn), Some(ZoomOut), Some(ZoomReset), None, Some(SetSyntax)]),
+        ("Goto", &[Some(QuickOpen), Some(GotoSymbol), Some(GotoLine), None, Some(NextTab), Some(PrevTab), None, Some(MatchBracket), Some(NextChange), Some(PrevChange), Some(RevealInSidebar)]),
+        ("Tools", &[Some(CommandPalette), None, Some(Build), Some(BuildSelect), Some(BuildCancel), Some(ToggleBuildOutput), None, Some(NewTerminal), None, Some(GitDiff), Some(GitStage), Some(GitUnstage), Some(GitCommit), Some(GitPull), Some(GitPush), Some(GitCheckout), Some(GitLog), Some(GitRevertFile)]),
+        ("Project", &[Some(AddFolder), Some(ConnectServer), None, Some(NewWorkspace), Some(SwitchWorkspace), Some(RenameWorkspace), Some(DeleteWorkspace)]),
+        ("Preferences", &[Some(Settings), Some(KeyBindings), None, Some(Servers), Some(Vault), Some(LockVault), Some(ImportSshConfig)]),
+        ("Help", &[Some(About)]),
+    ];
+    let mut go = None;
+    egui::MenuBar::new().ui(ui, |ui| for (name, items) in menus {
+        ui.menu_button(*name, |ui| {
+            ui.set_min_width(230.0);
+            for i in *items {
+                let Some(c) = i else { ui.separator(); continue };
+                let title = c.title().split_once(": ").map_or(c.title(), |t| t.1);
+                if ui.add(Button::new(title).shortcut_text(a.keymap.label(*c))).clicked() { go = Some(*c); ui.close(); }
+            }
+        });
+    });
+    if let Some(c) = go { crate::commands::run(a, c); }
+}
+
+// ---- panes --------------------------------------------------------------
+
+fn panes(a: &mut App, ui: &mut Ui, area: Rect, t: &Theme) {
+    let n = a.panes.len();
+    let rows = a.ws.layout.rows;
+    let w = &mut a.pane_weights;
+    if w.len() != n { *w = vec![1.0 / n as f32; n]; }
+    let len = if rows { area.height() } else { area.width() };
+    // Drag the edges between panes.
+    let mut at = 0.0;
+    for i in 0..n - 1 {
+        at += w[i] * len;
+        let r = if rows { Rect::from_min_size(area.min + vec2(0.0, at - 3.0), vec2(area.width(), 6.0)) } else { Rect::from_min_size(area.min + vec2(at - 3.0, 0.0), vec2(6.0, area.height())) };
+        let e = ui.interact(r, egui::Id::unique(("edge", i)), Sense::drag());
+        if e.hovered() || e.dragged() { ui.ctx().set_cursor_icon(if rows { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal }); }
+        let d = (if rows { e.drag_delta().y } else { e.drag_delta().x }) / len;
+        if d != 0.0 && w[i] + d > 0.1 && w[i + 1] - d > 0.1 { w[i] += d; w[i + 1] -= d; }
+    }
+    let weights = a.pane_weights.clone();
+    let mut from = 0.0;
+    for (i, w) in weights.iter().enumerate().take(n) {
+        if i >= a.panes.len() { break; }
+        let size = w * len;
+        let gap = if i + 1 < n { 1.0 } else { 0.0 };
+        let r = if rows { Rect::from_min_size(area.min + vec2(0.0, from), vec2(area.width(), size - gap)) } else { Rect::from_min_size(area.min + vec2(from, 0.0), vec2(size - gap, area.height())) };
+        from += size;
+        if n > 1 && ui.input(|x| x.pointer.any_pressed() && x.pointer.interact_pos().is_some_and(|p| r.contains(p))) && a.dialogs.is_empty() && a.palette.is_none() && a.pane != i { a.pane = i; a.on_tab_shown(); }
+        ui.painter().rect_filled(r.expand(1.0), 0.0, t.border);
+        ui.scope_builder(UiBuilder::new().max_rect(r).id_salt(("pane", i)), |ui| { ui.set_clip_rect(r.intersect(ui.clip_rect())); pane(a, ui, i, r, t) });
+    }
+}
+
+fn pane(a: &mut App, ui: &mut Ui, i: usize, r: Rect, t: &Theme) {
+    let bar = Rect::from_min_size(r.min, vec2(r.width(), TAB_H));
+    tabs(a, ui, i, bar, t);
+    let body = Rect::from_min_max(pos2(r.min.x, bar.max.y), r.max);
+    ui.painter().rect_filled(body, 0.0, t.editor);
+    let Some(p) = a.panes.get_mut(i) else { return };
+    if p.tabs.is_empty() { return empty(a, ui, body, t); }
+    let k = p.active.min(p.tabs.len() - 1);
+    p.active = k;
+    // The tab is taken out so that its view and the app can both be used.
+    let id = p.tabs[k].id;
+    let mut view = std::mem::take(&mut p.tabs[k].view);
+    let preview = p.tabs[k].preview;
+    let mut kind = std::mem::replace(&mut p.tabs[k].kind, TabKind::Doc(0));
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(body).id_salt(("tab", id)));
+    match &mut kind {
+        TabKind::Search(s) => crate::find::show(a, &mut ui, id, s),
+        TabKind::Diff(d) => crate::merge_view::show_diff(a, &mut ui, d),
+        TabKind::Doc(d) => {
+            let d = *d;
+            let edit = if preview { Rect::from_min_max(body.min, pos2(body.center().x - 1.0, body.max.y)) } else { body };
+            ui.scope_builder(UiBuilder::new().max_rect(edit), |ui| document(a, ui, id, d, &mut view, t));
+            if preview {
+                let r = Rect::from_min_max(pos2(body.center().x + 1.0, body.min.y), body.max);
+                ui.painter().vline(body.center().x, body.y_range(), egui::Stroke::new(2.0, t.border));
+                ui.scope_builder(UiBuilder::new().max_rect(r), |ui| crate::preview::show(a, ui, id, d));
+            }
+        }
+    }
+    if let Some(x) = a.panes.iter_mut().flat_map(|p| &mut p.tabs).find(|t| t.id == id) {
+        view.want_focus |= x.view.want_focus;
+        if x.view.reveal.is_some() { view.reveal = x.view.reveal; }
+        x.view = view;
+        x.kind = kind;
+    }
+}
+
+fn empty(a: &mut App, ui: &mut Ui, r: Rect, t: &Theme) {
+    let c = r.center();
+    if r.height() < 220.0 { return; }
+    icons::logo(ui.painter(), Rect::from_center_size(c - vec2(0.0, 70.0), vec2(120.0, 96.0)), t.faint, t.faint);
+    for (i, k) in [Cmd::QuickOpen, Cmd::AddFolder, Cmd::ConnectServer, Cmd::CommandPalette].into_iter().enumerate() {
+        let row = Rect::from_center_size(c + vec2(0.0, 20.0 + i as f32 * 24.0), vec2(300.0, 22.0));
+        let e = ui.interact(row, ui.scope_id().with(i), Sense::click());
+        let col = if e.hovered() { t.text } else { t.muted };
+        let title = k.title().split_once(": ").map_or(k.title(), |t| t.1);
+        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, title, FontId::proportional(13.0), col);
+        ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, a.keymap.label(k), FontId::proportional(12.0), t.faint);
+        if e.clicked() { crate::commands::run(a, k); }
+    }
+}
+
+fn document(a: &mut App, ui: &mut Ui, tab: u64, id: u64, v: &mut editor::View, t: &Theme) {
+    if !a.docs.contains_key(&id) { return; }
+    if a.docs[&id].merge.is_some() { return crate::merge_view::show(a, ui, id); }
+    let focused_pane = a.doc_id_in_focus(tab);
+    // A notice explains anything unusual about the document.
+    let d = &a.docs[&id].d;
+    let loc = d.location.clone();
+    let ro = loc.as_ref().is_some_and(|l| a.read_only(l));
+    let state = loc.as_ref().map(|l| a.engine.state(&l.machine));
+    let name = loc.as_ref().map(|l| a.engine.title(&l.machine)).unwrap_or_default();
+    let offline = state.as_ref().is_some_and(|s| !s.online());
+    let placeholder = a.is_placeholder(id);
+    let notice = if d.conflict.is_some() { Some((format!("This file was also changed on {name}. Nothing has been overwritten."), "Resolve", t.deleted)) }
+        else if d.missing { Some((format!("This file no longer exists on {name}. Save to create it again."), "", t.deleted)) }
+        else if placeholder { Some((format!("Waiting for {name}."), "Connect", t.modified)) }
+        else if offline && d.pending.is_some() { Some((format!("{name} is not connected. Your save is waiting and stays stored here."), "Connect", t.modified)) }
+        else if offline { Some((format!("{name} is not connected. You can keep editing."), "Connect", t.modified)) }
+        else { None };
+    if let Some((text, button, color)) = notice {
+        egui::Frame::new().fill(t.raised).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| ui.horizontal(|ui| {
+            ui.label(RichText::new(text).color(color));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if !button.is_empty() && ui.small_button(button).clicked() {
+                if button == "Resolve" { a.open_merge(id); } else if let Some(l) = &loc { a.connect(&l.machine); }
+            });
+        }));
+    }
+    let settings = &a.settings;
+    let finds = a.find.as_ref().filter(|_| focused_pane).map(|f| f.matches.as_slice()).unwrap_or(&[]);
+    let doc = a.docs.get_mut(&id).unwrap();
+    let o = editor::Options { read_only: ro || placeholder, syntax: &doc.d.syntax, ..crate::commands::plain_options(t, settings) };
+    let deco = Decor { spans: &doc.spans, spans_gen: doc.spans_gen, hunks: &doc.hunks, find: finds, line_bg: None };
+    let out = editor::show(ui, egui::Id::unique(("editor", tab)), &mut doc.d.buffer, v, &deco, &o);
+    if let Some((i, p)) = out.hunk { a.hunk_popup = Some((id, i, p)); }
+    let mut go = None;
+    out.response.context_menu(|ui| for c in [Cmd::Undo, Cmd::Redo, Cmd::SelectAll, Cmd::ToggleComment, Cmd::Build, Cmd::GitDiff, Cmd::LocalHistory, Cmd::RevealInSidebar] {
+        let title = c.title().split_once(": ").map_or(c.title(), |t| t.1);
+        if ui.add(Button::new(title).shortcut_text(a.keymap.label(c))).clicked() { go = Some(c); ui.close(); }
+    });
+    if let Some(c) = go { a.deferred.push(c); }
+    if focused_pane { hunk_popup(a, ui, id, t); }
+}
+
+fn hunk_popup(a: &mut App, ui: &mut Ui, id: u64, t: &Theme) {
+    let Some((d, i, at)) = a.hunk_popup.filter(|h| h.0 == id) else { return };
+    let Some(h) = a.docs[&d].hunks.get(i).cloned() else { a.hunk_popup = None; return };
+    let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut revert = false;
+    let r = egui::Area::new(egui::Id::unique("hunk")).order(egui::Order::Foreground).fixed_pos(at + vec2(12.0, 6.0)).show(ui.ctx(), |ui| {
+        egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(5.0).inner_margin(8.0).show(ui, |ui| {
+            ui.set_max_width(620.0);
+            ui.label(RichText::new("Last commit").size(11.0).color(t.muted));
+            egui::ScrollArea::both().max_height(220.0).show(ui, |ui| ui.add(egui::Label::new(RichText::new(crate::terminal_view::describe_hunk(&h)).monospace().color(t.deleted)).extend()));
+            ui.horizontal(|ui| { revert = ui.button("Revert This Change").clicked(); if ui.button("Copy").clicked() { ui.ctx().copy_text(h.original.clone()); close = true; } });
+        });
+    }).response;
+    if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !r.rect.contains(p) && p.distance(at) > 8.0)) { close = true; }
+    if revert {
+        a.edit(|b| {
+            let n = b.lines();
+            let start = if h.lines.start < n { b.line_start(h.lines.start) } else { b.len() };
+            let end = if h.lines.end < n { b.line_start(h.lines.end) } else { b.len() };
+            let mut text = h.original.clone();
+            if start == b.len() && start > 0 && b.char_at(start - 1) != Some('\n') { text.insert(0, '\n'); }
+            b.edit_keeping_sels(vec![relay_core::buffer::Edit { range: start..end, text }]);
+        });
+        close = true;
+    }
+    if close { a.hunk_popup = None; }
+}
+
+// ---- tabs ---------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DragTab(u64);
+
+fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
+    ui.painter().rect_filled(bar, 0.0, t.chrome);
+    let active = a.panes[pane].active;
+    let has_preview = a.panes[pane].tabs.get(active).and_then(|x| x.doc()).is_some_and(|d| a.docs.get(&d).is_some_and(|d| crate::preview::supported(&d.d)));
+    let buttons = if has_preview { 84.0 } else { 58.0 };
+    let strip = Rect::from_min_max(bar.min, pos2(bar.max.x - buttons, bar.max.y));
+    // Equal names are told apart by machine and folder.
+    let info: Vec<(u64, String, String, bool, String)> = a.panes[pane].tabs.iter().map(|x| match &x.kind {
+        TabKind::Doc(d) => {
+            let d = &a.docs[d].d;
+            let twin = a.panes[pane].tabs.iter().filter_map(|y| y.doc()).any(|o| x.doc() != Some(o) && a.docs[&o].d.title == d.title);
+            let hint = d.location.as_ref().filter(|_| twin).map(|l| if l.machine.is_local() { l.parent().map(|p| p.name().to_owned()).unwrap_or_default() } else { a.engine.title(&l.machine) }).unwrap_or_default();
+            (x.id, d.title.clone(), hint, d.dirty(), d.location.as_ref().map(|l| a.describe(l)).unwrap_or_default())
+        }
+        TabKind::Diff(d) => (x.id, format!("↔ {}", d.title), String::new(), false, String::new()),
+        TabKind::Search(_) => (x.id, "Find in Files".into(), String::new(), false, String::new()),
+    }).collect();
+    let font = FontId::proportional(12.5);
+    let mut act: Vec<Box<dyn FnOnce(&mut App)>> = Vec::new();
+    let p = ui.painter().with_clip_rect(strip.intersect(ui.clip_rect()));
+    let galleys: Vec<_> = info.iter().map(|i| {
+        let mut j = egui::text::LayoutJob::simple_singleline(i.1.clone(), font.clone(), Color32::PLACEHOLDER);
+        if !i.2.is_empty() { j.append(&i.2, 6.0, egui::TextFormat { font_id: FontId::proportional(10.5), color: t.faint, ..Default::default() }); }
+        p.layout_job(j)
+    }).collect();
+    let natural: Vec<f32> = galleys.iter().map(|g| (g.size().x + 46.0).clamp(80.0, 260.0)).collect();
+    let total: f32 = natural.iter().sum();
+    let k = if total > strip.width() { (strip.width() / total).max(0.45) } else { 1.0 };
+    let widths: Vec<f32> = natural.iter().map(|w| w * k).collect();
+    // Keep the active tab in view when they do not all fit.
+    let end: f32 = widths.iter().take(active + 1).sum();
+    let mut x = strip.min.x - (end - strip.width()).max(0.0);
+    for (i, inf) in info.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(x, strip.min.y), vec2(widths[i], TAB_H));
+        x += widths[i];
+        let seen = r.intersect(strip);
+        if seen.width() <= 0.0 { continue; }
+        let resp = ui.interact(seen, egui::Id::unique(("tab", inf.0)), Sense::click_and_drag());
+        let on = i == active;
+        if on { p.rect_filled(r, 0.0, t.editor); if a.panes.len() > 1 && a.pane == pane { p.hline(r.x_range(), r.min.y + 1.0, egui::Stroke::new(2.0, t.accent)); } } else if resp.hovered() { p.rect_filled(r, 0.0, t.hover); }
+        if !on { p.vline(r.max.x - 0.5, r.shrink2(vec2(0.0, 8.0)).y_range(), egui::Stroke::new(1.0, t.border)); }
+        let col = if on { t.text } else { t.muted };
+        let g = galleys[i].clone();
+        let clip = Rect::from_min_max(r.min + vec2(12.0, 0.0), pos2(r.max.x - 26.0, r.max.y));
+        p.with_clip_rect(clip.intersect(strip)).galley(pos2(clip.min.x, r.center().y - g.size().y / 2.0), g, col);
+        let c = Rect::from_center_size(pos2(r.max.x - 15.0, r.center().y), vec2(16.0, 16.0));
+        let cr = ui.interact(c.intersect(strip), egui::Id::unique(("tabx", inf.0)), Sense::click());
+        if inf.3 && !cr.hovered() { icons::paint(&p, c.shrink(3.0), Icon::Dot, t.accent); } else if on || resp.hovered() || cr.hovered() { icons::paint(&p, c.shrink(4.0), Icon::Close, if cr.hovered() { t.text } else { t.muted }); }
+        if !inf.4.is_empty() { resp.clone().on_hover_text(&inf.4); }
+        if cr.clicked() || resp.middle_clicked() { act.push(Box::new(move |a| a.close_tab(pane, i))); }
+        else if resp.clicked() { act.push(Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); }
+        resp.dnd_set_drag_payload(DragTab(inf.0));
+        if resp.dnd_hover_payload::<DragTab>().is_some_and(|d| d.0 != inf.0) { p.vline(r.min.x + 1.0, r.y_range(), egui::Stroke::new(2.0, t.accent)); }
+        if let Some(d) = resp.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| move_tab(a, d.0, pane, i))); }
+        let n = info.len();
+        resp.context_menu(|ui| {
+            let mut item = |l: &str, on: bool, f: Box<dyn FnOnce(&mut App)>| if ui.add_enabled(on, Button::new(l)).clicked() { act.push(f); ui.close(); };
+            item("Close", true, Box::new(move |a| a.close_tab(pane, i)));
+            item("Close Others", n > 1, Box::new(move |a| for k in (0..n).rev().filter(|k| *k != i) { a.close_tab(pane, k) }));
+            item("Close to the Right", i + 1 < n, Box::new(move |a| for k in (i + 1..n).rev() { a.close_tab(pane, k) }));
+            item("Move to Next Pane", true, Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::run(a, Cmd::MoveToNextPane) }));
+            let path = a.panes[pane].tabs[i].doc().and_then(|d| a.docs[&d].d.location.clone());
+            if let Some(l) = path { item("Copy Path", true, Box::new(move |a| a.ctx.copy_text(l.path))); }
+        });
+    }
+    // The free part accepts tabs and creates files on double click.
+    let free = Rect::from_min_max(pos2(x.clamp(strip.min.x, strip.max.x), strip.min.y), strip.max);
+    let f = ui.interact(free, ui.scope_id().with("free"), Sense::click());
+    if f.double_clicked() { act.push(Box::new(move |a| { a.pane = pane; a.new_file() })); }
+    if let Some(d) = f.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| { let n = a.panes[pane].tabs.len(); move_tab(a, d.0, pane, n) })); }
+
+    ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_max(pos2(strip.max.x, bar.min.y), bar.max)).layout(Layout::left_to_right(Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.add_space(4.0);
+        if has_preview {
+            let on = a.panes[pane].tabs[active].preview;
+            if icons::button(ui, Icon::Preview, if on { t.accent } else { t.muted }, if on { "Close preview" } else { "Preview beside the source" }).clicked() { act.push(Box::new(move |a| if let Some(x) = a.panes[pane].tabs.get_mut(active) { x.preview ^= true; })); }
+        }
+        if icons::button(ui, Icon::Plus, t.muted, "New file").clicked() { act.push(Box::new(move |a| { a.pane = pane; a.new_file() })); }
+        let list = icons::button(ui, Icon::ChevronDown, t.muted, "Open tabs");
+        egui::Popup::menu(&list).show(|ui| egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| for (i, inf) in info.iter().enumerate() {
+            let l = if inf.2.is_empty() { inf.1.clone() } else { format!("{} — {}", inf.1, inf.2) };
+            if ui.selectable_label(i == active, l).clicked() { act.push(Box::new(move |a| { a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); ui.close(); }
+        }));
+    });
+    for f in act { f(a); }
+}
+
+fn move_tab(a: &mut App, id: u64, pane: usize, to: usize) {
+    let Some((p, i)) = a.panes.iter().enumerate().find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.id == id)?))) else { return };
+    let t = a.panes[p].tabs.remove(i);
+    a.panes[p].active = a.panes[p].active.min(a.panes[p].tabs.len().saturating_sub(1));
+    let n = a.panes[pane].tabs.len();
+    let at = to.min(n);
+    a.panes[pane].tabs.insert(at, t);
+    a.panes[pane].active = at;
+    a.pane = pane;
+    if a.panes[p].tabs.is_empty() && a.panes.len() > 1 { a.panes.remove(p); if a.pane > p { a.pane -= 1; } }
+    a.on_tab_shown();
+}
+
+// ---- status bar ---------------------------------------------------------
+
+fn status(a: &mut App, ui: &mut Ui, t: &Theme) {
+    let font = 11.5;
+    let mut act: Vec<Box<dyn FnOnce(&mut App)>> = Vec::new();
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.add_space(5.0);
+        let tint = |on| if on { t.text } else { t.muted };
+        if icons::button(ui, Icon::Sidebar, tint(a.ws.layout.sidebar), "Toggle explorer").clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::ToggleSidebar))); }
+        if icons::button(ui, Icon::Terminal, tint(a.ws.layout.terminal), "Toggle terminal").clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::ToggleTerminal))); }
+        let hosts = a.engine.hosts();
+        let on: Vec<_> = hosts.iter().filter(|h| a.engine.state(&MachineId(h.id.clone())).online()).collect();
+        let s = icons::button(ui, Icon::Server, if on.is_empty() { t.muted } else { t.added }, "");
+        if s.clicked() { act.push(Box::new(|a| a.show_servers(None))); }
+        s.on_hover_ui(|ui| {
+            if on.is_empty() { ui.label("No server connected"); return; }
+            egui::Grid::new("metrics").num_columns(6).min_col_width(0.0).spacing([14.0, 4.0]).show(ui, |ui| {
+                for h in ["", "", "Latency", "CPU", "RAM", "Disk"] { ui.label(RichText::new(h).size(10.5).color(t.muted)); }
+                ui.end_row();
+                let pct = |v: Option<f32>| { let c = v.map_or(t.muted, |v| if v > 90.0 { t.deleted } else if v > 75.0 { t.modified } else { t.text }); RichText::new(v.map_or("–".into(), |v| format!("{v:.0}%"))).color(c) };
+                for h in on {
+                    let m = a.metrics.get(&MachineId(h.id.clone())).cloned().unwrap_or_default();
+                    ui.label(RichText::new("●").size(9.0).color(t.added));
+                    ui.label(h.title());
+                    ui.label(m.latency_ms.map_or("–".into(), |l| format!("{l:.0} ms")));
+                    ui.label(pct(m.cpu)); ui.label(pct(m.mem)); ui.label(pct(m.disk));
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        let text = |s: String| RichText::new(s).size(font).color(t.muted);
+        if let Some(d) = a.doc() {
+            let b = &d.d.buffer;
+            let h = b.main().head;
+            let l = b.line_of(h);
+            let mut s = format!("Line {}, Column {}", l + 1, h - b.line_start(l) + 1);
+            let n: usize = b.sels().iter().map(|s| s.range().len()).sum();
+            if b.sels().len() > 1 { s = format!("{} selections", b.sels().len()); }
+            if n > 0 { s += &format!(" ({n} selected)"); }
+            if ui.add(Button::new(text(s)).frame(false)).clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::GotoLine))); }
+        }
+        if let Some((s, _)) = &a.status { ui.add_space(8.0); ui.label(text(s.clone())); }
+        if a.build.as_ref().is_some_and(|b| b.running) { ui.label(text("Building…".into()).color(t.modified)); }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.add_space(8.0);
+            let Some((id, d)) = a.doc_id().zip(a.doc()) else { return };
+            let flat = |s: String| Button::new(text(s)).frame(false);
+            if let Some((_, r)) = d.d.location.as_ref().and_then(|l| a.repo(l)) {
+                let mut s = r.branch.clone();
+                if r.ahead > 0 { s += &format!(" ↑{}", r.ahead); }
+                if r.behind > 0 { s += &format!(" ↓{}", r.behind); }
+                let b = ui.add(flat(s)).on_hover_text("Git");
+                egui::Popup::menu(&b).show(|ui| for c in [Cmd::GitDiff, Cmd::GitStage, Cmd::GitCommit, Cmd::GitPull, Cmd::GitPush, Cmd::GitCheckout, Cmd::GitLog] {
+                    if ui.button(&c.title()[5..]).clicked() { act.push(Box::new(move |a| crate::commands::run(a, c))); ui.close(); }
+                });
+            }
+            if ui.add(flat(d.d.syntax.clone())).clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::SetSyntax))); }
+            let ind = d.d.buffer.indent;
+            let i = ui.add(flat(if ind.tabs { format!("Tab Size: {}", ind.width) } else { format!("Spaces: {}", ind.width) }));
+            egui::Popup::menu(&i).show(|ui| {
+                for tabs in [false, true] {
+                    ui.menu_button(if tabs { "Tabs" } else { "Spaces" }, |ui| for w in [2usize, 3, 4, 8] {
+                        if ui.selectable_label(ind.tabs == tabs && ind.width == w, w.to_string()).clicked() { act.push(Box::new(move |a| if let Some(d) = a.doc_mut() { d.d.buffer.indent = relay_core::buffer::Indent { width: w, tabs }; })); ui.close(); }
+                    });
+                }
+            });
+            let f = d.d.format.clone();
+            let e = ui.add(flat(format!("{}{}", f.encoding, if f.bom { " BOM" } else { "" })));
+            egui::Popup::menu(&e).show(|ui| {
+                ui.menu_button("Reopen with Encoding", |ui| egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| for e in relay_core::text::ENCODINGS {
+                    if ui.button(*e).clicked() { act.push(Box::new(move |a| reopen(a, id, e))); ui.close(); }
+                }));
+                ui.menu_button("Save with Encoding", |ui| egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| for e in relay_core::text::ENCODINGS {
+                    if ui.selectable_label(f.encoding == *e, *e).clicked() { act.push(Box::new(move |a| { if let Some(d) = a.docs.get_mut(&id) { d.d.format.encoding = e.to_string(); d.d.buffer.mark_unsaved(); } a.save(id) })); ui.close(); }
+                }));
+            });
+            let l = ui.add(flat(f.eol.label().into())).on_hover_text("Line endings; click to change");
+            if l.clicked() { act.push(Box::new(move |a| if let Some(d) = a.docs.get_mut(&id) { d.d.format.eol = d.d.format.eol.other(); d.d.buffer.mark_unsaved(); })); }
+        });
+    });
+    for f in act { f(a); }
+}
+
+fn reopen(a: &mut App, id: u64, enc: &'static str) {
+    let Some(d) = a.docs.get(&id) else { return };
+    let Some(l) = d.d.location.clone() else { return };
+    if d.d.dirty() { return a.error("Save or revert your changes first"); }
+    let (m, limit, p) = (a.engine.machine(&l.machine), a.settings.max_file_mb << 20, l.path.clone());
+    a.task(async move { relay_core::sync::load(&*m, &p, limit).await }, move |a, r| {
+        match r.map_err(|e| e.to_string()).and_then(|x| relay_core::document::Document::from_loaded(l, x, Some(enc)).map_err(|e| e.to_string())) {
+            Ok(new) => if let Some(d) = a.docs.get_mut(&id).filter(|d| !d.d.dirty()) {
+                d.d.buffer.set_text(&new.base_text);
+                let r = d.d.buffer.revision();
+                d.d.buffer.mark_saved(r);
+                (d.d.base, d.d.base_text, d.d.format) = (new.base, new.base_text, new.format);
+            },
+            Err(e) => a.error(e),
+        }
+    });
+}

@@ -1,0 +1,93 @@
+// No console window on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// Dialogs and menus carry their continuation as a boxed closure.
+#![allow(clippy::type_complexity)]
+
+mod app;
+mod commands;
+mod dialogs;
+mod editor;
+mod find;
+mod fonts;
+mod icons;
+mod instance;
+mod keys;
+mod merge_view;
+mod palette;
+mod preview;
+mod servers;
+mod settings_ui;
+mod sidebar;
+mod terminal_view;
+mod theme;
+mod ui;
+
+use relay_core::persist::Dirs;
+use std::time::Instant;
+
+const HELP: &str = "\
+Relay — One editor. Every machine.
+
+Usage: relay [PATH[:LINE] | ssh://[USER@]HOST[:PORT]/PATH]...
+
+  relay .                          Add a folder to the workspace
+  relay main.rs:42                 Open a file at a line
+  relay ssh://devserver/srv/app    Open a file or folder on a server
+
+Options:
+  -h, --help       Show this help
+  -V, --version    Show the version
+
+RELAY_HOME       Keep all settings and state in this folder
+RELAY_LOG        Log level, e.g. info or debug";
+
+struct Window { app: app::App, started: Option<Instant> }
+
+impl eframe::App for Window {
+    fn logic(&mut self, _: &egui::Context, _: &mut eframe::Frame) {
+        app::shortcuts(&mut self.app);
+        self.app.logic();
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        ui::show(&mut self.app, ui);
+        for c in std::mem::take(&mut self.app.deferred) { commands::run(&mut self.app, c); }
+        if let Some(t) = self.started.take() { log::info!("first frame after {} ms", t.elapsed().as_millis()); }
+        if let Some(t) = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. }))).then_some(self.app.frame_start) { log::debug!("input frame took {:.2} ms", t.elapsed().as_secs_f32() * 1000.0); }
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { self.app.shutdown(); }
+}
+
+fn main() -> anyhow::Result<()> {
+    let started = Instant::now();
+    env_logger::Builder::from_env(env_logger::Env::new().filter_or("RELAY_LOG", "warn,relay=warn")).format_timestamp_millis().init();
+    let mut open = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        let a = a.to_string_lossy().into_owned();
+        match a.as_str() {
+            "-h" | "--help" => { println!("{HELP}"); return Ok(()); }
+            "-V" | "--version" => { println!("relay {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
+            _ if a.starts_with("ssh://") => open.push(a),
+            _ if a.starts_with('-') && !std::path::Path::new(&a).exists() => { eprintln!("relay: unknown option {a}\n\n{HELP}"); std::process::exit(2); }
+            // The running instance may have another working directory.
+            _ => open.push(std::path::absolute(&a).map(|p| p.to_string_lossy().into_owned()).unwrap_or(a)),
+        }
+    }
+    let dirs = Dirs::discover();
+    dirs.create()?;
+    if instance::forward(&dirs, &open) { return Ok(()); }
+    let [w, h] = app::window_size(&dirs);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("Relay").with_app_id("relay").with_icon(icons::window_icon()).with_inner_size([w, h]).with_min_inner_size([480.0, 320.0]).with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("Relay", options, Box::new(move |cc| {
+        let mut app = app::App::new(cc.egui_ctx.clone(), dirs.clone(), open)?;
+        let post = app.poster();
+        let listening = instance::listen(&dirs, move |args| post(Box::new(move |a| {
+            for x in args { a.open_arg(&x); }
+            a.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        })));
+        if let Err(e) = listening { app.error(format!("Files opened from the command line will not reach this window: {e}")); }
+        Ok(Box::new(Window { app, started: Some(started) }))
+    })).map_err(|e| anyhow::anyhow!("cannot open a window: {e}"))
+}

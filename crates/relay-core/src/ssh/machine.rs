@@ -1,0 +1,347 @@
+//! [`Machine`] over SFTP and SSH exec channels.
+
+use super::connect::Conn;
+use super::*;
+use crate::machine::*;
+use crate::path::sh_quote;
+use russh::ChannelMsg;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::fs::Metadata;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
+
+pub struct SshMachine {
+    id: MachineId,
+    conn: RwLock<Option<Arc<Conn>>>,
+    pub state: watch::Sender<ConnState>,
+}
+
+fn to_stat(m: &Metadata) -> Stat {
+    let kind = if m.is_dir() { Kind::Dir } else if m.is_regular() || m.permissions.is_none() { Kind::File } else { Kind::Other };
+    Stat { kind, size: m.size.unwrap_or(0), mtime: m.mtime.unwrap_or(0) as u64, mode: m.permissions.map(|p| p & 0o7777), uid: m.uid, gid: m.gid }
+}
+
+fn attrs(mode: Option<u32>) -> FileAttributes {
+    let mut a = FileAttributes::empty();
+    a.permissions = mode.map(|m| m & 0o7777);
+    a
+}
+
+impl SshMachine {
+    pub fn new(id: MachineId) -> Self {
+        Self { id, conn: RwLock::new(None), state: watch::channel(ConnState::Offline { error: None }).0 }
+    }
+
+    pub fn conn(&self) -> FsResult<Arc<Conn>> {
+        let c = self.conn.read().unwrap().clone();
+        c.filter(|c| !c.is_closed()).ok_or(FsError::Disconnected)
+    }
+
+    pub(super) fn set_conn(&self, c: Option<Arc<Conn>>) {
+        *self.conn.write().unwrap() = c;
+    }
+
+    /// Runs an SFTP operation, turning any loss of contact into `Disconnected`.
+    async fn op<T>(&self, c: &Conn, f: impl Future<Output = Result<T, SftpError>>) -> FsResult<T> {
+        let r = tokio::select! {
+            r = f => r,
+            _ = c.wait_closed() => return Err(FsError::Disconnected),
+        };
+        r.map_err(|e| self.map(c, e))
+    }
+
+    fn map(&self, c: &Conn, e: SftpError) -> FsError {
+        match e {
+            SftpError::Status(s) => match s.status_code {
+                StatusCode::NoSuchFile => FsError::NotFound,
+                StatusCode::PermissionDenied => FsError::PermissionDenied,
+                StatusCode::NoConnection | StatusCode::ConnectionLost => FsError::Disconnected,
+                _ => FsError::Other(s.error_message),
+            },
+            // A server that stops answering is as good as gone. Dropping the
+            // connection lets the supervisor establish a working one.
+            SftpError::Timeout => {
+                c.abandon();
+                FsError::Disconnected
+            }
+            _ if c.is_closed() => FsError::Disconnected,
+            SftpError::IO(m) if m.contains("closed") || m.contains("pipe") => {
+                c.abandon();
+                FsError::Disconnected
+            }
+            e => FsError::other(e),
+        }
+    }
+
+    async fn write_to(&self, c: &Conn, path: &str, flags: OpenFlags, mode: Option<u32>, data: &[u8]) -> FsResult<()> {
+        let f = self.op(c, c.sftp.open_with_flags_and_attributes(path, flags, attrs(mode))).await;
+        let mut f = match f {
+            // SFTP v3 has no "already exists" status.
+            Err(FsError::Other(_)) if flags.contains(OpenFlags::EXCLUDE) && self.op(c, c.sftp.symlink_metadata(path)).await.is_ok() => {
+                return Err(FsError::Exists);
+            }
+            r => r?,
+        };
+        self.op(c, async {
+            f.write_all(data).await?;
+            f.flush().await?;
+            f.sync_all().await?;
+            f.close().await?;
+            Ok(())
+        })
+        .await?;
+        if let Some(m) = mode {
+            // The server's umask may have cleared bits.
+            self.op(c, c.sftp.set_metadata(path, attrs(Some(m)))).await?;
+        }
+        Ok(())
+    }
+
+    /// Opens an interactive terminal channel.
+    pub async fn open_shell(&self, cols: u32, rows: u32, dir: Option<&str>, tmux: Option<&str>) -> FsResult<russh::Channel<russh::client::Msg>> {
+        let c = self.conn()?;
+        let f = async {
+            let ch = c.handle.channel_open_session().await?;
+            ch.request_pty(false, "xterm-256color", cols, rows, 0, 0, &[]).await?;
+            let _ = ch.set_env(false, "COLORTERM", "truecolor").await;
+            if dir.is_none() && tmux.is_none() {
+                ch.request_shell(true).await?;
+            } else {
+                let mut s = String::new();
+                if let Some(d) = dir {
+                    s.push_str(&format!("cd {} 2>/dev/null; ", sh_quote(d)));
+                }
+                if let Some(t) = tmux {
+                    s.push_str(&format!(
+                        "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {}; \
+                         else echo 'tmux is not installed on this server; using a plain shell.'; fi; ",
+                        sh_quote(t)
+                    ));
+                }
+                s.push_str("exec \"${SHELL:-/bin/sh}\" -l");
+                ch.exec(true, format!("exec sh -c {}", sh_quote(&s))).await?;
+            }
+            Ok::<_, russh::Error>(ch)
+        };
+        tokio::time::timeout(Duration::from_secs(15), f).await.map_err(|_| FsError::Disconnected)?.map_err(FsError::other)
+    }
+
+    /// Round-trip time of the live connection.
+    pub async fn ping(&self) -> FsResult<Duration> {
+        let c = self.conn()?;
+        let t = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), c.handle.send_ping()).await.map_err(|_| FsError::Disconnected)?.map_err(FsError::other)?;
+        Ok(t.elapsed())
+    }
+}
+
+#[async_trait]
+impl Machine for SshMachine {
+    fn id(&self) -> &MachineId { &self.id }
+
+    async fn stat(&self, path: &str) -> FsResult<Stat> {
+        let c = self.conn()?;
+        self.op(&c, c.sftp.metadata(path)).await.map(|m| to_stat(&m))
+    }
+
+    async fn list(&self, path: &str) -> FsResult<Vec<Entry>> {
+        let c = self.conn()?;
+        let dir = self.op(&c, c.sftp.read_dir(path)).await?;
+        let mut out: Vec<Entry> = dir
+            .filter(|e| e.file_name() != "." && e.file_name() != "..")
+            .map(|e| {
+                let m = e.metadata();
+                Entry { name: e.file_name(), kind: to_stat(&m).kind, symlink: m.is_symlink(), size: m.size.unwrap_or(0) }
+            })
+            .collect();
+        // Links are resolved together so that latency is paid only once.
+        let links = out.iter_mut().filter(|e| e.symlink).map(|e| {
+            let c = &c;
+            async move {
+                let r = self.op(c, c.sftp.metadata(crate::path::join(path, &e.name))).await;
+                (e.kind, e.size) = r.map_or((Kind::Other, 0), |m| (to_stat(&m).kind, m.size.unwrap_or(0)));
+            }
+        });
+        futures::future::join_all(links).await;
+        sort_entries(&mut out);
+        Ok(out)
+    }
+
+    async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+        let c = self.conn()?;
+        self.op(&c, c.sftp.read(path)).await
+    }
+
+    async fn canonicalize(&self, path: &str) -> FsResult<String> {
+        let c = self.conn()?;
+        self.op(&c, c.sftp.canonicalize(path)).await
+    }
+
+    async fn home(&self) -> FsResult<String> {
+        Ok(self.conn()?.home.clone())
+    }
+
+    async fn create_new(&self, path: &str, data: &[u8], mode: Option<u32>) -> FsResult<()> {
+        let c = self.conn()?;
+        self.write_to(&c, path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, mode, data).await
+    }
+
+    async fn write_in_place(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        let c = self.conn()?;
+        self.write_to(&c, path, OpenFlags::WRITE | OpenFlags::TRUNCATE, None, data).await
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> FsResult<()> {
+        let c = self.conn()?;
+        if self.op(&c, c.sftp.symlink_metadata(to)).await.is_ok() {
+            return Err(FsError::Exists);
+        }
+        self.op(&c, c.sftp.rename(from, to)).await
+    }
+
+    async fn replace(&self, from: &str, to: &str) -> FsResult<bool> {
+        let c = self.conn()?;
+        self.op(&c, c.sftp.posix_rename(from, to)).await
+    }
+
+    async fn mkdir(&self, path: &str) -> FsResult<()> {
+        let c = self.conn()?;
+        match self.op(&c, c.sftp.create_dir(path)).await {
+            Err(FsError::Other(_)) if self.op(&c, c.sftp.symlink_metadata(path)).await.is_ok() => Err(FsError::Exists),
+            r => r,
+        }
+    }
+
+    async fn remove_file(&self, path: &str) -> FsResult<()> {
+        let c = self.conn()?;
+        self.op(&c, c.sftp.remove_file(path)).await
+    }
+
+    async fn remove_tree(&self, path: &str) -> FsResult<()> {
+        if !path.starts_with('/') || crate::path::normalize(path) == "/" {
+            return Err(FsError::Other("refusing to delete this path".into()));
+        }
+        let c = self.conn()?;
+        if !self.op(&c, c.sftp.symlink_metadata(path)).await?.is_dir() {
+            return self.remove_file(path).await;
+        }
+        // Collected first, so directories can be removed in reverse order.
+        let (mut dirs, mut next) = (vec![path.to_owned()], 0);
+        while next < dirs.len() {
+            let dir = dirs[next].clone();
+            next += 1;
+            for e in self.op(&c, c.sftp.read_dir(dir.as_str())).await? {
+                let name = e.file_name();
+                if name == "." || name == ".." { continue; }
+                let p = crate::path::join(&dir, &name);
+                if e.metadata().is_dir() { dirs.push(p) } else { self.op(&c, c.sftp.remove_file(p)).await? }
+            }
+        }
+        for d in dirs.into_iter().rev() {
+            self.op(&c, c.sftp.remove_dir(d)).await?;
+        }
+        Ok(())
+    }
+
+    async fn open_read(&self, path: &str) -> FsResult<Reader> {
+        let c = self.conn()?;
+        Ok(Box::new(self.op(&c, c.sftp.open(path)).await?))
+    }
+
+    async fn open_write_new(&self, path: &str, mode: Option<u32>) -> FsResult<Writer> {
+        let c = self.conn()?;
+        if self.op(&c, c.sftp.symlink_metadata(path)).await.is_ok() {
+            return Err(FsError::Exists);
+        }
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        Ok(Box::new(self.op(&c, c.sftp.open_with_flags_and_attributes(path, flags, attrs(mode))).await?))
+    }
+
+    async fn exec(&self, script: &str) -> FsResult<ExecOutput> {
+        let c = self.conn()?;
+        let run = async {
+            let mut ch = c.handle.channel_open_session().await.map_err(FsError::other)?;
+            ch.exec(true, format!("exec sh -c {}", sh_quote(script))).await.map_err(FsError::other)?;
+            let _ = ch.eof().await;
+            let mut out = ExecOutput::default();
+            while let Some(m) = ch.wait().await {
+                match m {
+                    ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => out.code = Some(exit_status as i32),
+                    ChannelMsg::Failure => return Err(FsError::Other("the server refused to run a command".into())),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        };
+        tokio::select! { r = run => r, _ = c.wait_closed() => Err(FsError::Disconnected) }
+    }
+
+    async fn spawn(&self, script: &str, out: mpsc::Sender<ProcEvent>, mut cancel: watch::Receiver<bool>) -> FsResult<()> {
+        let c = self.conn()?;
+        // SSH has no portable way to signal a process group, so the script
+        // reports how to reach it: "<group or -> <pid>" on its first line.
+        let inner = format!(
+            "exec 2>&1; g=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' '); \
+             if [ \"$g\" != \"$$\" ] && [ \"$g\" != \"$PPID\" ]; then g=-; fi; echo \"$g $$\"; {script}"
+        );
+        let cmd = format!(
+            "if command -v setsid >/dev/null 2>&1; then exec setsid -w sh -c {q} 2>/dev/null; else exec sh -c {q}; fi",
+            q = sh_quote(&inner)
+        );
+        let mut ch = c.handle.channel_open_session().await.map_err(FsError::other)?;
+        ch.exec(true, format!("exec sh -c {}", sh_quote(&cmd))).await.map_err(FsError::other)?;
+        let _ = ch.eof().await;
+        let (mut header, mut target) = (Vec::new(), None::<String>);
+        let (mut code, mut cancelled) = (None, false);
+        loop {
+            let m = tokio::select! {
+                m = ch.wait() => m,
+                _ = c.wait_closed() => return Err(FsError::Disconnected),
+                _ = cancelled_by(&mut cancel), if !cancelled && target.is_some() => {
+                    cancelled = true;
+                    let t = target.clone().unwrap();
+                    if t.is_empty() { let _ = ch.close().await; continue; }
+                    // Politely first; forcefully if it is still there.
+                    let kill = format!("kill -TERM {t} 2>/dev/null; for i in 1 2 3 4; do kill -0 {t} 2>/dev/null || exit 0; sleep 0.5 2>/dev/null || sleep 1; done; kill -KILL {t} 2>/dev/null");
+                    let _ = tokio::time::timeout(Duration::from_secs(10), self.exec(&kill)).await;
+                    continue;
+                }
+            };
+            match m {
+                None => break,
+                Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status as i32),
+                Some(ChannelMsg::Failure) => return Err(FsError::Other("the server refused to run a command".into())),
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    let mut data = data.to_vec();
+                    if target.is_none() {
+                        header.extend_from_slice(&data);
+                        let Some(i) = header.iter().position(|b| *b == b'\n') else { continue };
+                        let line = String::from_utf8_lossy(&header[..i]).into_owned();
+                        let mut w = line.split_whitespace();
+                        let numeric = |s: Option<&str>| s.filter(|s| s.parse::<u32>().is_ok_and(|n| n > 1)).map(str::to_owned);
+                        let (g, p) = (numeric(w.next()), numeric(w.next()));
+                        target = Some(match (g, p) { (Some(g), _) => format!("-- -{g}"), (_, Some(p)) => p, _ => String::new() });
+                        data = header.split_off(i + 1);
+                    }
+                    if !data.is_empty() && out.send(ProcEvent::Output(data)).await.is_err() { break; }
+                }
+                _ => {}
+            }
+        }
+        let _ = out.send(ProcEvent::Exit(code)).await;
+        Ok(())
+    }
+}
+
+/// Reads everything; used by tests of streamed transfers.
+#[allow(dead_code)]
+pub(crate) async fn drain(mut r: Reader) -> std::io::Result<Vec<u8>> {
+    let mut v = Vec::new();
+    r.read_to_end(&mut v).await?;
+    Ok(v)
+}

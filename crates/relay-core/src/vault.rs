@@ -1,0 +1,345 @@
+//! A local, encrypted store for credentials.
+//!
+//! A random data key encrypts the contents (XChaCha20-Poly1305). That key is
+//! itself encrypted with a key derived from the master password (Argon2id),
+//! and, only if the user asks, also placed in the operating system's keychain
+//! so that Relay can reconnect without prompting.
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::{Aead, Payload}};
+use russh::keys::{PrivateKey, ssh_key::LineEnding};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error("the master password is incorrect")]
+    WrongPassword,
+    #[error("the vault is locked")]
+    Locked,
+    #[error("the vault file is damaged")]
+    Damaged,
+    #[error("a vault already exists")]
+    Exists,
+    #[error("the passphrase is incorrect")]
+    WrongPassphrase,
+    #[error("this is not a supported SSH private key")]
+    BadKey,
+    #[error("the system keychain is unavailable: {0}")]
+    Keychain(String),
+    #[error("cannot access the vault file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+type Result<T> = std::result::Result<T, VaultError>;
+
+/// Text that is wiped from memory and never printed.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self { Self(s.into()) }
+    pub fn expose(&self) -> &str { &self.0 }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("<secret>") }
+}
+
+/// Credentials that several servers can share.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: String,
+    pub name: String,
+    /// Overrides the profile's user when set.
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<Secret>,
+    /// OpenSSH or PEM text, exactly as imported.
+    #[serde(default)]
+    pub private_key: Option<Secret>,
+    #[serde(default)]
+    pub passphrase: Option<Secret>,
+    /// Shown in the interface without unlocking anything further.
+    #[serde(default)]
+    pub public_key: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Contents {
+    identities: Vec<Identity>,
+    /// Saved passwords by host profile id.
+    #[serde(default)]
+    passwords: std::collections::BTreeMap<String, Secret>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sealed {
+    nonce: String,
+    data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    version: u32,
+    /// Distinguishes keychain entries of different vaults.
+    id: String,
+    salt: String,
+    memory_kib: u32,
+    iterations: u32,
+    lanes: u32,
+    key: Sealed,
+    contents: Sealed,
+}
+
+type Key = Zeroizing<[u8; 32]>;
+
+pub struct Vault {
+    path: PathBuf,
+    open: Option<(Key, Contents)>,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0; N];
+    use rand::TryRngCore;
+    rand::rngs::OsRng.try_fill_bytes(&mut b).expect("system randomness");
+    b
+}
+
+pub fn new_id() -> String {
+    random::<8>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn seal(key: &Key, aad: &str, data: &[u8]) -> Sealed {
+    let nonce = random::<24>();
+    let c = XChaCha20Poly1305::new(key.as_slice().into());
+    let data = c.encrypt(XNonce::from_slice(&nonce), Payload { msg: data, aad: aad.as_bytes() }).expect("encryption");
+    Sealed { nonce: B64.encode(nonce), data: B64.encode(data) }
+}
+
+fn unseal(key: &Key, aad: &str, s: &Sealed) -> Option<Zeroizing<Vec<u8>>> {
+    let nonce = B64.decode(&s.nonce).ok().filter(|n| n.len() == 24)?;
+    let data = B64.decode(&s.data).ok()?;
+    let c = XChaCha20Poly1305::new(key.as_slice().into());
+    c.decrypt(XNonce::from_slice(&nonce), Payload { msg: &data, aad: aad.as_bytes() }).ok().map(Zeroizing::new)
+}
+
+fn derive(password: &str, f: &File) -> Result<Key> {
+    let salt = B64.decode(&f.salt).map_err(|_| VaultError::Damaged)?;
+    // Bounds stop a tampered file from exhausting memory.
+    if f.memory_kib > 1 << 20 || f.iterations > 64 {
+        return Err(VaultError::Damaged);
+    }
+    let p = Params::new(f.memory_kib, f.iterations, f.lanes, Some(32)).map_err(|_| VaultError::Damaged)?;
+    let mut k = Zeroizing::new([0; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, p)
+        .hash_password_into(password.as_bytes(), &salt, k.as_mut())
+        .map_err(|_| VaultError::Damaged)?;
+    Ok(k)
+}
+
+impl Vault {
+    pub fn at(config: &Path) -> Self {
+        Self { path: config.join("vault.json"), open: None }
+    }
+    pub fn exists(&self) -> bool { self.path.exists() }
+    pub fn unlocked(&self) -> bool { self.open.is_some() }
+    pub fn lock(&mut self) { self.open = None; }
+
+    fn file(&self) -> Result<File> {
+        serde_json::from_slice(&std::fs::read(&self.path)?).map_err(|_| VaultError::Damaged)
+    }
+
+    /// Slow by design: call from a worker thread.
+    pub fn create(&mut self, password: &str) -> Result<()> {
+        if self.exists() {
+            return Err(VaultError::Exists);
+        }
+        let key: Key = Zeroizing::new(random());
+        self.open = Some((key, Contents::default()));
+        self.write_with_password(password)
+    }
+
+    fn write_with_password(&self, password: &str) -> Result<()> {
+        let (key, contents) = self.open.as_ref().ok_or(VaultError::Locked)?;
+        let id = self.file().map(|f| f.id).unwrap_or_else(|_| new_id());
+        let empty = || Sealed { nonce: String::new(), data: String::new() };
+        let mut f = File {
+            version: 1, id, salt: B64.encode(random::<16>()),
+            memory_kib: 64 * 1024, iterations: 3, lanes: 1, key: empty(), contents: empty(),
+        };
+        f.key = seal(&derive(password, &f)?, "relay-vault-key", key.as_slice());
+        let plain = Zeroizing::new(serde_json::to_vec(contents).map_err(|_| VaultError::Damaged)?);
+        f.contents = seal(key, "relay-vault-contents", &plain);
+        Ok(crate::persist::save_json(&self.path, &f)?)
+    }
+
+    /// Slow by design: call from a worker thread.
+    pub fn unlock(&mut self, password: &str) -> Result<()> {
+        let f = self.file()?;
+        let k = unseal(&derive(password, &f)?, "relay-vault-key", &f.key).ok_or(VaultError::WrongPassword)?;
+        self.open_with(&f, &k)
+    }
+
+    fn open_with(&mut self, f: &File, key: &[u8]) -> Result<()> {
+        let key: Key = Zeroizing::new(key.try_into().map_err(|_| VaultError::Damaged)?);
+        let plain = unseal(&key, "relay-vault-contents", &f.contents).ok_or(VaultError::Damaged)?;
+        let c = serde_json::from_slice(&plain).map_err(|_| VaultError::Damaged)?;
+        self.open = Some((key, c));
+        Ok(())
+    }
+
+    pub fn change_password(&mut self, new: &str) -> Result<()> {
+        self.write_with_password(new)
+    }
+
+    fn save(&self) -> Result<()> {
+        let (key, contents) = self.open.as_ref().ok_or(VaultError::Locked)?;
+        let mut f = self.file()?;
+        let plain = Zeroizing::new(serde_json::to_vec(contents).map_err(|_| VaultError::Damaged)?);
+        f.contents = seal(key, "relay-vault-contents", &plain);
+        Ok(crate::persist::save_json(&self.path, &f)?)
+    }
+
+    // ---- system keychain ------------------------------------------------
+
+    fn keychain(&self) -> Result<keyring::Entry> {
+        keyring::Entry::new("relay-vault", &self.file()?.id).map_err(|e| VaultError::Keychain(e.to_string()))
+    }
+    /// Lets this user account open the vault without the master password.
+    pub fn remember(&self) -> Result<()> {
+        let (key, _) = self.open.as_ref().ok_or(VaultError::Locked)?;
+        let k = Zeroizing::new(B64.encode(key.as_slice()));
+        self.keychain()?.set_password(&k).map_err(|e| VaultError::Keychain(e.to_string()))
+    }
+    pub fn forget(&self) -> Result<()> {
+        match self.keychain()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(VaultError::Keychain(e.to_string())),
+        }
+    }
+    pub fn unlock_from_keychain(&mut self) -> Result<()> {
+        let k = Zeroizing::new(self.keychain()?.get_password().map_err(|e| VaultError::Keychain(e.to_string()))?);
+        let key = Zeroizing::new(B64.decode(k.as_bytes()).map_err(|_| VaultError::Damaged)?);
+        let f = self.file()?;
+        self.open_with(&f, &key)
+    }
+
+    // ---- contents -------------------------------------------------------
+
+    pub fn identities(&self) -> &[Identity] {
+        self.open.as_ref().map_or(&[], |o| &o.1.identities)
+    }
+    pub fn identity(&self, id: &str) -> Option<&Identity> {
+        self.identities().iter().find(|i| i.id == id)
+    }
+    /// Adds or replaces an identity after checking that its key can be used.
+    pub fn put_identity(&mut self, mut i: Identity) -> Result<()> {
+        if let Some(k) = &i.private_key {
+            i.public_key = public_key(k, i.passphrase.as_ref())?;
+        }
+        let c = &mut self.open.as_mut().ok_or(VaultError::Locked)?.1;
+        match c.identities.iter_mut().find(|x| x.id == i.id) {
+            Some(x) => *x = i,
+            None => c.identities.push(i),
+        }
+        self.save()
+    }
+    pub fn remove_identity(&mut self, id: &str) -> Result<()> {
+        self.open.as_mut().ok_or(VaultError::Locked)?.1.identities.retain(|i| i.id != id);
+        self.save()
+    }
+    pub fn password(&self, host: &str) -> Option<&Secret> {
+        self.open.as_ref()?.1.passwords.get(host)
+    }
+    pub fn set_password(&mut self, host: &str, p: Option<Secret>) -> Result<()> {
+        let c = &mut self.open.as_mut().ok_or(VaultError::Locked)?.1;
+        match p {
+            Some(p) => drop(c.passwords.insert(host.into(), p)),
+            None => drop(c.passwords.remove(host)),
+        }
+        self.save()
+    }
+}
+
+/// Parses a private key, mapping failures to messages without key material.
+pub fn parse_key(text: &Secret, pass: Option<&Secret>) -> Result<PrivateKey> {
+    let pass = pass.map(Secret::expose).filter(|p| !p.is_empty());
+    russh::keys::decode_secret_key(text.expose(), pass).map_err(|e| match e {
+        russh::keys::Error::KeyIsEncrypted => VaultError::WrongPassphrase,
+        _ if pass.is_some() || text.expose().contains("ENCRYPTED") => VaultError::WrongPassphrase,
+        _ => VaultError::BadKey,
+    })
+}
+
+fn public_key(text: &Secret, pass: Option<&Secret>) -> Result<String> {
+    parse_key(text, pass)?.public_key().to_openssh().map_err(|_| VaultError::BadKey)
+}
+
+/// Generates an Ed25519 key in OpenSSH format, encrypted when a passphrase is given.
+pub fn generate_ed25519(comment: &str, pass: Option<&Secret>) -> Result<Secret> {
+    let mut rng = russh::keys::key::safe_rng();
+    let mut k = PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519).map_err(|_| VaultError::BadKey)?;
+    k.set_comment(comment);
+    if let Some(p) = pass.filter(|p| !p.is_empty()) {
+        k = k.encrypt(&mut rng, p.expose()).map_err(|_| VaultError::BadKey)?;
+    }
+    Ok(Secret::new(k.to_openssh(LineEnding::LF).map_err(|_| VaultError::BadKey)?.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::at(d.path());
+        v.create("master").unwrap();
+        let pass = Secret::new("key-pass");
+        let key = generate_ed25519("me@relay", Some(&pass)).unwrap();
+        let id = Identity { id: "i".into(), name: "work".into(), private_key: Some(key.clone()), passphrase: Some(pass), ..Default::default() };
+        v.put_identity(id.clone()).unwrap();
+        v.set_password("h1", Some(Secret::new("hunter2"))).unwrap();
+        assert!(v.identity("i").unwrap().public_key.starts_with("ssh-ed25519 "));
+
+        let raw = std::fs::read_to_string(d.path().join("vault.json")).unwrap();
+        for leak in ["hunter2", "key-pass", "work", "OPENSSH", "master"] {
+            assert!(!raw.contains(leak), "{leak} stored in plaintext");
+        }
+        assert!(!format!("{:?} {:?}", v.identities(), v.password("h1")).contains("hunter2"));
+
+        let mut w = Vault::at(d.path());
+        assert!(matches!(w.unlock("nope"), Err(VaultError::WrongPassword)));
+        assert!(!w.unlocked());
+        w.unlock("master").unwrap();
+        assert_eq!(w.password("h1").unwrap().expose(), "hunter2");
+        w.change_password("new").unwrap();
+        assert!(matches!(v.unlock("master"), Err(VaultError::WrongPassword)));
+        w.unlock("new").unwrap();
+        assert_eq!(w.identities().len(), 1);
+
+        let bad = Identity { passphrase: Some(Secret::new("wrong")), ..id };
+        assert!(matches!(w.put_identity(bad), Err(VaultError::WrongPassphrase)));
+        assert!(matches!(w.create("x"), Err(VaultError::Exists)));
+    }
+
+    #[test]
+    fn tampering_is_detected() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::at(d.path());
+        v.create("m").unwrap();
+        let p = d.path().join("vault.json");
+        let mut f: File = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        let mut c = B64.decode(&f.contents.data).unwrap();
+        c[0] ^= 1;
+        f.contents.data = B64.encode(c);
+        crate::persist::save_json(&p, &f).unwrap();
+        assert!(matches!(v.unlock("m"), Err(VaultError::Damaged)));
+    }
+}

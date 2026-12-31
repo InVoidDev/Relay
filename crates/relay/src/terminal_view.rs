@@ -1,0 +1,478 @@
+//! The bottom panel: terminals and build output.
+
+use crate::app::App;
+use crate::icons::{self, Icon};
+use crate::palette::{Entry, Palette};
+use crate::theme::Theme;
+use egui::{Align2, Color32, Event, EventFilter, FontId, Key, Modifiers, Rect, RichText, Sense, Ui, vec2};
+use relay_core::build::Plan;
+use relay_core::machine::ProcEvent;
+use relay_core::terminal::alacritty_terminal::grid::{Dimensions, Scroll};
+use relay_core::terminal::alacritty_terminal::index::{Column, Point, Side};
+use relay_core::terminal::alacritty_terminal::selection::{Selection, SelectionType};
+use relay_core::terminal::alacritty_terminal::term::{TermMode, cell::Flags, viewport_to_point};
+use relay_core::terminal::alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use relay_core::terminal::{Size, Terminal};
+use relay_core::{Location, MachineId, git};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+pub struct TermTab {
+    pub id: u64,
+    pub machine: MachineId,
+    pub name: String,
+    pub term: Option<Terminal>,
+    pub error: Option<String>,
+    pub focus: bool,
+    /// The tmux session on the server that keeps this terminal alive.
+    tmux: Option<String>,
+    dir: Option<String>,
+    scroll: f32,
+}
+
+pub struct Build {
+    pub name: String,
+    pub location: Location,
+    pub output: String,
+    pub running: bool,
+    code: Option<i32>,
+    started: Instant,
+    cancel: tokio::sync::watch::Sender<bool>,
+    run: u64,
+    dir: String,
+}
+impl Build { pub fn cancel(&self) { self.cancel.send_replace(true); } }
+
+pub fn open(a: &mut App, machine: MachineId, dir: Option<String>) {
+    a.ws.layout.terminal = true;
+    // By default, start where the work is.
+    let dir = dir.or_else(|| {
+        let near = a.doc().and_then(|d| d.d.location.as_ref()).filter(|l| l.machine == machine).and_then(|l| a.ws.root_of(l));
+        near.or_else(|| a.ws.roots().find(|r| r.machine == machine)).map(|r| r.path)
+    });
+    let id = a.id();
+    let n = a.terms.iter().filter(|t| t.machine == machine).count();
+    let title = a.engine.title(&machine);
+    let name = if n == 0 { title } else { format!("{title} {}", n + 1) };
+    // The first free number: an earlier tab may have been closed, and two tabs
+    // must not mirror one session.
+    let tmux = a.engine.host(&machine.0).filter(|h| h.tmux).and_then(|_| {
+        (1..).map(|i| format!("relay-{i}")).find(|s| !a.terms.iter().any(|t| t.machine == machine && t.tmux.as_ref() == Some(s)))
+    });
+    a.terms.push(TermTab { id, machine, name, term: None, error: None, focus: true, tmux, dir, scroll: 0.0 });
+    a.term_active = a.terms.len() - 1;
+    crate::commands::unfocus_editor(a);
+    start_shell(a, id);
+}
+
+/// Attaches again to the tmux sessions that a dropped connection left running.
+pub fn reattach(a: &mut App, machine: &MachineId) {
+    let ids: Vec<u64> = a.terms.iter().filter(|t| t.machine == *machine && t.tmux.is_some() && t.term.as_ref().is_some_and(|x| x.lost())).map(|t| t.id).collect();
+    for id in ids { start_shell(a, id); }
+}
+
+fn start_shell(a: &mut App, id: u64) {
+    let Some((machine, dir, tmux)) = a.terms.iter().find(|t| t.id == id).map(|t| (t.machine.clone(), t.dir.clone(), t.tmux.clone())) else { return };
+    let (size, back) = (Size { cols: 80, rows: 24 }, a.settings.terminal_scrollback);
+    let ctx = a.ctx.clone();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+    let set = move |a: &mut App, r: Result<Terminal, String>| if let Some(t) = a.terms.iter_mut().find(|t| t.id == id) {
+        match r { Ok(x) => t.term = Some(x), Err(e) => t.error = Some(e) }
+    };
+    if machine.is_local() {
+        let shell = a.settings.terminal_shell.clone();
+        a.blocking(move || Terminal::local(dir.as_deref(), &shell, size, back, wake).map_err(|e| e.to_string()), set);
+        return;
+    }
+    a.connect(&machine);
+    let m = a.engine.ssh(&machine);
+    a.task(async move {
+        let mut s = m.state.subscribe();
+        // Wait while connecting, including for the user's password.
+        let up = tokio::time::timeout(std::time::Duration::from_secs(120), async { s.wait_for(|s| s.online()).await.is_ok() }).await == Ok(true);
+        if !up { return Err("not connected".into()); }
+        Terminal::remote(&m, dir.as_deref(), tmux.as_deref(), size, back, wake).await.map_err(|e| e.to_string())
+    }, set);
+}
+
+/// Runs the document's build system on the machine that stores it.
+pub fn build(a: &mut App, choose: bool) {
+    let Some((id, d)) = a.doc_id().zip(a.doc()) else { return };
+    let Some(l) = d.d.location.clone() else { return a.note("Save the file before running it") };
+    if a.deny_read_only(&l) { return; }
+    if !a.engine.state(&l.machine).online() { let t = a.engine.title(&l.machine); return a.error(format!("{} is stored on {t}, which is not connected", l.name())); }
+    if a.build.as_ref().is_some_and(|b| b.running) { return a.note("A build is already running"); }
+    a.after_save(id, Box::new(move |a| {
+        let (m, user) = (a.engine.machine(&l.machine), a.settings.build_systems.clone());
+        a.task(async move { let c = relay_core::build::candidates(&*m, &l, &user).await; (l, c) }, move |a, (l, c)| {
+            let key = format!("{}\0{}", l.machine, relay_core::path::extension(&l.path));
+            if c.is_empty() { return a.error(format!("No build system for {}. Add one in Settings.", l.name())); }
+            if choose {
+                let e = c.into_iter().map(|p| { let (l, k) = (l.clone(), key.clone()); let d = p.display.clone(); Entry::new(&p.name.clone(), &d, move |a: &mut App| { a.build_choice.insert(k, p.name.clone()); start(a, l, p) }) }).collect();
+                a.palette = Some(Palette::list("Build with", e));
+            } else {
+                let i = a.build_choice.get(&key).and_then(|n| c.iter().position(|p| p.name == *n)).unwrap_or(0);
+                let p = c.into_iter().nth(i).unwrap();
+                start(a, l, p);
+            }
+        });
+    }));
+}
+
+fn start(a: &mut App, l: Location, p: Plan) {
+    let run = a.id();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    a.build = Some(Build { name: p.name, location: l.clone(), output: format!("[{} · {}]\n$ {}\n", a.engine.title(&l.machine), p.dir, p.display), running: true, code: None, started: Instant::now(), cancel, run, dir: p.dir });
+    a.ws.layout.terminal = true;
+    a.term_active = usize::MAX;
+    let m = a.engine.machine(&l.machine);
+    a.task(async move { m.spawn(&p.script, tx, cancelled).await }, move |a, r| if let Some(b) = a.build.as_mut().filter(|b| b.run == run) {
+        if let Err(e) = r { b.output.push_str(&format!("\n[could not finish: {e}]\n")); }
+        b.running = false;
+    });
+    let post = a.poster();
+    a.engine.rt.spawn(async move {
+        let mut rest = Vec::new();
+        while let Some(e) = rx.recv().await {
+            match e {
+                ProcEvent::Output(b) => {
+                    rest.extend(b);
+                    // Hold back an incomplete character until its end arrives.
+                    let n = match std::str::from_utf8(&rest) { Err(e) if e.error_len().is_none() => e.valid_up_to(), _ => rest.len() };
+                    let tail = rest.split_off(n);
+                    let s = clean(&String::from_utf8_lossy(&std::mem::replace(&mut rest, tail)));
+                    post(Box::new(move |a| if let Some(b) = a.build.as_mut().filter(|b| b.run == run) {
+                        b.output.push_str(&s);
+                        if b.output.len() > 2_000_000 { let mut k = b.output.len() - 1_500_000; while !b.output.is_char_boundary(k) { k += 1; } b.output.drain(..k); }
+                    }));
+                }
+                ProcEvent::Exit(c) => post(Box::new(move |a| if let Some(b) = a.build.as_mut().filter(|b| b.run == run) {
+                    let how = if *b.cancel.borrow() { "cancelled".into() } else { match c { Some(0) => "finished".into(), Some(c) => format!("failed with exit code {c}"), None => "terminated".into() } };
+                    b.output.push_str(&format!("\n[{how} in {:.1} s]\n", b.started.elapsed().as_secs_f32()));
+                    (b.code, b.running) = (c, false);
+                    let l = b.location.clone();
+                    a.refresh_repo_of(&l);
+                })),
+            }
+        }
+    });
+}
+
+fn clean(s: &str) -> String {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|[@-Z\\\\-_])").unwrap());
+    RE.replace_all(s, "").replace("\r\n", "\n").replace('\r', "\n")
+}
+
+pub fn panel(a: &mut App, ui: &mut Ui) {
+    // The panel keeps its size whatever it shows.
+    ui.set_min_size(ui.available_size());
+    let t = a.theme.clone();
+    let mut close = None;
+    let show_build = a.build.is_some() && (a.term_active >= a.terms.len());
+    if !show_build && a.term_active >= a.terms.len() { a.term_active = a.terms.len().saturating_sub(1); }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.set_height(26.0);
+        ui.add_space(6.0);
+        if let Some(b) = &a.build {
+            let mark = if b.running { t.modified } else if b.code == Some(0) { t.added } else { t.deleted };
+            let r = tab(ui, &t, show_build, &format!("{} — {}", b.name, a.engine.title(&b.location.machine)), None, mark, !b.running);
+            if r.0 { a.term_active = usize::MAX; }
+            if r.1 { a.build = None; }
+        }
+        for (i, x) in a.terms.iter().enumerate() {
+            let dead = x.error.is_some() || x.term.as_ref().is_some_and(|t| t.exited());
+            let icon = if x.machine.is_local() { Icon::Laptop } else { Icon::Server };
+            let r = tab(ui, &t, !show_build && a.term_active == i, &x.name, Some(icon), if dead { t.deleted } else { t.accent }, true);
+            if r.0 { a.term_active = i; close = None; }
+            if r.1 { close = Some(i); }
+        }
+        let plus = icons::button(ui, Icon::Plus, t.muted, "New terminal");
+        egui::Popup::menu(&plus).show(|ui| {
+            if ui.button("Local shell").clicked() { open(a, MachineId::local(), None); ui.close(); }
+            for h in a.engine.hosts() {
+                let id = MachineId(h.id.clone());
+                let on = a.engine.state(&id).online();
+                if on && ui.button(h.title()).clicked() { open(a, id, None); ui.close(); }
+            }
+            if ui.button("Other server…").clicked() { crate::commands::run(a, crate::keys::Cmd::NewTerminal); ui.close(); }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(6.0);
+            if icons::button(ui, Icon::Close, t.muted, "Hide panel (processes keep running)").clicked() { a.ws.layout.terminal = false; crate::commands::focus_editor(a); }
+            if show_build && let Some(b) = &a.build {
+                if b.running { if ui.small_button("Cancel").clicked() { b.cancel(); } } else if ui.small_button("Copy").clicked() { ui.ctx().copy_text(b.output.clone()); }
+            }
+        });
+    });
+    if let Some(i) = close {
+        let x = &a.terms[i];
+        let live = x.term.as_ref().is_some_and(|t| !t.exited());
+        let id = x.id;
+        // Dropping the tab only detaches from tmux; closing it means ending it.
+        let session = x.tmux.clone().filter(|_| live).map(|s| (x.machine.clone(), s));
+        let drop_it = move |a: &mut App| {
+            if let Some((m, s)) = session {
+                let m = a.engine.machine(&m);
+                a.task(async move { m.exec(&format!("tmux kill-session -t '={s}'")).await }, |_, r| if let Err(e) = r { log::warn!("ending tmux session: {e}"); });
+            }
+            a.terms.retain(|t| t.id != id); if a.terms.is_empty() && a.build.is_none() { a.ws.layout.terminal = false; crate::commands::focus_editor(a); }
+        };
+        if live { let n = x.name.clone(); a.confirm("Close terminal?", format!("Programs running in “{n}” will be ended."), "Close", drop_it); } else { drop_it(a); }
+        return;
+    }
+    let area = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(area, 0.0, t.editor);
+    if show_build { build_output(a, ui); return; }
+    let i = a.term_active;
+    let font = FontId::monospace(a.settings.terminal_font_size);
+    let modal = !a.dialogs.is_empty() || a.palette.is_some();
+    let Some(x) = a.terms.get_mut(i) else { return };
+    let (id, name) = (x.id, x.name.clone());
+    if let Some(e) = &x.error { ui.label(RichText::new(format!("  {name}: {e}")).color(t.deleted)); return; }
+    let Some(term) = &mut x.term else { ui.label(RichText::new(format!("  Connecting to {name}…")).color(t.muted)); return };
+    let resp = ui.interact(area, egui::Id::unique(("term", id)), Sense::click_and_drag());
+    if std::mem::take(&mut x.focus) || resp.clicked() || resp.drag_started() { resp.request_focus(); }
+    a.term_focus = ui.memory(|m| m.has_focus(resp.id)) && !modal;
+    terminal(ui, &t, area.shrink2(vec2(8.0, 3.0)), &resp, term, &mut x.scroll, &font);
+}
+
+fn tab(ui: &mut Ui, t: &Theme, on: bool, name: &str, icon: Option<Icon>, mark: Color32, closable: bool) -> (bool, bool) {
+    let g = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.0), if on { t.text } else { t.muted });
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 48.0, 22.0), Sense::click());
+    if on { ui.painter().rect_filled(r, 4.0, t.selected); } else if resp.hovered() { ui.painter().rect_filled(r, 4.0, t.hover); }
+    let i = Rect::from_center_size(r.left_center() + vec2(12.0, 0.0), vec2(12.0, 12.0));
+    icons::paint(ui.painter(), i, icon.unwrap_or(Icon::Dot), mark);
+    let y = r.center().y - g.size().y / 2.0;
+    ui.painter().galley(egui::pos2(r.min.x + 22.0, y), g, t.text);
+    let x = Rect::from_center_size(r.right_center() - vec2(12.0, 0.0), vec2(16.0, 16.0));
+    let c = ui.interact(x, resp.id.with("x"), Sense::click());
+    if closable && (resp.hovered() || c.hovered()) { icons::paint(ui.painter(), x.shrink(3.5), Icon::Close, if c.hovered() { t.text } else { t.muted }); }
+    (resp.clicked() && !c.clicked(), closable && (c.clicked() || resp.middle_clicked()))
+}
+
+fn build_output(a: &mut App, ui: &mut Ui) {
+    static LINK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?:File "([^"]+)", line (\d+))|((?:/|\./|\.\./)?[\w.@~+-][\w./@~+-]*\.\w+):(\d+)"#).unwrap());
+    let t = a.theme.clone();
+    let Some(b) = &a.build else { return };
+    let lines: Vec<&str> = b.output.lines().collect();
+    let font = FontId::monospace(a.settings.terminal_font_size);
+    let rh = (font.size * 1.35).round();
+    let mut go = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::both().auto_shrink(false).stick_to_bottom(true).show_rows(ui, rh, lines.len(), |ui, r| for l in &lines[r] {
+        let m = LINK.captures(l);
+        let g = ui.painter().layout_no_wrap((*l).into(), font.clone(), if l.starts_with('[') || l.starts_with("$ ") { t.muted } else { t.text });
+        let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x.max(ui.available_width()) + 16.0, rh), Sense::click());
+        if m.is_some() && resp.hovered() { ui.painter().rect_filled(rect, 0.0, t.hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        ui.painter().galley(rect.min + vec2(10.0, 0.0), g, t.text);
+        if let Some(c) = m && resp.clicked() {
+            let (f, n) = c.get(1).zip(c.get(2)).or(c.get(3).zip(c.get(4))).unwrap();
+            let p = if f.as_str().starts_with('/') { f.as_str().to_owned() } else { relay_core::path::normalize(&relay_core::path::join(&b.dir, f.as_str())) };
+            go = Some((Location::new(b.location.machine.clone(), p), n.as_str().parse::<usize>().unwrap_or(1)));
+        }
+    });
+    if let Some((l, n)) = go { a.open_at(l, Some(n.saturating_sub(1))); }
+}
+
+fn indexed(i: u8) -> Color32 {
+    match i {
+        0..16 => Color32::from_hex(["#2b333d", "#e06c75", "#8cc07c", "#e2b45f", "#7fb1e3", "#c296cf", "#7cc5c1", "#c5ced8", "#5b6878", "#ef8a91", "#a5d596", "#f0ca7e", "#9cc6f0", "#d5b0e0", "#98dbd7", "#eef2f6"][i as usize]).unwrap(),
+        16..232 => { let n = i - 16; let c = |v: u8| if v == 0 { 0 } else { 55 + v * 40 }; Color32::from_rgb(c(n / 36), c(n / 6 % 6), c(n % 6)) }
+        _ => Color32::from_gray(8 + (i - 232) * 10),
+    }
+}
+
+fn color(c: Color, t: &Theme, bold: bool) -> Color32 {
+    match c {
+        Color::Spec(r) => Color32::from_rgb(r.r, r.g, r.b),
+        Color::Indexed(i) => indexed(i),
+        Color::Named(n) => match n {
+            NamedColor::Background => t.editor,
+            NamedColor::Cursor => t.caret,
+            n if (n as usize) < 16 => {
+                let i = n as u8;
+                let c = indexed(if bold && i < 8 { i + 8 } else { i });
+                // The palette is made for dark backgrounds.
+                if t.dark { c } else { c.gamma_multiply_u8(255).lerp_to_gamma(Color32::BLACK, 0.38) }
+            }
+            n if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&(n as usize)) => indexed((n as usize - NamedColor::DimBlack as usize) as u8).gamma_multiply(0.7),
+            _ => t.text,
+        },
+    }
+}
+
+fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mut Terminal, scroll: &mut f32, font: &FontId) {
+    let (cw, ch) = ui.painter().fonts_mut(|f| (f.glyph_width(font, 'm'), f.row_height(font)));
+    let ch = ch.ceil();
+    term.resize(Size { cols: (area.width() / cw).max(2.0) as u16, rows: (area.height() / ch).max(1.0) as u16 });
+    // Keys typed just before the window lost focus still count.
+    let (keys, focused) = (ui.memory(|m| m.has_focus(resp.id)), resp.has_focus());
+    let mode = *term.term.lock().mode();
+    if keys {
+        if resp.gained_focus() { ui.ctx().request_repaint(); }
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+        for e in ui.input(|i| i.events.clone()) { input(ui, term, e, mode); }
+    }
+    if let Some(s) = term.take_clipboard() { ui.ctx().copy_text(s); }
+    let pointer = ui.input(|i| i.pointer.latest_pos()).unwrap_or(area.min);
+    let mut lock = term.term.lock();
+    let cols = lock.columns();
+    let at = |offset: usize| {
+        let x = ((pointer.x - area.min.x) / cw).max(0.0);
+        let y = (((pointer.y - area.min.y) / ch).max(0.0) as usize).min(lock.screen_lines() - 1);
+        (viewport_to_point(offset, Point::new(y, Column((x as usize).min(cols - 1)))), if x.fract() > 0.5 { Side::Right } else { Side::Left })
+    };
+    let (p, side) = at(lock.grid().display_offset());
+    if resp.contains_pointer() {
+        *scroll += ui.input(|i| i.smooth_scroll_delta.y) / ch;
+        let n = scroll.trunc() as i32;
+        if n != 0 {
+            *scroll -= n as f32;
+            if mode.contains(TermMode::ALT_SCREEN) {
+                // Full-screen programs scroll with the arrow keys.
+                let k = if mode.contains(TermMode::APP_CURSOR) { "\x1bO" } else { "\x1b[" };
+                term.write(format!("{k}{}", if n > 0 { "A" } else { "B" }).repeat(n.unsigned_abs() as usize));
+            } else { lock.scroll_display(Scroll::Delta(n)); }
+        }
+    }
+    let double = resp.double_clicked();
+    let triple = resp.triple_clicked();
+    if double || triple {
+        let mut s = Selection::new(if triple { SelectionType::Lines } else { SelectionType::Semantic }, p, side);
+        s.update(p, side);
+        lock.selection = Some(s);
+    } else if resp.drag_started() {
+        let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+        let x = ((from.x - area.min.x) / cw).max(0.0);
+        let y = (((from.y - area.min.y) / ch).max(0.0) as usize).min(lock.screen_lines() - 1);
+        let q = viewport_to_point(lock.grid().display_offset(), Point::new(y, Column((x as usize).min(cols - 1))));
+        lock.selection = Some(Selection::new(SelectionType::Simple, q, if x.fract() > 0.5 { Side::Right } else { Side::Left }));
+    } else if resp.dragged() { if let Some(s) = &mut lock.selection { s.update(p, side); } }
+    else if resp.clicked() { lock.selection = None; }
+
+    let c = lock.renderable_content();
+    let painter = ui.painter().with_clip_rect(area.expand(2.0));
+    let (offset, sel) = (c.display_offset as i32, c.selection);
+    let pos = |line: i32, col: usize| area.min + vec2(col as f32 * cw, (line + offset) as f32 * ch);
+    // Batch neighbouring cells of equal style into one text run.
+    let mut run = String::new();
+    let mut start = (0i32, 0usize);
+    let mut style = (t.text, Flags::empty());
+    let mut next = (i32::MIN, 0usize);
+    let flush = |run: &mut String, start: (i32, usize), style: (Color32, Flags)| {
+        if run.trim().is_empty() { run.clear(); return; }
+        let f = egui::TextFormat { font_id: font.clone(), color: style.0, italics: style.1.contains(Flags::ITALIC),
+            underline: if style.1.intersects(Flags::ALL_UNDERLINES) { egui::Stroke::new(1.0, style.0) } else { egui::Stroke::NONE },
+            strikethrough: if style.1.contains(Flags::STRIKEOUT) { egui::Stroke::new(1.0, style.0) } else { egui::Stroke::NONE }, ..Default::default() };
+        let g = painter.layout_job(egui::text::LayoutJob::single_section(std::mem::take(run), f));
+        painter.galley(pos(start.0, start.1), g, style.0);
+    };
+    for cell in c.display_iter {
+        let (line, col) = (cell.point.line.0, cell.point.column.0);
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { continue; }
+        let (mut fg, mut bg) = (color(cell.fg, t, cell.flags.contains(Flags::BOLD)), color(cell.bg, t, false));
+        if cell.flags.contains(Flags::INVERSE) { std::mem::swap(&mut fg, &mut bg); }
+        if cell.flags.contains(Flags::DIM) { fg = fg.gamma_multiply(0.7); }
+        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+        let selected = sel.is_some_and(|s| s.contains(cell.point));
+        if selected { bg = t.selection; }
+        if bg != t.editor {
+            painter.rect_filled(Rect::from_min_size(pos(line, col), vec2(cw * if wide { 2.0 } else { 1.0 } + 0.5, ch)), 0.0, bg);
+        }
+        let s = (fg, cell.flags & (Flags::ITALIC | Flags::ALL_UNDERLINES | Flags::STRIKEOUT));
+        // Characters outside the main font may have another width.
+        let special = !cell.c.is_ascii();
+        if s != style || (line, col) != next || special { flush(&mut run, start, style); start = (line, col); style = s; }
+        run.push(if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c });
+        if let Some(z) = cell.zerowidth() { run.extend(z); }
+        next = if special { flush(&mut run, start, style); (i32::MIN, 0) } else { (line, col + 1) };
+    }
+    flush(&mut run, start, style);
+    if c.cursor.shape != CursorShape::Hidden {
+        let r = Rect::from_min_size(pos(c.cursor.point.line.0, c.cursor.point.column.0), vec2(cw, ch));
+        if !focused { painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, t.caret), egui::StrokeKind::Inside); }
+        else { match c.cursor.shape {
+            CursorShape::Beam => painter.rect_filled(Rect::from_min_size(r.min, vec2(1.6, ch)), 0.0, t.caret),
+            CursorShape::Underline => painter.rect_filled(Rect::from_min_max(egui::pos2(r.min.x, r.max.y - 2.0), r.max), 0.0, t.caret),
+            _ => painter.rect_filled(r, 0.0, t.caret.gamma_multiply(0.55)),
+        }; }
+        if focused { ui.output_mut(|o| o.ime = Some(egui::output::IMEOutput { purpose: egui::IMEPurpose::Terminal, rect: area, cursor_rect: r, should_interrupt_composition: false })); }
+    }
+    let above = c.display_offset;
+    drop(lock);
+    if above > 0 { painter.text(area.right_top(), Align2::RIGHT_TOP, format!("↑ {above}"), FontId::proportional(10.0), t.muted); }
+    if term.exited() { painter.text(area.right_bottom(), Align2::RIGHT_BOTTOM, "session ended", FontId::proportional(11.0), t.deleted); }
+}
+
+fn input(ui: &Ui, term: &Terminal, e: Event, mode: TermMode) {
+    let send = |s: &[u8]| { let mut l = term.term.lock(); l.scroll_display(Scroll::Bottom); l.selection = None; drop(l); term.write(s); };
+    let paste = |s: String| {
+        let s = s.replace("\r\n", "\r").replace('\n', "\r");
+        // Pasted text must not be able to end the bracketed paste early.
+        if mode.contains(TermMode::BRACKETED_PASTE) { send(format!("\x1b[200~{}\x1b[201~", s.replace('\x1b', "")).as_bytes()) } else { send(s.as_bytes()) }
+    };
+    let copy = || { let s = term.term.lock().selection_to_string().filter(|s| !s.is_empty()); let some = s.is_some(); if let Some(s) = s { ui.ctx().copy_text(s); } some };
+    let mac = cfg!(target_os = "macos");
+    let shift = ui.input(|i| i.modifiers.shift);
+    match e {
+        Event::Text(s) if !ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl) => send(s.as_bytes()),
+        Event::Text(s) => { let mut v = vec![0x1b]; v.extend(s.as_bytes()); send(&v); }
+        Event::Ime(egui::ImeEvent::Commit(s)) => send(s.as_bytes()),
+        // Ctrl+C copies only with Shift or a selection; it interrupts otherwise.
+        Event::Copy => if !copy() && !mac && !shift { send(&[3]) },
+        Event::Cut => if !mac { send(&[24]) },
+        Event::Paste(s) => if mac || shift || true { paste(s) },
+        Event::Key { key, pressed: true, modifiers: m, .. } => if let Some(b) = encode(key, m, mode) { send(&b) },
+        _ => {}
+    }
+}
+
+fn encode(k: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+    let code = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
+    let app = mode.contains(TermMode::APP_CURSOR);
+    let csi = |c: char| if code > 1 { format!("\x1b[1;{code}{c}") } else if app { format!("\x1bO{c}") } else { format!("\x1b[{c}") };
+    let tilde = |n: u8| if code > 1 { format!("\x1b[{n};{code}~") } else { format!("\x1b[{n}~") };
+    let fkey = |c: char| if code > 1 { format!("\x1b[1;{code}{c}") } else { format!("\x1bO{c}") };
+    let s = match k {
+        Key::ArrowUp => csi('A'), Key::ArrowDown => csi('B'), Key::ArrowRight => csi('C'), Key::ArrowLeft => csi('D'),
+        Key::Home => csi('H'), Key::End => csi('F'),
+        Key::PageUp => tilde(5), Key::PageDown => tilde(6), Key::Insert => tilde(2), Key::Delete => tilde(3),
+        Key::Enter => if m.alt { "\x1b\r".into() } else { "\r".into() },
+        Key::Tab => if m.shift { "\x1b[Z".into() } else { "\t".into() },
+        Key::Escape => "\x1b".into(),
+        Key::Backspace => if m.ctrl { "\x08".into() } else if m.alt { "\x1b\x7f".into() } else { "\x7f".into() },
+        Key::F1 => fkey('P'), Key::F2 => fkey('Q'), Key::F3 => fkey('R'), Key::F4 => fkey('S'),
+        Key::F5 => tilde(15), Key::F6 => tilde(17), Key::F7 => tilde(18), Key::F8 => tilde(19), Key::F9 => tilde(20), Key::F10 => tilde(21), Key::F11 => tilde(23), Key::F12 => tilde(24),
+        Key::Space if m.ctrl => "\0".into(),
+        k if m.ctrl && k.name().len() == 1 => {
+            let c = k.name().as_bytes()[0].to_ascii_uppercase();
+            if !c.is_ascii_uppercase() { return None; }
+            let mut v = if m.alt { vec![0x1b] } else { vec![] };
+            v.push(c - b'A' + 1);
+            return Some(v);
+        }
+        Key::OpenBracket if m.ctrl => "\x1b".into(), Key::Backslash if m.ctrl => "\x1c".into(), Key::CloseBracket if m.ctrl => "\x1d".into(),
+        _ => return None,
+    };
+    Some(s.into_bytes())
+}
+
+/// Text of a hunk for the gutter popup.
+pub fn describe_hunk(h: &git::GutterHunk) -> String { if h.original.is_empty() { "(added lines)".into() } else { h.original.trim_end_matches('\n').into() } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keys_and_escapes() {
+        let e = |k, m| encode(k, m, TermMode::empty()).unwrap();
+        assert_eq!(e(Key::ArrowUp, Modifiers::NONE), b"\x1b[A");
+        assert_eq!(encode(Key::ArrowUp, Modifiers::NONE, TermMode::APP_CURSOR).unwrap(), b"\x1bOA");
+        assert_eq!(e(Key::ArrowLeft, Modifiers::CTRL), b"\x1b[1;5D");
+        assert_eq!(e(Key::D, Modifiers::CTRL), [4]);
+        assert_eq!(encode(Key::D, Modifiers::NONE, TermMode::empty()), None);
+        assert_eq!(clean("\x1b[1;31mred\x1b[0m\r\n\x1b]0;t\x07x"), "red\nx");
+    }
+}

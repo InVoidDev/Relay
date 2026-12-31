@@ -1,0 +1,176 @@
+//! Named workspaces spanning machines, and the session layout.
+
+use crate::machine::{Location, MachineId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Root {
+    pub path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// A machine as a member of a workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub machine: MachineId,
+    pub roots: Vec<Root>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabState {
+    /// Key of the recovery snapshot, if the document had unsaved state.
+    pub key: String,
+    pub location: Option<Location>,
+    pub cursor: usize,
+    pub scroll_line: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneState {
+    pub tabs: Vec<TabState>,
+    pub active: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub panes: Vec<PaneState>,
+    pub active_pane: usize,
+    /// Panes are stacked instead of side by side.
+    pub rows: bool,
+    pub sidebar: bool,
+    pub sidebar_width: f32,
+    pub terminal: bool,
+    pub terminal_height: f32,
+    pub expanded: BTreeSet<Location>,
+    /// Machines whose whole tree is collapsed.
+    pub collapsed_machines: BTreeSet<MachineId>,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            panes: vec![PaneState::default()], active_pane: 0, rows: false, sidebar: true, sidebar_width: 230.0,
+            terminal: false, terminal_height: 240.0, expanded: BTreeSet::new(), collapsed_machines: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<Member>,
+    pub layout: Layout,
+    /// Hosts that were connected when the workspace was last used.
+    pub connected: BTreeSet<MachineId>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self { id: crate::vault::new_id(), name: "Untitled".into(), members: vec![], layout: Layout::default(), connected: BTreeSet::new() }
+    }
+}
+
+impl Workspace {
+    pub fn member_mut(&mut self, m: &MachineId) -> &mut Member {
+        if let Some(i) = self.members.iter().position(|x| x.machine == *m) {
+            return &mut self.members[i];
+        }
+        self.members.push(Member { machine: m.clone(), roots: vec![] });
+        // The local machine is always listed first.
+        self.members.sort_by_key(|x| !x.machine.is_local());
+        let i = self.members.iter().position(|x| x.machine == *m).unwrap();
+        &mut self.members[i]
+    }
+    pub fn add_root(&mut self, l: &Location) {
+        let m = self.member_mut(&l.machine);
+        if !m.roots.iter().any(|r| r.path == l.path) {
+            m.roots.push(Root { path: l.path.clone(), read_only: false });
+        }
+    }
+    pub fn remove_root(&mut self, l: &Location) {
+        if let Some(m) = self.members.iter_mut().find(|m| m.machine == l.machine) {
+            m.roots.retain(|r| r.path != l.path);
+        }
+        self.layout.expanded.retain(|e| !e.is_within(l));
+    }
+    pub fn remove_machine(&mut self, m: &MachineId) {
+        self.members.retain(|x| x.machine != *m);
+        self.layout.expanded.retain(|e| e.machine != *m);
+    }
+    pub fn roots(&self) -> impl Iterator<Item = Location> + '_ {
+        self.members.iter().flat_map(|m| m.roots.iter().map(|r| Location::new(m.machine.clone(), r.path.clone())))
+    }
+    /// The innermost root containing a location.
+    pub fn root_of(&self, l: &Location) -> Option<Location> {
+        self.roots().filter(|r| l.is_within(r)).max_by_key(|r| r.path.len())
+    }
+    pub fn is_read_only(&self, l: &Location) -> bool {
+        self.members.iter().filter(|m| m.machine == l.machine).flat_map(|m| &m.roots)
+            .any(|r| r.read_only && crate::path::is_within(&l.path, &r.path))
+    }
+}
+
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(config: &Path) -> std::io::Result<Self> {
+        let dir = config.join("workspaces");
+        crate::persist::private_dir(&dir)?;
+        Ok(Self { dir })
+    }
+    fn file(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.json"))
+    }
+    pub fn save(&self, w: &Workspace) -> std::io::Result<()> {
+        crate::persist::save_json(&self.file(&w.id), w)
+    }
+    pub fn load(&self, id: &str) -> Option<Workspace> {
+        serde_json::from_slice(&std::fs::read(self.file(id)).ok()?).ok()
+    }
+    pub fn delete(&self, id: &str) {
+        let _ = std::fs::remove_file(self.file(id));
+    }
+    /// Ids and names, sorted by name.
+    pub fn list(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten()
+            .filter_map(|e| serde_json::from_slice::<Workspace>(&std::fs::read(e.path()).ok()?).ok())
+            .map(|w| (w.id, w.name)).collect();
+        v.sort_by_key(|x| x.1.to_lowercase());
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_workspace_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::new(d.path()).unwrap();
+        let dev = MachineId("dev".into());
+        let mut w = Workspace { name: "Hybrid".into(), ..Default::default() };
+        w.add_root(&Location::new(dev.clone(), "/srv"));
+        w.add_root(&Location::new(dev.clone(), "/srv/app"));
+        w.add_root(&Location::local("/home/me"));
+        w.members[1].roots[0].read_only = true;
+        w.layout.expanded.insert(Location::new(dev.clone(), "/srv/app/x"));
+        s.save(&w).unwrap();
+        let w = s.load(&w.id).unwrap();
+        assert!(w.members[0].machine.is_local());
+        let f = Location::new(dev.clone(), "/srv/app/x/y");
+        assert_eq!(w.root_of(&f).unwrap().path, "/srv/app");
+        assert!(w.is_read_only(&f));
+        assert!(!w.is_read_only(&Location::local("/srv/app/x")));
+        assert_eq!(s.list(), [(w.id.clone(), "Hybrid".into())]);
+    }
+}
