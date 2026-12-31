@@ -1,7 +1,7 @@
 //! Live Markdown and HTML previews beside their source.
 
 use crate::app::{App, DocId};
-use egui::{Color32, Rect, RichText, Sense, Ui, vec2};
+use egui::{Color32, Rect, RichText, Sense, Ui, Vec2};
 use relay_core::document::Document;
 use relay_core::{Location, machine::Machine, path};
 use relay_preview::{Event, Fetch, Preview, Size, Style};
@@ -14,10 +14,10 @@ struct Live {
     loaded: Option<(u64, Style)>,
     size: Option<Size>,
     frame: Option<egui::TextureHandle>,
-    scroll: f32,
+    scroll: Vec2,
     /// The position asked for; may be ahead of the frame shown.
-    target: f32,
-    height: f32,
+    target: Vec2,
+    content: Vec2,
     error: Option<String>,
 }
 
@@ -35,7 +35,7 @@ fn is_html(d: &Document) -> bool { matches!(ext(d).as_str(), "html" | "htm" | "x
 impl Previews {
     /// Resources may have changed: load everything again.
     #[cfg(test)]
-    pub fn height(&self, tab: u64) -> Option<f32> { self.live.get(&tab).filter(|l| l.frame.is_some()).map(|l| l.height) }
+    pub fn height(&self, tab: u64) -> Option<f32> { self.live.get(&tab).filter(|l| l.frame.is_some()).map(|l| l.content.y) }
     pub fn invalidate(&mut self) { for l in self.live.values_mut() { l.loaded = None; } }
     pub fn touched(&mut self, _doc: DocId) {}
     /// Ends previews whose tab no longer shows one.
@@ -75,7 +75,7 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
         let post = a.poster();
         let fetch = if at.is_some() { fetcher(a.engine.machine(&l.machine), root.path, a.engine.rt.handle().clone()) } else { Arc::new(|_: String, r: relay_preview::Reply| r(None)) as Fetch };
         let engine = Preview::new(fetch, move |e| post(Box::new(move |a| on_event(a, tab, e))));
-        a.previews.live.insert(tab, Live { engine, doc, loaded: None, size: None, frame: None, scroll: 0.0, target: 0.0, height: 0.0, error: None });
+        a.previews.live.insert(tab, Live { engine, doc, loaded: None, size: None, frame: None, scroll: Vec2::ZERO, target: Vec2::ZERO, content: Vec2::ZERO, error: None });
     }
     let (md, p) = (is_markdown(&a.docs[&doc].d), at.as_ref().map_or("/nowhere/file".to_owned(), |l| l.path.clone()));
     let full = ui.available_rect_before_wrap();
@@ -94,20 +94,29 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
         let s = f.resolution_vec2() / scale;
         // Shift the last frame while the next one is being drawn.
         let off = l.scroll - l.target;
-        ui.painter().with_clip_rect(full).image(f.id(), Rect::from_min_size(full.min + vec2(0.0, off), s), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        ui.painter().with_clip_rect(full).image(f.id(), Rect::from_min_size(full.min + off, s), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     }
     if let Some(e) = &l.error { ui.put(full, egui::Label::new(RichText::new(e).color(t.deleted))); }
-    let max = (l.height - full.height()).max(0.0);
-    if r.contains_pointer() {
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        let to = (l.target - dy).clamp(0.0, max);
-        if dy != 0.0 && to != l.target { l.target = to; l.engine.scroll_to(to); }
+    // Rounding to whole pixels must not make a page scroll by a fraction.
+    let max = (l.content - full.size() - Vec2::splat(1.0)).max(Vec2::ZERO).ceil();
+    let mut to = l.target.min(max);
+    if r.contains_pointer() { to = (to - ui.input(|i| i.smooth_scroll_delta)).clamp(Vec2::ZERO, max); }
+    let bar = Color32::from_gray(128);
+    for axis in 0..2 {
+        if max[axis] <= 0.0 { continue; }
+        let (len, across) = (full.size()[axis], 1 - axis);
+        let thumb = (len * len / l.content[axis]).max(24.0);
+        let mut min = full.min;
+        min[axis] += (len - thumb) * to[axis] / max[axis];
+        min[across] = full.max[across] - 9.0;
+        let mut size = Vec2::splat(9.0);
+        size[axis] = thumb;
+        let hit = Rect::from_min_size(min, size);
+        let b = ui.interact(hit, ui.scope_id().with(("bar", axis)), Sense::drag());
+        if b.dragged() { to[axis] = (to[axis] + b.drag_delta()[axis] * max[axis] / (len - thumb).max(1.0)).clamp(0.0, max[axis]); }
+        ui.painter().rect_filled(hit.shrink(2.0), 2.5, bar.gamma_multiply(if b.hovered() || b.dragged() { 0.9 } else { 0.5 }));
     }
-    if max > 0.0 {
-        let h = (full.height() * full.height() / l.height).max(24.0);
-        let y = full.min.y + (full.height() - h) * l.target / max;
-        ui.painter().rect_filled(Rect::from_min_size(egui::pos2(full.max.x - 6.0, y), vec2(4.0, h)), 2.0, Color32::from_gray(128).gamma_multiply(0.5));
-    }
+    if to != l.target { l.target = to; l.engine.scroll_to(to.x, to.y); ui.ctx().request_repaint(); }
     if r.clicked() && let Some(q) = r.interact_pointer_pos() { l.engine.click(q.x - full.min.x, q.y - full.min.y); }
 }
 
@@ -115,12 +124,13 @@ fn on_event(a: &mut App, tab: u64, e: Event) {
     let ctx = a.ctx.clone();
     let Some(l) = a.previews.live.get_mut(&tab) else { return };
     match e {
-        Event::Frame { width, height, rgba, scroll, content_height } => {
+        Event::Frame { width, height, rgba, scroll, content } => {
             let img = egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], &rgba);
             match &mut l.frame { Some(f) => f.set(img, Default::default()), None => l.frame = Some(ctx.load_texture("preview", img, Default::default())) }
             // A `#link` moves the page without being asked to.
-            if (l.scroll - l.target).abs() < 0.5 { l.target = scroll; }
-            (l.scroll, l.height) = (scroll, content_height);
+            let scroll = Vec2::from(scroll);
+            if (l.scroll - l.target).length() < 0.5 { l.target = scroll; }
+            (l.scroll, l.content) = (scroll, Vec2::from(content));
         }
         Event::Failed(e) => { l.error = Some(e); l.frame = None; }
         Event::Link(u) => {

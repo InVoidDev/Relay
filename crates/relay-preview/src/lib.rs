@@ -25,11 +25,12 @@ pub struct Size { pub width: u32, pub height: u32, pub scale: f32 }
 #[derive(Clone, PartialEq)]
 pub struct Style { pub background: String, pub text: String, pub muted: String, pub accent: String, pub raised: String, pub border: String, pub dark: bool }
 
-enum Msg { Load { html: String, path: String }, Size(Size), Scroll(f32), Click(f32, f32), Wake }
+enum Msg { Load { html: String, path: String }, Size(Size), Scroll(f32, f32), Click(f32, f32), Wake }
 
 #[derive(Debug)]
 pub enum Event {
-    Frame { width: u32, height: u32, rgba: Vec<u8>, scroll: f32, content_height: f32 },
+    /// The visible part in physical pixels; positions and `content` are in CSS pixels.
+    Frame { width: u32, height: u32, rgba: Vec<u8>, scroll: (f32, f32), content: (f32, f32) },
     /// A link was clicked; `#fragment` links are followed internally.
     Link(String),
     Failed(String),
@@ -48,7 +49,7 @@ impl Preview {
     pub fn load_html(&self, html: String, path: &str) { let _ = self.tx.send(Msg::Load { html, path: path.into() }); }
     pub fn load_markdown(&self, text: &str, path: &str, style: &Style) { self.load_html(markdown(text, style), path); }
     pub fn resize(&self, s: Size) { let _ = self.tx.send(Msg::Size(s)); }
-    pub fn scroll_to(&self, y: f32) { let _ = self.tx.send(Msg::Scroll(y)); }
+    pub fn scroll_to(&self, x: f32, y: f32) { let _ = self.tx.send(Msg::Scroll(x, y)); }
     pub fn click(&self, x: f32, y: f32) { let _ = self.tx.send(Msg::Click(x, y)); }
 }
 
@@ -107,7 +108,7 @@ fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: imp
     let mut doc: Option<HtmlDocument> = None;
     let mut size = Size { width: 0, height: 0, scale: 1.0 };
     let mut renderer: Option<VelloCpuImageRenderer> = None;
-    let mut scroll = 0f32;
+    let mut scroll = (0f32, 0f32);
     while let Ok(first) = rx.recv() {
         // Only the newest of queued loads, sizes and positions matters.
         let (mut load, mut clicks) = (None, Vec::new());
@@ -115,7 +116,7 @@ fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: imp
             match m {
                 Msg::Load { html, path } => load = Some((html, path)),
                 Msg::Size(s) => { if s != size { renderer = None; } size = s; }
-                Msg::Scroll(y) => scroll = y,
+                Msg::Scroll(x, y) => scroll = (x, y),
                 Msg::Click(x, y) => clicks.push((x, y)),
                 Msg::Wake => {}
             }
@@ -139,26 +140,29 @@ fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: imp
                     (&*e.name.local == "a").then(|| e.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.to_string()))?
                 }));
                 match link {
-                    Some(l) if l.starts_with('#') => { d.scroll_to_fragment(&l[1..]); d.resolve_at_time_origin(); scroll = d.viewport_scroll().y as f32; }
+                    Some(l) if l.starts_with('#') => { d.scroll_to_fragment(&l[1..]); d.resolve_at_time_origin(); scroll = position(d); }
                     Some(l) => emit(Event::Link(l)),
                     None => {}
                 }
             }
-            let at = d.viewport_scroll().y;
-            d.scroll_viewport_by(0.0, at - scroll as f64);
-            scroll = d.viewport_scroll().y as f32;
+            let at = d.viewport_scroll();
+            d.scroll_viewport_by(at.x - scroll.0 as f64, at.y - scroll.1 as f64);
+            scroll = position(d);
             let l = d.root_element().final_layout();
-            let content_height = l.size.height.max(l.scrollable_overflow_rect.bottom());
+            let content = (l.size.width.max(l.scrollable_overflow_rect.right()), l.size.height.max(l.scrollable_overflow_rect.bottom()));
             let (w, h) = d.viewport().window_size;
             let r = renderer.get_or_insert_with(|| VelloCpuImageRenderer::new(w, h));
             r.reset();
             let mut rgba = Vec::new();
-            r.render_to_vec(|s| blitz_paint::paint_scene(s, d, size.scale as f64, w, h, 0, 0), &mut rgba);
-            emit(Event::Frame { width: w, height: h, rgba, scroll, content_height });
+            // The document knows its scale; another factor here would enlarge it twice.
+            r.render_to_vec(|s| blitz_paint::paint_scene(s, d, 1.0, w, h, 0, 0), &mut rgba);
+            emit(Event::Frame { width: w, height: h, rgba, scroll, content });
         }));
         if r.is_err() { (doc, renderer) = (None, None); emit(Event::Failed("This document could not be displayed.".into())); }
     }
 }
+
+fn position(d: &HtmlDocument) -> (f32, f32) { let p = d.viewport_scroll(); (p.x as f32, p.y as f32) }
 
 #[cfg(test)]
 mod tests {
@@ -180,7 +184,7 @@ mod tests {
         let height;
         let frame = loop {
             match rx.recv_timeout(Duration::from_secs(20)).expect("no frame") {
-                Event::Frame { rgba, content_height, .. } if content_height > 2000.0 => { height = content_height; break rgba; }
+                Event::Frame { rgba, content, .. } if content.1 > 2000.0 => { height = content.1; break rgba; }
                 Event::Frame { .. } => {}
                 e => panic!("{e:?}"),
             }
@@ -192,10 +196,39 @@ mod tests {
         let mut link = None;
         while let Ok(e) = rx.recv_timeout(Duration::from_secs(2)) { if let Event::Link(l) = e { link = Some(l); break; } }
         assert_eq!(link.as_deref(), Some("other.html"));
-        p.scroll_to(1500.0);
-        let y = loop { if let Event::Frame { scroll, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() && scroll > 0.0 { break scroll; } };
+        p.scroll_to(0.0, 1500.0);
+        let y = loop { if let Event::Frame { scroll, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap() && scroll.1 > 0.0 { break scroll.1; } };
         assert_eq!(y, 1500.0);
         assert_eq!(*asked.lock().unwrap(), ["/srv/my site/css/a b.css"], "nothing else is requested");
+    }
+
+    #[test]
+    fn pages_fill_the_panel_at_every_scale() {
+        const PAGE: &str = "<style>body{margin:0;background:#fff}.c{width:100px;height:50px;margin:0 auto;background:#f00}.r{position:absolute;right:0;top:60px;width:20px;height:20px;background:#00f}\
+            .w{width:50vw;height:20px;margin-top:60px;background:#0f0}@media(max-width:300px){.c{background:#ff0}}</style><div class=c></div><div class=r></div><div class=w></div>";
+        let (tx, rx) = mpsc::channel();
+        let p = Preview::new(Arc::new(|_, r| r(None)), move |e| { let _ = tx.send(e); });
+        p.load_html(PAGE.into(), "/a.html");
+        // The same panel on displays of different density, then narrower and wider ones.
+        for (w, scale) in [(400u32, 1.0f32), (400, 2.0), (400, 1.25), (250, 2.0), (900, 1.5)] {
+            let px = |v: f32| (v * scale).round() as usize;
+            let s = Size { width: px(w as f32) as u32, height: px(200.0) as u32, scale };
+            p.resize(s);
+            let (rgba, content) = loop { if let Event::Frame { width, height, rgba, content, .. } = rx.recv_timeout(Duration::from_secs(20)).expect("no frame") && (width, height) == (s.width, s.height) { break (rgba, content); } };
+            let at = |x: f32, y: f32| rgba[(px(y) * s.width as usize + px(x)) * 4..][..3].to_vec();
+            let (w, middle) = (w as f32, w as f32 / 2.0);
+            let box_color = if w <= 300.0 { [255, 255, 0] } else { [255, 0, 0] };
+            assert_eq!([at(middle, 25.0), at(middle - 45.0, 25.0), at(middle + 45.0, 25.0)], [box_color; 3], "centred at {w} x {scale}");
+            assert_eq!([at(middle - 55.0, 25.0), at(middle + 55.0, 25.0), at(middle, 55.0)], [[255; 3]; 3], "of the right size at {w} x {scale}");
+            assert_eq!(at(w - 10.0, 70.0), [0, 0, 255], "the right edge is visible");
+            assert_eq!((at(middle - 4.0, 120.0), at(middle + 4.0, 120.0)), (vec![0, 255, 0], vec![255; 3]), "vw follows the panel");
+            assert!(content.0 <= w + 1.0, "nothing to scroll sideways: {content:?} in {w}");
+        }
+        // A page that needs more room can be scrolled to its right edge.
+        p.load_html("<body style='margin:0'><div style='width:1000px;height:40px;background:linear-gradient(90deg,#fff 900px,#f00 900px)'></div>".into(), "/a.html");
+        p.scroll_to(5000.0, 0.0);
+        let x = loop { if let Event::Frame { scroll, content, .. } = rx.recv_timeout(Duration::from_secs(20)).unwrap() && scroll.0 > 0.0 { assert_eq!(content.0, 1000.0); break scroll.0; } };
+        assert_eq!(x, 100.0);
     }
 
     #[test]
