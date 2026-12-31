@@ -30,6 +30,11 @@ pub struct Tree {
     over: Option<(Location, f64)>,
 }
 
+impl Tree {
+    /// Forgets what is under way, as nobody waits for it any more.
+    pub fn pause(&mut self) { self.loading.clear(); (self.polling, self.over) = (false, None); }
+}
+
 #[derive(Clone, Copy)]
 enum Action { Connect, Home, Browse }
 
@@ -69,7 +74,9 @@ impl App {
         if !self.engine.state(&l.machine).online() || self.tree.loading.get_mut(&l).map(|again| *again = true).is_some() { return; }
         self.tree.loading.insert(l.clone(), false);
         let m = self.engine.machine(&l.machine);
-        self.task(async move { let r = m.list(&l.path).await; (l, r) }, |a, (l, r)| {
+        let w = self.ws.id.clone();
+        self.task(async move { let r = m.list(&l.path).await; (l, r) }, move |a, (l, r)| {
+            if a.ws.id != w { return; }
             if a.tree.loading.remove(&l) == Some(true) { a.refresh_dir(l.clone()); }
             match r {
                 Ok(e) => {
@@ -105,8 +112,9 @@ impl App {
         if self.ws.members.iter().any(|m| m.machine == *id && m.roots.is_empty()) { self.add_home(id, true); }
     }
     fn add_home(&mut self, id: &MachineId, only_if_empty: bool) {
-        let (m, id) = (self.engine.machine(id), id.clone());
+        let (m, id, w) = (self.engine.machine(id), id.clone(), self.ws.id.clone());
         self.task(async move { m.home().await }, move |a, r| match r {
+            _ if a.ws.id != w => {}
             // The answer may come after the user chose a folder.
             Ok(_) if only_if_empty && !a.ws.members.iter().any(|m| m.machine == id && m.roots.is_empty()) => {}
             Ok(p) => a.add_root(Location::new(id, p)),
@@ -134,13 +142,15 @@ impl App {
         let dirs: Vec<_> = self.visible_dirs().into_iter().map(|l| (self.engine.machine(&l.machine), l)).collect();
         if dirs.is_empty() { return; }
         self.tree.polling = true;
+        let w = self.ws.id.clone();
         self.task(async move {
             let mut t = Vec::new();
             for part in dirs.chunks(64) {
                 t.extend(futures::future::join_all(part.iter().map(|(m, l)| async move { (l.clone(), m.stat(&l.path).await.map(|s| s.mtime)) })).await);
             }
             t
-        }, |a, times| {
+        }, move |a, times| {
+            if a.ws.id != w { return; }
             a.tree.polling = false;
             for (l, t) in times {
                 match t {
@@ -176,18 +186,20 @@ impl App {
             *l = there(l);
             d.d.title = l.name().to_owned();
         }
-        for v in self.panes.iter_mut().flat_map(|p| &mut p.tabs).filter_map(|t| t.viewer_mut()).filter(|v| v.location.is_within(from)) {
+        for v in self.all_tabs_mut().filter_map(|t| t.viewer_mut()).filter(|v| v.location.is_within(from)) {
             v.location = there(&v.location);
         }
-        self.ws.layout.expanded = std::mem::take(&mut self.ws.layout.expanded).into_iter().map(|e| if e.is_within(from) { there(&e) } else { e }).collect();
-        self.tree.dirs = std::mem::take(&mut self.tree.dirs).into_iter().map(|(l, d)| (if l.is_within(from) { there(&l) } else { l }, d)).collect();
-        // A folder of the workspace may be inside of the moved one.
-        if from.machine == to.machine {
-            for r in self.ws.members.iter_mut().filter(|m| m.machine == from.machine).flat_map(|m| &mut m.roots) {
+        for (ws, tree) in std::iter::once((&mut self.ws, &mut self.tree)).chain(self.rooms.values_mut().map(|r| (&mut r.ws, &mut r.tree))) {
+            ws.layout.expanded = std::mem::take(&mut ws.layout.expanded).into_iter().map(|e| if e.is_within(from) { there(&e) } else { e }).collect();
+            tree.dirs = std::mem::take(&mut tree.dirs).into_iter().map(|(l, d)| (if l.is_within(from) { there(&l) } else { l }, d)).collect();
+            // A folder of the workspace may be inside of the moved one.
+            if from.machine != to.machine { continue; }
+            for r in ws.members.iter_mut().filter(|m| m.machine == from.machine).flat_map(|m| &mut m.roots) {
                 let l = Location::new(from.machine.clone(), r.path.clone());
                 if l.is_within(from) { r.path = there(&l).path; }
             }
         }
+        self.rooms_changed = !self.rooms.is_empty();
     }
 
     /// Whether this file is on its way to another place.
@@ -324,7 +336,7 @@ impl App {
                 // Tabs go with their files, unless they hold unsaved work.
                 Ok(()) => {
                     let gone = |t: &crate::app::Tab| t.viewer().is_some_and(|v| v.location.is_within(&l)) || t.doc().and_then(|d| a.docs.get(&d)).is_some_and(|d| !d.d.dirty() && !d.d.saving && d.d.location.as_ref().is_some_and(|x| x.is_within(&l)));
-                    let tabs: Vec<u64> = a.panes.iter().flat_map(|p| &p.tabs).filter(|t| gone(t)).map(|t| t.id).collect();
+                    let tabs: Vec<u64> = a.all_tabs().filter(|t| gone(t)).map(|t| t.id).collect();
                     for t in tabs { a.drop_tab(t); }
                 }
             }
@@ -333,7 +345,7 @@ impl App {
             for id in a.docs.keys().copied().collect::<Vec<_>>() { a.check(id, false); }
         });
     }
-    pub fn disconnect(&mut self, id: &MachineId) { self.ws.connected.remove(id); self.engine.disconnect(id); }
+    pub fn disconnect(&mut self, id: &MachineId) { for w in self.all_ws_mut() { w.connected.remove(id); } self.engine.disconnect(id); }
 }
 
 fn rows(a: &App) -> Vec<Row> {
@@ -407,7 +419,7 @@ pub fn show(a: &mut App, ui: &mut Ui) {
     let mut todo: Vec<Box<dyn FnOnce(&mut App)>> = Vec::new();
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut over = None;
-    let area = egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, view| {
+    let area = egui::ScrollArea::vertical().id_salt(&a.ws.id).auto_shrink(false).show_viewport(ui, |ui, view| {
         ui.set_height(rows.len() as f32 * H + 30.0);
         let top = ui.max_rect().min;
         let w = ui.max_rect().width();
@@ -614,7 +626,7 @@ fn machine_menu(a: &App, ui: &mut Ui, m: &MachineId, todo: &mut Todo) {
     ui.separator();
     if !m.is_local() { let x = k(); item(ui, "Configure Server…", true, todo, move |a| { let h = a.engine.host(&x.0); a.show_servers(h) }); }
     let x = k();
-    item(ui, "Remove from Workspace", true, todo, move |a| { a.ws.remove_machine(&x); if !x.is_local() { a.disconnect(&x); } });
+    item(ui, "Remove from Workspace", true, todo, move |a| { a.ws.remove_machine(&x); if !x.is_local() && !a.in_use(&x) { a.disconnect(&x); } });
 }
 
 fn item_menu(a: &App, ui: &mut Ui, at: &Location, dir: bool, root: bool, todo: &mut Todo) {

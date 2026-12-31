@@ -118,7 +118,7 @@ pub struct Transfer {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Global { workspace: String, recent: Vec<Location>, window: Option<[f32; 2]> }
+struct Global { workspace: String, order: Vec<String>, recent: Vec<Location>, window: Option<[f32; 2]> }
 
 pub struct App {
     pub ctx: egui::Context,
@@ -131,16 +131,21 @@ pub struct App {
     pub theme: Theme,
     pub keymap: Keymap,
     pub store: Store,
-    recovery: Arc<Recovery>,
+    pub recovery: Arc<Recovery>,
     pub history: Arc<History>,
     global: Global,
+    /// The visible workspace; `rooms` has the others visited so far, `spaces`
+    /// the ids and names of all in their order.
     pub ws: Workspace,
+    pub rooms: HashMap<String, crate::rooms::Room>,
+    pub spaces: Vec<(String, String)>,
+    pub rooms_changed: bool,
     pub docs: BTreeMap<DocId, Doc>,
     pub panes: Vec<Pane>,
     pub pane: usize,
     next_id: u64,
     untitled: usize,
-    closed: Vec<Location>,
+    pub closed: Vec<Location>,
     opening: HashMap<Location, How>,
     /// The file last asked for only to look at; earlier ones are not shown any more.
     peek: Option<Location>,
@@ -198,14 +203,17 @@ impl App {
         let store = Store::new(&dirs.config)?;
         let recovery = Arc::new(Recovery::new(&dirs.state)?);
         let history = Arc::new(History::new(&dirs.state, settings.history_versions.max(1), settings.history_days.max(1))?);
-        let ws = store.load(&global.workspace).or_else(|| store.list().first().and_then(|w| store.load(&w.0)))
+        let mut spaces = store.list();
+        spaces.sort_by_key(|s| global.order.iter().position(|o| *o == s.0).unwrap_or(usize::MAX));
+        let ws = store.load(&global.workspace).or_else(|| spaces.first().and_then(|w| store.load(&w.0)))
             .unwrap_or_else(|| Workspace { name: "Default".into(), ..Default::default() });
+        if !spaces.iter().any(|s| s.0 == ws.id) { spaces.push((ws.id.clone(), ws.name.clone())); }
         let themes = Theme::all(&dirs.config.join("themes"));
         let theme = themes.iter().find(|t| t.name == settings.theme).unwrap_or(&themes[0]).clone();
         let (keymap, w2) = Keymap::new(&settings.keys);
         let now = Instant::now();
         let mut a = Self {
-            ctx, engine, tx, rx, highlighter, settings, themes, theme, keymap, store, recovery, history, global, ws,
+            ctx, engine, tx, rx, highlighter, settings, themes, theme, keymap, store, recovery, history, global, ws, rooms: HashMap::new(), spaces, rooms_changed: false,
             docs: BTreeMap::new(), panes: vec![Pane::default()], pane: 0, next_id: 1, untitled: 0, closed: vec![],
             opening: HashMap::new(), peek: None, queued: vec![], tree: Tree::default(), git: HashMap::new(), metrics: HashMap::new(),
             terms: vec![], term_active: 0, term_focus: false, build: None, build_choice: HashMap::new(), palette: None,
@@ -287,7 +295,7 @@ impl App {
     pub fn doc_id_in_focus(&self, tab: u64) -> bool { self.tab().is_some_and(|t| t.id == tab) }
     pub fn doc(&self) -> Option<&Doc> { self.docs.get(&self.doc_id()?) }
     pub fn doc_mut(&mut self) -> Option<&mut Doc> { let id = self.doc_id()?; self.docs.get_mut(&id) }
-    pub fn tab_by_id(&mut self, id: u64) -> Option<&mut Tab> { self.panes.iter_mut().flat_map(|p| &mut p.tabs).find(|t| t.id == id) }
+    pub fn tab_by_id(&mut self, id: u64) -> Option<&mut Tab> { self.all_tabs_mut().find(|t| t.id == id) }
     /// The file in the focused tab, edited or viewed.
     pub fn location(&self) -> Option<&Location> {
         match &self.tab()?.kind { TabKind::Doc(d) => self.docs.get(d)?.d.location.as_ref(), TabKind::View(v) => Some(&v.location), _ => None }
@@ -359,7 +367,7 @@ impl App {
     fn on_state(&mut self, id: MachineId, s: ConnState) {
         match &s {
             ConnState::Online => {
-                self.ws.connected.insert(id.clone());
+                for w in self.all_ws_mut().filter(|w| w.members.iter().any(|m| m.machine == id)) { w.connected.insert(id.clone()); }
                 if let Some(h) = self.engine.host(&id.0) && let Some(s) = self.servers_ui() { s.learned(&h); }
                 self.show_home_if_empty(&id);
                 self.refresh_tree(Some(&id));
@@ -500,8 +508,12 @@ impl App {
             for (l, how, r) in done { match r { Some(r) => a.loaded(l, r), None => a.show_open(&l, how) } }
         });
     }
+    /// The waiting workspace in which a file was opened, if it is not the visible one.
+    fn room_for(&self, how: &How) -> Option<String> { self.rooms.values().find(|r| r.panes.iter().any(|p| Some(p.id) == how.pane)).map(|r| r.ws.id.clone()) }
     fn loaded(&mut self, l: Location, r: relay_core::FsResult<sync::Loaded>) {
-        let how = self.opening.remove(&l).unwrap_or_default();
+        let how = self.opening.get(&l).copied().unwrap_or_default();
+        if let Some(w) = self.room_for(&how) { return self.inside(&w, |a| a.loaded(l, r)); }
+        self.opening.remove(&l);
         // Something else was looked at in the meantime.
         if how.temporary && self.peek.as_ref() != Some(&l) { return; }
         if self.find_doc(&l).is_some() || self.is_viewed(&l) { return self.show_open(&l, how); }
@@ -518,6 +530,7 @@ impl App {
     }
     /// Shows a file that has been loaded.
     fn show_open(&mut self, l: &Location, how: How) {
+        if let Some(w) = self.room_for(&how) { return self.inside(&w, |a| a.show_open(l, how)); }
         if !how.temporary { self.remember(l); }
         match self.find_doc(l) {
             Some(id) => self.place_doc(id, how),
@@ -609,7 +622,7 @@ impl App {
     /// Turns the temporary tabs of a document into ordinary ones.
     pub fn keep_doc(&mut self, id: DocId) {
         let mut kept = false;
-        for t in self.panes.iter_mut().flat_map(|p| &mut p.tabs).filter(|t| t.temporary && t.doc() == Some(id)) { t.temporary = false; kept = true; }
+        for t in self.all_tabs_mut().filter(|t| t.temporary && t.doc() == Some(id)) { t.temporary = false; kept = true; }
         if kept && let Some(l) = self.docs.get(&id).and_then(|d| d.d.location.clone()) { self.remember(&l); }
     }
     pub fn on_tab_shown(&mut self) {
@@ -806,6 +819,11 @@ impl App {
             let old = d.postponed.take().filter(|m| m.is_for(&d.d.buffer.text(), &c.remote_text));
             d.merge = Some(old.unwrap_or_else(|| MergeUi::new(&d.d.base_text, &d.d.buffer.text(), &c.remote_text, &d.d.syntax)));
         }
+        if let Some(w) = self.elsewhere(|t| t.doc() == Some(id)) {
+            let (n, name) = (self.docs[&id].d.title.clone(), self.rooms[&w].ws.name.clone());
+            self.info(format!("{n} was changed on both sides. The versions are open for merging in the workspace “{name}”."));
+            return self.inside(&w, |a| a.show_doc(id));
+        }
         self.show_doc(id);
     }
     pub fn finish_merge(&mut self, id: DocId) {
@@ -829,7 +847,7 @@ impl App {
         let Some(t) = self.panes.get(pane).and_then(|p| p.tabs.get(i)) else { return };
         let tab = t.id;
         let Some(id) = t.doc() else { return self.drop_tab(tab) };
-        let shared = self.panes.iter().flat_map(|p| &p.tabs).filter(|t| t.doc() == Some(id)).count() > 1;
+        let shared = self.all_tabs().filter(|t| t.doc() == Some(id)).count() > 1;
         let d = &self.docs[&id];
         let empty_untitled = d.d.location.is_none() && d.d.buffer.is_empty();
         if shared || !d.d.dirty() || empty_untitled { return self.drop_tab(tab); }
@@ -851,26 +869,30 @@ impl App {
     }
 
     pub fn drop_tab(&mut self, tab: u64) {
+        if let Some(w) = self.elsewhere(|t| t.id == tab) { return self.inside(&w, |a| a.drop_tab(tab)); }
         let Some((p, i)) = self.panes.iter().enumerate().find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.id == tab)?))) else { return };
         let t = self.panes[p].tabs.remove(i);
         let pane = &mut self.panes[p];
         if pane.active > i || pane.active >= pane.tabs.len() { pane.active = pane.active.saturating_sub(1); }
         if let Some(t) = pane.tabs.get_mut(pane.active) { t.view.want_focus = true; }
         if let Some(v) = t.viewer().filter(|_| !t.temporary) { self.closed.push(v.location.clone()); }
-        if let Some(id) = t.doc() && !self.panes.iter().flat_map(|p| &p.tabs).any(|t| t.doc() == Some(id)) {
-            if let Some(d) = self.docs.remove(&id) {
-                if let Some(l) = d.d.location.filter(|_| !t.temporary) { self.closed.push(l); }
-                self.recovery.clear(&d.d.key);
-            }
-            let _ = self.highlighter.send(highlight::Msg::Forget(id));
+        if let Some(id) = t.doc() && !self.all_tabs().any(|t| t.doc() == Some(id)) {
+            if let Some(l) = self.docs.get(&id).and_then(|d| d.d.location.clone()).filter(|_| !t.temporary) { self.closed.push(l); }
+            self.forget_doc(id);
         }
         if self.panes[p].tabs.is_empty() { self.remove_pane(p); }
         self.on_tab_shown();
     }
 
+    /// Lets go of a document that no tab shows.
+    pub fn forget_doc(&mut self, id: DocId) {
+        if let Some(d) = self.docs.remove(&id) { self.recovery.clear(&d.d.key); }
+        let _ = self.highlighter.send(highlight::Msg::Forget(id));
+    }
+
     // ---- sessions -------------------------------------------------------
 
-    fn capture_layout(&mut self) {
+    pub fn capture_layout(&mut self) {
         self.ws.layout.panes = self.panes.iter().map(|p| {
             let keep: Vec<(usize, TabState)> = p.tabs.iter().enumerate().filter_map(|(i, t)| {
                 if let Some(v) = t.viewer() {
@@ -885,21 +907,26 @@ impl App {
         }).collect();
         (self.ws.layout.active_pane, self.ws.layout.split) = (self.pane, Some(self.split.clone()));
     }
-    fn save_session(&mut self) {
+    pub fn save_session(&mut self) {
         self.session_at = Instant::now();
         self.session_dirty = false;
         self.capture_layout();
+        if self.rooms_changed { self.save_rooms(); }
         let s = serde_json::to_string(&self.ws).unwrap_or_default();
-        self.global.workspace = self.ws.id.clone();
         self.global.window = self.ctx.input(|i| i.viewport().inner_rect).map(|r| [r.width(), r.height()]).or(self.global.window);
         if s != self.last_session {
             if let Err(e) = self.store.save(&self.ws) { log::warn!("cannot save workspace: {e}"); }
-            let _ = persist::save_json(&self.engine.dirs.state.join("state.json"), &self.global);
+            self.save_global();
             self.last_session = s;
         }
     }
+    pub fn save_global(&mut self) {
+        self.global.workspace = self.ws.id.clone();
+        self.global.order = self.spaces.iter().map(|s| s.0.clone()).collect();
+        let _ = persist::save_json(&self.engine.dirs.state.join("state.json"), &self.global);
+    }
 
-    fn restore_layout(&mut self, startup: bool) {
+    pub fn restore_layout(&mut self, startup: bool) {
         let layout = self.ws.layout.clone();
         let mut taken: HashSet<String> = HashSet::new();
         self.panes.clear();
@@ -917,7 +944,9 @@ impl App {
                     continue;
                 }
                 taken.insert(t.key.clone());
-                let doc = match self.recovery.load(&t.key) {
+                // Another workspace may show the same document already.
+                let live = self.docs.iter().find(|d| d.1.d.key == t.key).map(|d| *d.0);
+                let doc = if let Some(d) = live { d } else { match self.recovery.load(&t.key) {
                     Some(s) => { let id = self.add_doc(Document::restore(s)); self.docs.get_mut(&id).unwrap().has_recovery = true; id }
                     None => match &t.location {
                         Some(l) if restore => match self.find_doc(l) {
@@ -927,15 +956,17 @@ impl App {
                         },
                         _ => continue,
                     },
-                };
+                } };
+                if live.is_none() {
                 let b = &mut self.docs.get_mut(&doc).unwrap().d.buffer;
                 b.set_sels(vec![relay_core::buffer::Sel::caret(t.cursor.min(b.len()))]);
+                }
                 let mut tab = self.new_tab(TabKind::Doc(doc));
                 tab.view.scroll.y = t.scroll_line as f32;
                 (tab.preview, tab.temporary) = (t.preview, t.temporary);
                 tab.view.want_focus = ti == p.active && pi == layout.active_pane;
                 self.panes[pi].tabs.push(tab);
-                if self.docs[&doc].d.base.is_none() && self.docs[&doc].d.location.is_some() && !self.docs[&doc].has_recovery {
+                if live.is_none() && self.docs[&doc].d.base.is_none() && self.docs[&doc].d.location.is_some() && !self.docs[&doc].has_recovery {
                     self.docs.get_mut(&doc).unwrap().restore_cursor = t.cursor;
                     self.fill_placeholder(doc);
                 }
@@ -953,18 +984,23 @@ impl App {
                 if let Some(w) = self.store.load(&id) { taken.extend(w.layout.panes.into_iter().flat_map(|p| p.tabs).map(|t| t.key)); }
             }
             for s in self.recovery.all().into_iter().filter(|s| !taken.contains(&s.key)) {
-                let id = self.add_doc(Document::restore(s));
-                self.docs.get_mut(&id).unwrap().has_recovery = true;
-                let t = self.new_tab(TabKind::Doc(id));
-                self.panes[self.pane].tabs.push(t);
+                self.recovered_tab(Document::restore(s));
             }
         }
         // Shells do not outlive the application.
         if self.terms.is_empty() && self.build.is_none() { self.ws.layout.terminal = false; }
-        self.untitled = self.docs.values().filter(|d| d.d.location.is_none()).count();
+        self.untitled = self.untitled.max(self.docs.values().filter(|d| d.d.location.is_none()).count());
         self.refresh_tree(None);
         self.on_tab_shown();
         self.check_visible_views();
+    }
+
+    /// Adds a tab for unsaved text from an earlier run.
+    pub fn recovered_tab(&mut self, d: Document) {
+        let id = self.add_doc(d);
+        self.docs.get_mut(&id).unwrap().has_recovery = true;
+        let t = self.new_tab(TabKind::Doc(id));
+        self.panes[self.pane].tabs.push(t);
     }
 
     fn placeholder(&mut self, l: Location) -> DocId {
@@ -992,10 +1028,10 @@ impl App {
                     a.refresh_doc_git(id);
                 }
                 Err(e) => {
-                    let t = a.panes.iter().flat_map(|p| &p.tabs).find(|t| t.doc() == Some(id)).map(|t| t.id);
+                    let tabs: Vec<u64> = a.all_tabs().filter(|t| t.doc() == Some(id)).map(|t| t.id).collect();
                     let n = a.describe(&l);
                     a.error(format!("{n}: {e}"));
-                    if let Some(t) = t { a.drop_tab(t); }
+                    for t in tabs { a.drop_tab(t); }
                 }
             }
         });
@@ -1003,29 +1039,6 @@ impl App {
     /// A restored tab whose content has not been fetched yet.
     pub fn is_placeholder(&self, id: DocId) -> bool {
         self.docs.get(&id).is_some_and(|d| d.waiting && d.d.base.is_none() && d.d.location.as_ref().is_some_and(|l| !l.machine.is_local()) && d.d.buffer.is_empty() && !d.d.dirty())
-    }
-
-    pub fn switch_workspace(&mut self, w: Workspace) {
-        self.flush_recovery(true);
-        self.save_session();
-        for id in self.docs.keys() { let _ = self.highlighter.send(highlight::Msg::Forget(*id)); }
-        self.docs.clear();
-        self.tree = Tree::default();
-        self.git.clear();
-        self.index.clear();
-        self.find = None;
-        self.ws = w;
-        self.restore_layout(false);
-        let c: Vec<MachineId> = self.ws.connected.iter().cloned().collect();
-        if self.settings.reconnect_at_startup { for m in c { self.connect(&m); } }
-        self.save_session();
-    }
-    pub fn delete_workspace(&mut self) {
-        let old = self.ws.id.clone();
-        let next = self.store.list().into_iter().find(|w| w.0 != old).and_then(|w| self.store.load(&w.0))
-            .unwrap_or_else(|| Workspace { name: "Default".into(), ..Default::default() });
-        self.switch_workspace(next);
-        self.store.delete(&old);
     }
 
     pub fn add_root(&mut self, l: Location) {
@@ -1085,7 +1098,7 @@ impl App {
         d.hunks_stale = true;
         d.recover = true;
         let edited = d.d.dirty();
-        for v in self.panes.iter_mut().flat_map(|p| &mut p.tabs).filter(|t| t.doc() == Some(id)) { for c in &changes { v.view.on_change(c); } }
+        for v in self.all_tabs_mut().filter(|t| t.doc() == Some(id)) { for c in &changes { v.view.on_change(c); } }
         if let Some(f) = &mut self.find { f.stale = true; }
         self.highlight(id, from);
         if edited { self.keep_doc(id); }
@@ -1186,6 +1199,7 @@ impl App {
     pub fn shutdown(&mut self) {
         for d in self.docs.values_mut() { d.recover = true; }
         self.flush_recovery(true);
+        self.save_rooms();
         self.save_session();
         let engine = self.engine.clone();
         self.latex.shutdown(&engine);
@@ -1216,7 +1230,9 @@ impl App {
     pub fn refresh_repo(&mut self, dir: Location) {
         if !self.engine.state(&dir.machine).online() { return; }
         let m = self.engine.machine(&dir.machine);
-        self.task(async move { let r = relay_core::git::status(&*m, &dir.path).await; (dir, r) }, |a, (dir, r)| match r {
+        let w = self.ws.id.clone();
+        self.task(async move { let r = relay_core::git::status(&*m, &dir.path).await; (dir, r) }, move |a, (dir, r)| match r {
+            _ if a.ws.id != w => {}
             Ok(Some(s)) => { a.git.insert(Location::new(dir.machine, s.root.clone()), s); }
             Ok(None) => { a.git.remove(&dir); }
             Err(_) => {}

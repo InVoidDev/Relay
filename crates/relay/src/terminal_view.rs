@@ -58,7 +58,7 @@ pub fn open(a: &mut App, machine: MachineId, dir: Option<String>) {
     // The first free number: an earlier tab may have been closed, and two tabs
     // must not mirror one session.
     let tmux = a.engine.host(&machine.0).filter(|h| h.tmux).and_then(|_| {
-        (1..).map(|i| format!("relay-{i}")).find(|s| !a.terms.iter().any(|t| t.machine == machine && t.tmux.as_ref() == Some(s)))
+        (1..).map(|i| format!("relay-{i}")).find(|s| !a.all_terms().any(|t| t.machine == machine && t.tmux.as_ref() == Some(s)))
     });
     a.terms.push(TermTab { id, machine, name, term: None, error: None, focus: true, tmux, dir, scroll: 0.0 });
     a.term_active = a.terms.len() - 1;
@@ -66,18 +66,25 @@ pub fn open(a: &mut App, machine: MachineId, dir: Option<String>) {
     start_shell(a, id);
 }
 
+/// Dropping a terminal only detaches from tmux; closing it means ending it.
+pub fn end_session(a: &App, t: &TermTab) {
+    let Some(s) = t.tmux.clone().filter(|_| t.term.as_ref().is_some_and(|t| !t.exited())) else { return };
+    let m = a.engine.machine(&t.machine);
+    a.task(async move { m.exec(&format!("tmux kill-session -t '={s}'")).await }, |_, r| if let Err(e) = r { log::warn!("ending tmux session: {e}"); });
+}
+
 /// Attaches again to the tmux sessions that a dropped connection left running.
 pub fn reattach(a: &mut App, machine: &MachineId) {
-    let ids: Vec<u64> = a.terms.iter().filter(|t| t.machine == *machine && t.tmux.is_some() && t.term.as_ref().is_some_and(|x| x.lost())).map(|t| t.id).collect();
+    let ids: Vec<u64> = a.all_terms().filter(|t| t.machine == *machine && t.tmux.is_some() && t.term.as_ref().is_some_and(|x| x.lost())).map(|t| t.id).collect();
     for id in ids { start_shell(a, id); }
 }
 
 fn start_shell(a: &mut App, id: u64) {
-    let Some((machine, dir, tmux)) = a.terms.iter().find(|t| t.id == id).map(|t| (t.machine.clone(), t.dir.clone(), t.tmux.clone())) else { return };
+    let Some((machine, dir, tmux)) = a.all_terms().find(|t| t.id == id).map(|t| (t.machine.clone(), t.dir.clone(), t.tmux.clone())) else { return };
     let (size, back) = (Size { cols: 80, rows: 24 }, a.settings.terminal_scrollback);
     let ctx = a.ctx.clone();
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
-    let set = move |a: &mut App, r: Result<Terminal, String>| if let Some(t) = a.terms.iter_mut().find(|t| t.id == id) {
+    let set = move |a: &mut App, r: Result<Terminal, String>| if let Some(t) = a.all_terms_mut().find(|t| t.id == id) {
         match r { Ok(x) => t.term = Some(x), Err(e) => t.error = Some(e) }
     };
     if machine.is_local() {
@@ -128,7 +135,7 @@ fn start(a: &mut App, l: Location, p: Plan) {
     a.ws.layout.terminal = true;
     a.term_active = usize::MAX;
     let m = a.engine.machine(&l.machine);
-    a.task(async move { m.spawn(&p.script, tx, cancelled).await }, move |a, r| if let Some(b) = a.build.as_mut().filter(|b| b.run == run) {
+    a.task(async move { m.spawn(&p.script, tx, cancelled).await }, move |a, r| if let Some(b) = a.all_builds_mut().find(|b| b.run == run) {
         if let Err(e) = r { b.output.push_str(&format!("\n[could not finish: {e}]\n")); }
         b.running = false;
     });
@@ -143,17 +150,19 @@ fn start(a: &mut App, l: Location, p: Plan) {
                     let n = match std::str::from_utf8(&rest) { Err(e) if e.error_len().is_none() => e.valid_up_to(), _ => rest.len() };
                     let tail = rest.split_off(n);
                     let s = clean(&String::from_utf8_lossy(&std::mem::replace(&mut rest, tail)));
-                    post(Box::new(move |a| if let Some(b) = a.build.as_mut().filter(|b| b.run == run) {
+                    post(Box::new(move |a| if let Some(b) = a.all_builds_mut().find(|b| b.run == run) {
                         b.output.push_str(&s);
                         if b.output.len() > 2_000_000 { let mut k = b.output.len() - 1_500_000; while !b.output.is_char_boundary(k) { k += 1; } b.output.drain(..k); }
                     }));
                 }
-                ProcEvent::Exit(c) => post(Box::new(move |a| if let Some(b) = a.build.as_mut().filter(|b| b.run == run) {
-                    let how = if *b.cancel.borrow() { "cancelled".into() } else { match c { Some(0) => "finished".into(), Some(c) => format!("failed with exit code {c}"), None => "terminated".into() } };
-                    b.output.push_str(&format!("\n[{how} in {:.1} s]\n", b.started.elapsed().as_secs_f32()));
-                    (b.code, b.running) = (c, false);
-                    let l = b.location.clone();
-                    a.refresh_repo_of(&l);
+                ProcEvent::Exit(c) => post(Box::new(move |a| {
+                    let ended = a.all_builds_mut().find(|b| b.run == run).map(|b| {
+                        let how = if *b.cancel.borrow() { "cancelled".into() } else { match c { Some(0) => "finished".into(), Some(c) => format!("failed with exit code {c}"), None => "terminated".into() } };
+                        b.output.push_str(&format!("\n[{how} in {:.1} s]\n", b.started.elapsed().as_secs_f32()));
+                        (b.code, b.running) = (c, false);
+                        b.location.clone()
+                    });
+                    if let Some(l) = ended { a.refresh_repo_of(&l); }
                 })),
             }
         }
@@ -211,13 +220,8 @@ pub fn panel(a: &mut App, ui: &mut Ui) {
         let x = &a.terms[i];
         let live = x.term.as_ref().is_some_and(|t| !t.exited());
         let id = x.id;
-        // Dropping the tab only detaches from tmux; closing it means ending it.
-        let session = x.tmux.clone().filter(|_| live).map(|s| (x.machine.clone(), s));
         let drop_it = move |a: &mut App| {
-            if let Some((m, s)) = session {
-                let m = a.engine.machine(&m);
-                a.task(async move { m.exec(&format!("tmux kill-session -t '={s}'")).await }, |_, r| if let Err(e) = r { log::warn!("ending tmux session: {e}"); });
-            }
+            if let Some(t) = a.terms.iter().find(|t| t.id == id) { end_session(a, t); }
             a.terms.retain(|t| t.id != id); if a.terms.is_empty() && a.build.is_none() { a.ws.layout.terminal = false; crate::commands::focus_editor(a); }
         };
         if live { let n = x.name.clone(); a.confirm("Close terminal?", format!("Programs running in “{n}” will be ended."), "Close", drop_it); } else { drop_it(a); }

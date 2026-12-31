@@ -20,7 +20,13 @@ pub fn show(a: &mut App, ui: &mut Ui) {
     Panel::top("menu").frame(flat(t.chrome).inner_margin(egui::Margin::symmetric(6, 2))).show_separator_line(false).show(ui, |ui| menu(a, ui));
     Panel::bottom("status").frame(flat(t.chrome)).exact_size(23.0).show_separator_line(false).show(ui, |ui| status(a, ui, &t));
     if a.ws.layout.sidebar {
-        let r = Panel::left("sidebar").frame(flat(t.sidebar)).default_size(a.ws.layout.sidebar_width).size_range(120.0..=600.0).resizable(true).show(ui, |ui| crate::sidebar::show(a, ui));
+        let r = Panel::left("sidebar").frame(flat(t.sidebar)).default_size(a.ws.layout.sidebar_width).size_range(120.0..=600.0).resizable(true).show(ui, |ui| {
+            // The workspace indicators stay at the bottom, whatever the tree does.
+            let (tree, strip) = ui.available_rect_before_wrap().split_top_bottom_at_y(ui.max_rect().max.y - crate::rooms::STRIP);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(tree), |ui| crate::sidebar::show(a, ui));
+            ui.allocate_rect(strip, egui::Sense::hover());
+            crate::rooms::dots(a, ui, strip, &t);
+        });
         a.ws.layout.sidebar_width = r.response.rect.width().round();
     }
     if a.ws.layout.terminal {
@@ -33,7 +39,7 @@ pub fn show(a: &mut App, ui: &mut Ui) {
     }
     let area = ui.available_rect_before_wrap();
     panes(a, ui, area, &t);
-    let shown: Vec<u64> = a.panes.iter().flat_map(|p| &p.tabs).filter(|t| t.preview).map(|t| t.id).collect();
+    let shown: Vec<u64> = a.all_tabs().filter(|t| t.preview).map(|t| t.id).collect();
     a.previews.keep(&shown);
     let engine = a.engine.clone();
     a.latex.keep(&engine, &shown);

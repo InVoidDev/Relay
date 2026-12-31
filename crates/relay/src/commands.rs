@@ -9,7 +9,6 @@ use crate::merge_view::DiffTab;
 use crate::palette::{Entry, Mode, Palette};
 use relay_core::buffer::Sel;
 use relay_core::ssh::HostProfile;
-use relay_core::workspace::Workspace;
 use relay_core::{Location, MachineId, git, highlight, text};
 
 pub fn run(a: &mut App, c: Cmd) {
@@ -171,13 +170,13 @@ pub fn run(a: &mut App, c: Cmd) {
             });
         }
         ResolveConflict => match a.doc_id().filter(|d| a.docs[d].d.conflict.is_some()) { Some(d) => a.open_merge(d), None => a.note("This document has no conflict") },
-        NewWorkspace => a.input("New workspace", "Name", "", |a, name| a.switch_workspace(Workspace { name, ..Default::default() })),
+        NewWorkspace => a.input("New workspace", "Name", "", |a, name| a.create_workspace(name)),
         SwitchWorkspace => {
-            let e = a.store.list().into_iter().map(|(id, n)| { let cur = if id == a.ws.id { "current" } else { "" }; Entry::new(&n, cur, move |a: &mut App| if id != a.ws.id && let Some(w) = a.store.load(&id) { a.switch_workspace(w) }) }).collect();
+            let e = a.spaces.clone().into_iter().map(|(id, n)| { let cur = if id == a.ws.id { "current" } else { "" }; Entry::new(&n, cur, move |a: &mut App| a.switch_to(&id)) }).collect();
             a.palette = Some(Palette::list("Switch workspace", e));
         }
-        RenameWorkspace => { let n = a.ws.name.clone(); a.input("Rename workspace", "Name", &n, |a, n| a.ws.name = n) }
-        DeleteWorkspace => { let t = format!("Delete the workspace “{}”? Its files are not touched.", a.ws.name); a.confirm("Delete workspace?", t, "Delete", |a| a.delete_workspace()) }
+        RenameWorkspace => a.ask_rename(a.ws.id.clone()),
+        DeleteWorkspace => a.ask_delete(a.ws.id.clone()),
         Servers => a.show_servers(None),
         Vault => a.show_vault(),
         LockVault => { a.engine.vault.lock().unwrap().lock(); a.note("Vault locked"); }

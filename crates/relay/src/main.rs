@@ -17,6 +17,7 @@ mod latex;
 mod merge_view;
 mod pages;
 mod palette;
+mod rooms;
 mod panes;
 mod picture;
 mod preview;

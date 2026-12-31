@@ -172,7 +172,7 @@ const MAX_HITS: usize = 20_000;
 impl SearchTab { pub fn focus(&mut self) { self.fresh = true; } }
 
 fn tab_of(a: &mut App, tab: u64) -> Option<&mut SearchTab> {
-    a.panes.iter_mut().flat_map(|p| &mut p.tabs).find(|t| t.id == tab).and_then(|t| if let TabKind::Search(s) = &mut t.kind { Some(&mut **s) } else { None })
+    a.tab_by_id(tab).and_then(|t| if let TabKind::Search(s) = &mut t.kind { Some(&mut **s) } else { None })
 }
 
 fn start(a: &mut App, tab: u64) {

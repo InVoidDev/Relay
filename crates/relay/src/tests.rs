@@ -946,3 +946,144 @@ fn dropped_files_ask_between_machines() {
     until(&mut a, "the other server", |a| a.docs[&doc].d.location.as_ref().unwrap().machine == two);
     assert!(other.join("outbox/inbox/pack/sub/c.txt").exists() && !home.join("inbox").exists());
 }
+
+/// The places of the workspace indicators, from left to right.
+fn dots(a: &mut App) -> Vec<egui::Rect> {
+    frame(a);
+    a.spaces.iter().map(|s| a.ctx.read_response(egui::Id::unique(("workspace", &s.0))).unwrap().rect).collect()
+}
+
+#[test]
+fn workspaces_stay_alive_while_others_are_shown() {
+    use relay_core::buffer::Group;
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let one = files(&d.path().join("one"), &["a.txt", "b.txt"]);
+    let two = files(&d.path().join("two"), &["c.txt"]);
+    let first = a.ws.id.clone();
+    a.rename_workspace(&first, "First".into());
+    root(&mut a, &d.path().join("one"));
+    a.join(&id);
+    a.open_here(one.clone());
+    until(&mut a, "both files and the server", |a| a.docs.len() == 2 && a.engine.state(&id).online() && shows(a, "home"));
+    a.edit(|b| b.insert("unsaved ", Group::Single));
+    a.split_pane(false);
+    let doc = a.doc_id().unwrap();
+    a.settings.terminal_shell = "/bin/cat".into();
+    crate::terminal_view::open(&mut a, MachineId::local(), Some("/".into()));
+    until(&mut a, "a terminal", |a| a.terms[0].term.is_some());
+    let (layout, explorer, tabs, term) = (a.split.clone(), sidebar::outline(&a), titles(&a, 0), a.terms[0].id);
+
+    // Another workspace is empty, but the first goes on behind it.
+    a.create_workspace("Second".into());
+    let second = a.ws.id.clone();
+    frame(&mut a);
+    assert!(a.terms.is_empty() && titles(&a, 0).is_empty() && !shows(&a, "a.txt") && a.split != layout);
+    assert!(a.engine.state(&id).online());
+    a.rooms[&first].terms[0].term.as_ref().unwrap().write("typed\n");
+    root(&mut a, &d.path().join("two"));
+    // A file asked for just before switching opens where it was asked for.
+    a.open(two[0].clone());
+    a.switch_to(&first);
+    until(&mut a, "the file in the other workspace", |a| a.rooms[&second].panes[0].tabs.len() == 1);
+    assert_eq!((a.split.clone(), sidebar::outline(&a), titles(&a, 0)), (layout.clone(), explorer.clone(), tabs.clone()));
+    assert_eq!((a.terms[0].id, a.doc_id()), (term, Some(doc)));
+    until(&mut a, "what was typed meanwhile", |a| crate::terminal_view::content(&a.terms[0]).contains("typed"));
+    assert_eq!(a.docs[&doc].d.buffer.text(), "unsaved text of b.txt\n");
+    assert!(a.engine.state(&id).online());
+
+    // A file moved from here is followed there.
+    a.switch_to(&second);
+    let l = root(&mut a, &d.path().join("one"));
+    std::fs::create_dir(d.path().join("one/sub")).unwrap();
+    a.transfer(vec![one[1].clone()], l.join("sub"), true);
+    until(&mut a, "the move", |a| a.docs[&doc].d.location.as_ref() == Some(&l.join("sub/b.txt")) && a.transfers.is_empty());
+    // A document shown in both workspaces is the same one, and stays when closed in one.
+    a.open(l.join("sub/b.txt"));
+    until(&mut a, "the shared document", |a| a.doc_id() == Some(doc));
+    let (p, i) = (a.pane, a.panes[a.pane].active);
+    a.close_tab(p, i);
+    assert!(a.dialogs.is_empty() && a.docs.contains_key(&doc));
+
+    // Everything comes back after a restart, in the same order.
+    a.order_workspace(&second, 0);
+    a.shutdown();
+    drop(a);
+    drop(s);
+    let mut a = start(d.path());
+    assert_eq!(a.spaces.iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["Second", "First"]);
+    assert_eq!(a.ws.id, second);
+    a.switch_to(&first);
+    until(&mut a, "the unsaved text", |a| a.docs.values().any(|d| d.d.buffer.text() == "unsaved text of b.txt\n" && d.d.dirty()));
+    assert_eq!(a.split, layout);
+
+    // Deleting a workspace hands its unsaved text to the next one.
+    a.delete_workspace(&first);
+    assert_eq!((a.ws.id.clone(), a.spaces.len(), a.store.list().len()), (second.clone(), 1, 1));
+    until(&mut a, "the text", |a| a.panes[a.pane].tabs.iter().any(|t| t.doc().is_some_and(|d| a.docs[&d].d.dirty())));
+    a.delete_workspace(&second);
+    assert_eq!(a.spaces.len(), 1);
+    assert_eq!(a.docs.values().filter(|d| d.d.dirty()).count(), 1);
+    a.shutdown();
+    drop(a);
+    let a = start(d.path());
+    assert_eq!(a.docs.values().filter(|d| d.d.buffer.text() == "unsaved text of b.txt\n").count(), 1);
+}
+
+#[test]
+fn an_unvisited_workspace_can_be_deleted_without_losing_text() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let first = a.ws.id.clone();
+    a.create_workspace("Other".into());
+    let other = a.ws.id.clone();
+    a.new_file();
+    a.edit(|b| b.insert("scratch", relay_core::buffer::Group::Single));
+    a.switch_to(&first);
+    a.shutdown();
+    drop(a);
+    let mut a = start(d.path());
+    assert!(a.docs.is_empty() && a.ws.id == first);
+    a.delete_workspace(&other);
+    assert_eq!(a.doc().unwrap().d.buffer.text(), "scratch");
+}
+
+#[test]
+fn indicators_are_at_the_bottom_of_the_sidebar() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let names: Vec<String> = (0..80).map(|i| format!("{i}.txt")).collect();
+    files(&d.path().join("many"), &names.iter().map(|n| n.as_str()).collect::<Vec<_>>());
+    root(&mut a, &d.path().join("many"));
+    until(&mut a, "a long list", |a| shows(a, "79.txt"));
+    let first = a.ws.id.clone();
+    assert_eq!(dots(&mut a).len(), 1);
+    for n in ["B", "C", "D"] { a.create_workspace(n.into()); }
+    a.switch_to(&first);
+    for _ in 0..3 { frame(&mut a); }
+    let r = dots(&mut a);
+    // Right above the status bar and in the middle, wherever the list is.
+    let (status, w) = (800.0 - 23.0, a.ws.layout.sidebar_width);
+    assert!(r.iter().all(|r| (r.max.y - status).abs() < 1.5), "{r:?}");
+    assert!(((r[0].min.x + r[3].max.x) / 2.0 - w / 2.0).abs() < 2.0, "{r:?} in {w}");
+    input(&mut a, vec![egui::Event::PointerMoved(egui::pos2(60.0, 300.0)), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -600.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE }]);
+    for _ in 0..20 { frame(&mut a); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(!painted(&mut a).contains(&"0.txt".to_owned()), "the list scrolled");
+    assert_eq!(dots(&mut a), r);
+
+    // A click switches; dragging reorders.
+    let third = a.spaces[2].0.clone();
+    click(&mut a, r[2].center(), egui::Modifiers::NONE);
+    assert_eq!(a.ws.id, third);
+    pointer(&mut a, r[2].center(), Some(true));
+    for x in [1, 0] { pointer(&mut a, r[x].center(), None); }
+    pointer(&mut a, r[0].center(), Some(false));
+    assert_eq!(a.spaces[0].0, third);
+    assert_eq!(a.ws.id, third, "dragging is no click");
+    // Hidden with the sidebar.
+    a.ws.layout.sidebar = false;
+    for _ in 0..2 { frame(&mut a); }
+    let id = egui::Id::unique(("workspace", &third));
+    assert!(a.ctx.read_response(id).is_none());
+}
