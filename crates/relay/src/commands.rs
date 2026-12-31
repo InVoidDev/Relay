@@ -112,7 +112,7 @@ pub fn run(a: &mut App, c: Cmd) {
         }
         TogglePreview => {
             let ok = a.doc().is_some_and(|d| crate::preview::supported(&d.d));
-            if ok { if let Some(t) = a.tab_mut() { t.preview ^= true; } } else { a.note("Preview is available for Markdown and HTML"); }
+            if ok { if let Some(t) = a.tab_mut() { t.preview ^= true; } } else { a.note("Preview is available for Markdown, HTML and LaTeX"); }
         }
         SetSyntax => {
             let e = highlight::syntax_names().into_iter().map(|n| Entry::new(n, "", move |a: &mut App| if let Some(d) = a.doc_id() { a.set_syntax(d, n) })).collect();

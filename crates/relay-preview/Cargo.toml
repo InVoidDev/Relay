@@ -15,3 +15,4 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 # Unused directly: eframe loads fontconfig at run time, which only builds when
 # every user of the shared bindings does the same.
 fontique = { version = "0.14", default-features = false, features = ["fontconfig-dlopen"] }
+hayro = { version = "0.10", default-features = false, features = ["embed-fonts"] }

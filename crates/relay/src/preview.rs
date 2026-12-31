@@ -27,7 +27,7 @@ pub struct Previews { live: HashMap<u64, Live> }
 
 const MAX_RESOURCE: u64 = 32 << 20;
 
-pub fn supported(d: &Document) -> bool { is_markdown(d) || is_html(d) }
+pub fn supported(d: &Document) -> bool { is_markdown(d) || is_html(d) || crate::latex::is_latex(d) }
 fn ext(d: &Document) -> String { d.location.as_ref().map(|l| path::extension(&l.path).to_lowercase()).unwrap_or_default() }
 fn is_markdown(d: &Document) -> bool { matches!(ext(d).as_str(), "md" | "markdown" | "mdown" | "mkd") || d.syntax.contains("Markdown") }
 fn is_html(d: &Document) -> bool { matches!(ext(d).as_str(), "html" | "htm" | "xhtml") || d.syntax == "HTML" }
@@ -58,6 +58,7 @@ fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fet
 }
 
 pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
+    if a.docs.get(&doc).is_some_and(|d| crate::latex::is_latex(&d.d)) { return crate::latex::show(a, ui, tab, doc); }
     let t = a.theme.clone();
     let hex = |c: Color32| format!("rgb({},{},{})", c.r(), c.g(), c.b());
     let style = Style { background: hex(t.editor), text: hex(t.text), muted: hex(t.muted), accent: hex(t.style("link")), raised: hex(if t.dark { t.raised } else { t.sidebar }), border: hex(t.border.lerp_to_gamma(t.muted, 0.3)), dark: t.dark };

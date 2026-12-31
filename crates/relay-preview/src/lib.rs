@@ -3,6 +3,8 @@
 //! The engine runs no scripts and has no network or file access: every resource
 //! goes through the `Fetch` callback, which only ever sees plain paths.
 
+pub mod pdf;
+
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::DocumentConfig;

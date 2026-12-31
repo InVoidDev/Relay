@@ -117,6 +117,7 @@ pub struct App {
     pub transfers: Vec<Transfer>,
     pub status: Option<(String, Instant)>,
     pub previews: crate::preview::Previews,
+    pub latex: crate::latex::Previews,
     last_session: String,
     session_at: Instant,
     was_focused: bool,
@@ -163,7 +164,7 @@ impl App {
             opening: HashSet::new(), queued: vec![], tree: Tree::default(), git: HashMap::new(), metrics: HashMap::new(),
             terms: vec![], term_active: 0, term_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
-            previews: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
+            previews: Default::default(), latex: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
             last_activity: now, quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, deferred: vec![], frame_start: now,
             #[cfg(test)]
             on_ask: None,
@@ -586,6 +587,7 @@ impl App {
                 self.refresh_doc_git(id);
                 self.refresh_repo_of(&l);
                 self.previews.invalidate();
+                self.latex.invalidate();
                 if resave { return self.save(id); }
                 if let Some(f) = self.docs.get_mut(&id).and_then(|d| d.after_save.take()) { f(self); }
             }
@@ -665,7 +667,7 @@ impl App {
             match d.d.reconcile(r) {
                 Reconcile::Unchanged => if was_dirty && !d.d.dirty() { d.recover = true; d.changed_at = Some(Instant::now()); },
                 Reconcile::Save(j) => { a.note(format!("Saving {name}…")); a.run_save(id, *j); }
-                Reconcile::Refreshed => { a.note(format!("{name} changed on disk and was reloaded")); a.sync_doc(id); a.refresh_doc_git(id); a.previews.invalidate(); }
+                Reconcile::Refreshed => { a.note(format!("{name} changed on disk and was reloaded")); a.sync_doc(id); a.refresh_doc_git(id); a.previews.invalidate(); a.latex.invalidate(); }
                 Reconcile::Conflict => a.open_merge(id),
                 Reconcile::Missing => if let Some(l) = a.docs[&id].d.location.clone() { a.ask_recreate(id, &l) },
             }
@@ -748,7 +750,7 @@ impl App {
             let keep: Vec<(usize, TabState)> = p.tabs.iter().enumerate().filter_map(|(i, t)| {
                 let d = self.docs.get(&t.doc()?)?;
                 (d.d.location.is_some() || !d.d.buffer.is_empty()).then(|| (i, TabState {
-                    key: d.d.key.clone(), location: d.d.location.clone(), cursor: if d.d.base.is_none() && d.d.buffer.is_empty() { d.restore_cursor } else { d.d.buffer.main().head }, scroll_line: t.view.scroll.y as usize,
+                    key: d.d.key.clone(), location: d.d.location.clone(), cursor: if d.d.base.is_none() && d.d.buffer.is_empty() { d.restore_cursor } else { d.d.buffer.main().head }, scroll_line: t.view.scroll.y as usize, preview: t.preview,
                 }))
             }).collect();
             PaneState { active: keep.iter().position(|k| k.0 >= p.active).unwrap_or(keep.len().saturating_sub(1)), tabs: keep.into_iter().map(|k| k.1).collect() }
@@ -794,6 +796,7 @@ impl App {
                 b.set_sels(vec![relay_core::buffer::Sel::caret(t.cursor.min(b.len()))]);
                 let mut tab = self.new_tab(TabKind::Doc(doc));
                 tab.view.scroll.y = t.scroll_line as f32;
+                tab.preview = t.preview;
                 tab.view.want_focus = ti == p.active && pi == layout.active_pane;
                 self.panes[pi].tabs.push(tab);
                 if self.docs[&doc].d.base.is_none() && self.docs[&doc].d.location.is_some() && !self.docs[&doc].has_recovery {
@@ -1043,6 +1046,8 @@ impl App {
         for d in self.docs.values_mut() { d.recover = true; }
         self.flush_recovery(true);
         self.save_session();
+        let engine = self.engine.clone();
+        self.latex.shutdown(&engine);
         for h in self.engine.hosts() { self.engine.disconnect(&MachineId(h.id)); }
     }
 

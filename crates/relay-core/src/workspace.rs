@@ -27,6 +27,9 @@ pub struct TabState {
     pub location: Option<Location>,
     pub cursor: usize,
     pub scroll_line: usize,
+    /// The preview is open beside the source.
+    #[serde(default)]
+    pub preview: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -2,74 +2,18 @@
 #![cfg(unix)]
 
 mod common;
-use common::Server;
+use common::{Server, fixture};
 use relay_core::document::{Document, Outcome, Reconcile};
 use relay_core::engine::{Engine, Event, collect};
 use relay_core::machine::*;
 use relay_core::persist::Dirs;
 use relay_core::ssh::*;
-use relay_core::vault::{Identity, Secret, generate_ed25519, parse_key};
+use relay_core::vault::{Secret, generate_ed25519, parse_key};
 use relay_core::{search, sync, terminal, transfer};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-struct Fx { dir: tempfile::TempDir, engine: Arc<Engine>, asked: Arc<AtomicUsize>, accept: Arc<Mutex<bool>>, public: String }
-
-fn fixture() -> Fx {
-    let dir = tempfile::tempdir().unwrap();
-    let asked = Arc::new(AtomicUsize::new(0));
-    let accept = Arc::new(Mutex::new(true));
-    let (a, ok) = (asked.clone(), accept.clone());
-    let engine = Engine::new(Dirs::at(&dir.path().join("relay")), Arc::new(move |e| {
-        if let Event::Ask { question, reply, .. } = e {
-            a.fetch_add(1, Ordering::SeqCst);
-            assert!(matches!(question, Question::HostKey { .. }), "{question:?}");
-            let _ = reply.send(ok.lock().unwrap().then(Vec::new));
-        }
-    })).unwrap();
-    // Tests must not consult the developer's own files.
-    let mut engine = Arc::try_unwrap(engine).ok().unwrap();
-    engine.known.system.clear();
-    let engine = Arc::new(engine);
-    let key = generate_ed25519("test", None).unwrap();
-    let public = parse_key(&key, None).unwrap().public_key().to_openssh().unwrap();
-    let mut v = engine.vault.lock().unwrap();
-    v.create("m").unwrap();
-    v.put_identity(Identity { id: "id".into(), private_key: Some(key), ..Default::default() }).unwrap();
-    drop(v);
-    Fx { dir, engine, asked, accept, public }
-}
-
-impl Fx {
-    fn host(&self, id: &str, port: u16, jump: &[&str]) -> MachineId {
-        self.engine.put_host(HostProfile {
-            id: id.into(), name: id.into(), host: "127.0.0.1".into(), port, auth: Auth::Identity { id: "id".into() },
-            jump: jump.iter().map(|s| s.to_string()).collect(), ..Default::default()
-        }).unwrap();
-        MachineId(id.into())
-    }
-    fn wait(&self, id: &MachineId, secs: u64, f: impl Fn(&ConnState) -> bool) -> ConnState {
-        let t = Instant::now();
-        loop {
-            let s = self.engine.state(id);
-            if f(&s) { return s; }
-            assert!(t.elapsed() < Duration::from_secs(secs), "stuck in {s:?}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    fn up(&self, id: &MachineId) {
-        self.engine.connect(id);
-        let s = self.wait(id, 10, |s| matches!(s, ConnState::Online | ConnState::Offline { error: Some(_) }));
-        assert_eq!(s, ConnState::Online);
-    }
-    fn data(&self, name: &str) -> String {
-        let p = self.dir.path().join(name);
-        std::fs::create_dir_all(&p).unwrap();
-        p.to_str().unwrap().into()
-    }
-}
 
 macro_rules! server { ($f:expr, $n:expr) => { match Server::new($f.dir.path(), $n, &$f.public) { Some(s) => s, None => { eprintln!("skipped: no sshd"); return } } } }
 

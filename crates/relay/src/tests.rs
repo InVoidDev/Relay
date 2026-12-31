@@ -171,6 +171,81 @@ fn panes_nest_close_and_come_back() {
     assert_eq!(a.panes.len(), 1);
 }
 
+/// The preview's page count, problems and message once it is up to date.
+fn previewed(a: &mut App, what: &str) -> (usize, Vec<String>, Option<String>) {
+    let tab = a.tab().unwrap().id;
+    frame(a);
+    until(a, what, |a| a.latex.result(tab).is_some());
+    a.latex.result(tab).unwrap()
+}
+const PAPER: &str = "\\documentclass{article}\n\\begin{document}\n\\input{part}\n\\newpage Second page\n\\end{document}\n";
+fn has_tex() -> bool { std::process::Command::new("pdflatex").arg("--version").output().is_ok_and(|o| o.status.success()) }
+
+#[test]
+fn latex_previews_follow_the_source() {
+    if !has_tex() { return; }
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("paper");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("main.tex"), PAPER).unwrap();
+    std::fs::write(dir.join("part.tex"), "One\n").unwrap();
+    let mut a = start(d.path());
+    let part = Location::local(dir.join("part.tex").to_str().unwrap());
+    a.open(part.clone());
+    until(&mut a, "the source", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
+    commands::run(&mut a, Cmd::TogglePreview);
+    // The chapter shows the whole document it belongs to.
+    assert_eq!(previewed(&mut a, "the first preview"), (2, vec![], None));
+    let tab = a.tab().unwrap().id;
+    let work = a.latex.folder(tab).unwrap();
+
+    // Typing updates it without saving, and an error keeps the last pages.
+    a.edit(|b| b.insert("Zero\\newpage ", relay_core::buffer::Group::Single));
+    assert_eq!(previewed(&mut a, "the edited preview"), (3, vec![], None));
+    a.edit(|b| b.insert("\\wrong ", relay_core::buffer::Group::Single));
+    let (pages, problems, _) = previewed(&mut a, "the error");
+    assert_eq!((pages, problems), (3, vec!["Undefined command \\wrong".to_owned()]));
+    assert_eq!(std::fs::read_to_string(dir.join("part.tex")).unwrap(), "One\n");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing is left in the project");
+
+    // The preview returns after a restart, and its folder does not stay.
+    assert!(Path::new(&work).exists());
+    a.shutdown();
+    assert!(!Path::new(&work).exists());
+    drop(a);
+    let mut a = start(d.path());
+    until(&mut a, "the restored source", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
+    assert!(a.tab().unwrap().preview);
+    previewed(&mut a, "the restored preview");
+    let work = a.latex.folder(a.tab().unwrap().id).unwrap();
+    commands::run(&mut a, Cmd::TogglePreview);
+    until(&mut a, "the cleanup", |_| !Path::new(&work).exists());
+}
+
+#[test]
+fn remote_latex_previews_survive_a_lost_connection() {
+    if !has_tex() { return; }
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    std::fs::write(home.join("main.tex"), PAPER).unwrap();
+    std::fs::write(home.join("part.tex"), "One\n").unwrap();
+    a.join(&id);
+    until(&mut a, "the server", |a| shows(a, "main.tex"));
+    a.open(Location::new(id.clone(), home.join("main.tex").to_str().unwrap()));
+    until(&mut a, "the source", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
+    commands::run(&mut a, Cmd::TogglePreview);
+    assert_eq!(previewed(&mut a, "the remote preview"), (2, vec![], None));
+    let tab = a.tab().unwrap().id;
+    a.disconnect(&id);
+    until(&mut a, "the offline state", |a| shows(a, "Connect"));
+    for _ in 0..5 { frame(&mut a); }
+    a.edit(|b| b.insert("% note\n", relay_core::buffer::Group::Single));
+    a.join(&id);
+    until(&mut a, "the preview after reconnecting", |a| a.engine.state(&id).online() && a.latex.result(tab).is_some_and(|r| r.0 == 2 && r.2.is_none()));
+}
+
 impl App {
     /// Answers host key questions as a trusting user would.
     fn trust_all_hosts(&mut self) { self.on_ask = Some(Box::new(|e| if let Event::Ask { reply, .. } = e { let _ = reply.send(Some(vec![])); })); }

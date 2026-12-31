@@ -35,6 +35,8 @@ pub fn show(a: &mut App, ui: &mut Ui) {
     panes(a, ui, area, &t);
     let shown: Vec<u64> = a.panes.iter().flat_map(|p| &p.tabs).filter(|t| t.preview).map(|t| t.id).collect();
     a.previews.keep(&shown);
+    let engine = a.engine.clone();
+    a.latex.keep(&engine, &shown);
     crate::palette::show(a);
     crate::dialogs::show(a);
     crate::dialogs::toasts(a);

@@ -12,6 +12,7 @@ mod fonts;
 mod icons;
 mod instance;
 mod keys;
+mod latex;
 mod merge_view;
 mod palette;
 mod panes;

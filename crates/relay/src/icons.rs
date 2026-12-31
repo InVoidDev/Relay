@@ -3,7 +3,7 @@
 use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Icon { Server, Laptop, Sidebar, Terminal, ChevronRight, ChevronDown, Close, Plus, Preview, Dot, Lock, Folder }
+pub enum Icon { Server, Laptop, Sidebar, Terminal, ChevronRight, ChevronDown, ChevronUp, Close, Plus, Minus, Refresh, Width, Preview, Dot, Lock, Folder }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
     let s = r.width().min(r.height());
@@ -27,6 +27,16 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::Terminal => { boxed((2.0, 3.0), (14.0, 13.0), 1.5); line((4.6, 6.0), (6.8, 8.0)); line((6.8, 8.0), (4.6, 10.0)); line((8.2, 10.4), (11.2, 10.4)); }
         Icon::ChevronRight => { line((6.0, 4.0), (10.0, 8.0)); line((10.0, 8.0), (6.0, 12.0)); }
         Icon::ChevronDown => { line((4.0, 6.0), (8.0, 10.0)); line((8.0, 10.0), (12.0, 6.0)); }
+        Icon::ChevronUp => { line((4.0, 10.0), (8.0, 6.0)); line((8.0, 6.0), (12.0, 10.0)); }
+        Icon::Minus => line((3.5, 8.0), (12.5, 8.0)),
+        Icon::Width => { line((2.5, 3.5), (2.5, 12.5)); line((13.5, 3.5), (13.5, 12.5)); line((4.5, 8.0), (11.5, 8.0)); line((4.5, 8.0), (6.5, 6.0)); line((4.5, 8.0), (6.5, 10.0)); line((11.5, 8.0), (9.5, 6.0)); line((11.5, 8.0), (9.5, 10.0)); }
+        Icon::Refresh => {
+            let arc: Vec<Pos2> = (0..=20).map(|i| { let a = 0.6 + i as f32 / 20.0 * 5.0; at(8.0 + 5.0 * a.cos(), 8.0 + 5.0 * a.sin()) }).collect();
+            let tip = arc[20];
+            p.line(arc, st);
+            p.line_segment([tip, tip + vec2(0.3, 3.4) * u], st);
+            p.line_segment([tip, tip + vec2(-3.4, 0.4) * u], st);
+        }
         Icon::Close => { line((4.5, 4.5), (11.5, 11.5)); line((11.5, 4.5), (4.5, 11.5)); }
         Icon::Plus => { line((8.0, 3.5), (8.0, 12.5)); line((3.5, 8.0), (12.5, 8.0)); }
         Icon::Preview => { boxed((2.0, 3.0), (14.0, 13.0), 1.5); line((8.0, 3.0), (8.0, 13.0)); line((10.0, 6.2), (12.2, 6.2)); line((10.0, 8.6), (12.2, 8.6)); }
