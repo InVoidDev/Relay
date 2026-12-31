@@ -14,6 +14,7 @@ const PAGES: [&str; 8] = ["Appearance", "Editing", "Files", "Workspace & SSH", "
 
 impl App {
     pub fn show_settings(&mut self, keys: bool) {
+        self.reload_themes();
         self.dialogs.retain(|d| !matches!(d, Dialog::Settings(_)));
         self.dialogs.push(Dialog::Settings(Box::new(SettingsUi { page: if keys { 7 } else { 0 }, before: Some(self.settings.clone()), ..Default::default() })));
         self.blocking(crate::fonts::monospace_families, |a, f| if let Some(Dialog::Settings(s)) = a.dialogs.iter_mut().find(|d| matches!(d, Dialog::Settings(_))) { s.fonts = f; });
@@ -23,7 +24,6 @@ impl App {
 pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
     let t = a.theme.clone();
     heading(ui, "Settings");
-    let themes: Vec<String> = a.themes.iter().map(|t| t.name.clone()).collect();
     let mut s = a.settings.clone();
     let mut keep = true;
     columns(ui, 430.0, |ui| {
@@ -32,8 +32,7 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
         ui.vertical(|ui| {
             ui.set_min_width(550.0);
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match u.page {
-                0 => grid(ui, |ui| {
-                    row(ui, "Theme", |ui| { ComboBox::from_id_salt("theme").selected_text(&s.theme).show_ui(ui, |ui| for n in &themes { ui.selectable_value(&mut s.theme, n.clone(), n); }); });
+                0 => { themes(a, ui, &mut s); ui.add_space(10.0); grid(ui, |ui| {
                     row(ui, "Editor font", |ui| {
                         let cur = if s.font.is_empty() { "Built-in".to_owned() } else { s.font.clone() };
                         ComboBox::from_id_salt("font").selected_text(cur).width(220.0).show_ui(ui, |ui| { ui.selectable_value(&mut s.font, String::new(), "Built-in"); for f in &u.fonts { ui.selectable_value(&mut s.font, f.clone(), f); } });
@@ -43,7 +42,7 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
                     row(ui, "Interface scale", |ui| { ui.add(egui::Slider::new(&mut s.ui_scale, 0.7..=2.0).step_by(0.05).update_while_editing(false)); });
                     for (l, v) in [("Line numbers", &mut s.line_numbers), ("Minimap", &mut s.minimap), ("Highlight current line", &mut s.highlight_line), ("Show whitespace", &mut s.show_whitespace)] { row(ui, l, |ui| { ui.checkbox(v, ""); }); }
                     row(ui, "Custom themes", |ui| { ui.label(RichText::new(a.engine.dirs.config.join("themes").display().to_string()).color(t.muted)); });
-                }),
+                }) }
                 1 => grid(ui, |ui| {
                     row(ui, "Indentation width", |ui| { ui.add(DragValue::new(&mut s.tab_width).range(1..=16)); });
                     for (l, v) in [("Indent with tabs", &mut s.use_tabs), ("Detect indentation from file", &mut s.detect_indentation), ("Close brackets and quotes", &mut s.auto_pair), ("Suggest words while typing", &mut s.autocomplete)] { row(ui, l, |ui| { ui.checkbox(v, ""); }); }
@@ -122,6 +121,23 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
     // Written once, when nothing is being dragged or typed any more.
     if (!keep || !ui.ctx().egui_wants_keyboard_input()) && !ui.input(|i| i.pointer.any_down()) && u.before.as_ref() != Some(&a.settings) { a.save_settings(); u.before = Some(a.settings.clone()); }
     keep
+}
+
+/// Miniatures of all themes, three in a row; a click applies one.
+fn themes(a: &App, ui: &mut Ui, s: &mut Settings) {
+    let w = 166.0;
+    for row in a.themes.chunks(3) {
+        ui.horizontal(|ui| for x in row {
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 92.0), egui::Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, a.theme.name == x.name, &x.name));
+            let on = a.theme.name == x.name;
+            if on || resp.hovered() { ui.painter().rect_filled(r, 5.0, if on { a.theme.selected } else { a.theme.hover }); }
+            x.sample(ui.painter(), egui::Rect::from_min_size(r.min + egui::vec2(6.0, 6.0), egui::vec2(w - 12.0, 62.0)));
+            ui.painter().text(egui::pos2(r.center().x, r.max.y - 11.0), egui::Align2::CENTER_CENTER, &x.name, egui::FontId::proportional(12.0), if on { a.theme.text } else { a.theme.muted });
+            if on { ui.painter().rect_stroke(r, 5.0, egui::Stroke::new(1.0, a.theme.accent), egui::StrokeKind::Inside); }
+            if resp.clicked() { s.theme = x.name.clone(); }
+        });
+    }
 }
 
 fn auto(a: AutoSave) -> &'static str { match a { AutoSave::Off => "Never", AutoSave::Delay => "After a pause", AutoSave::FocusChange => "When focus changes" } }

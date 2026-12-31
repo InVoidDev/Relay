@@ -277,9 +277,9 @@ fn build_output(a: &mut App, ui: &mut Ui) {
     if let Some((l, n)) = go { a.open_at(l, Some(n.saturating_sub(1))); }
 }
 
-fn indexed(i: u8) -> Color32 {
+fn indexed(i: u8, t: &Theme) -> Color32 {
     match i {
-        0..16 => Color32::from_hex(["#2b333d", "#e06c75", "#8cc07c", "#e2b45f", "#7fb1e3", "#c296cf", "#7cc5c1", "#c5ced8", "#5b6878", "#ef8a91", "#a5d596", "#f0ca7e", "#9cc6f0", "#d5b0e0", "#98dbd7", "#eef2f6"][i as usize]).unwrap(),
+        0..16 => t.ansi(i),
         16..232 => { let n = i - 16; let c = |v: u8| if v == 0 { 0 } else { 55 + v * 40 }; Color32::from_rgb(c(n / 36), c(n / 6 % 6), c(n % 6)) }
         _ => Color32::from_gray(8 + (i - 232) * 10),
     }
@@ -288,17 +288,15 @@ fn indexed(i: u8) -> Color32 {
 fn color(c: Color, t: &Theme, bold: bool) -> Color32 {
     match c {
         Color::Spec(r) => Color32::from_rgb(r.r, r.g, r.b),
-        Color::Indexed(i) => indexed(i),
+        Color::Indexed(i) => indexed(i, t),
         Color::Named(n) => match n {
             NamedColor::Background => t.editor,
             NamedColor::Cursor => t.caret,
             n if (n as usize) < 16 => {
                 let i = n as u8;
-                let c = indexed(if bold && i < 8 { i + 8 } else { i });
-                // The palette is made for dark backgrounds.
-                if t.dark { c } else { c.gamma_multiply_u8(255).lerp_to_gamma(Color32::BLACK, 0.38) }
+                t.ansi(if bold && i < 8 { i + 8 } else { i })
             }
-            n if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&(n as usize)) => indexed((n as usize - NamedColor::DimBlack as usize) as u8).gamma_multiply(0.7),
+            n if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&(n as usize)) => t.ansi((n as usize - NamedColor::DimBlack as usize) as u8).gamma_multiply(0.7),
             _ => t.text,
         },
     }

@@ -111,6 +111,7 @@ commands! {
     ImportSshConfig "" "SSH: Import ~/.ssh/config",
     Settings "Mod+Comma" "Preferences: Settings…",
     KeyBindings "" "Preferences: Key Bindings…",
+    Theme "" "Preferences: Theme…",
     About "" "Help: About Relay",
 }
 

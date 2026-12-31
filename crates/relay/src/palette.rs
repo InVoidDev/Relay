@@ -14,7 +14,7 @@ impl Entry {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Mode { Files, Commands, Line, Symbols, List }
+pub enum Mode { Files, Commands, Line, Symbols, List, Themes }
 
 pub struct Palette {
     pub mode: Mode,
@@ -29,12 +29,18 @@ pub struct Palette {
     /// Query for which `shown` was computed.
     filtered: Option<String>,
     index_gen: usize,
+    /// Entry selected at first.
+    start: usize,
 }
 
 impl Palette {
     pub fn new(mode: Mode) -> Self {
-        let hint = match mode { Mode::Files => "Open file by name", Mode::Commands => "Run a command", Mode::Line => "Line number", Mode::Symbols => "Go to symbol", Mode::List => "" };
-        Self { mode, hint: hint.into(), query: String::new(), sel: 0, entries: vec![], files: vec![], labels: vec![], shown: vec![], built: false, filtered: None, index_gen: 0 }
+        let hint = match mode { Mode::Files => "Open file by name", Mode::Commands => "Run a command", Mode::Line => "Line number", Mode::Symbols => "Go to symbol", Mode::List => "", Mode::Themes => "Choose a theme; the arrow keys try them" };
+        Self { mode, hint: hint.into(), query: String::new(), sel: 0, entries: vec![], files: vec![], labels: vec![], shown: vec![], built: false, filtered: None, index_gen: 0, start: 0 }
+    }
+    /// Themes, shown while they are being selected.
+    pub fn themes(entries: Vec<Entry>, current: usize) -> Self {
+        Self { labels: entries.iter().map(|e| e.label.clone()).collect(), entries, built: true, start: current, ..Self::new(Mode::Themes) }
     }
     pub fn list(hint: &str, entries: Vec<Entry>) -> Self {
         Self { hint: hint.into(), labels: entries.iter().map(|e| e.label.clone()).collect(), entries, built: true, ..Self::new(Mode::List) }
@@ -85,7 +91,7 @@ fn build(a: &App, p: &mut Palette) {
             }).collect();
             p.labels = p.entries.iter().map(|e| e.label.clone()).collect();
         }
-        Mode::Line | Mode::List => {}
+        Mode::Line | Mode::List | Mode::Themes => {}
     }
     p.built = true;
     p.filtered = None;
@@ -122,17 +128,20 @@ pub fn show(a: &mut App) {
             if p.mode == Mode::Line { return; }
             if p.filtered.as_ref() != Some(&p.query) {
                 p.shown = search::fuzzy(&p.query, &p.labels, 200, p.mode == Mode::Files);
+                // The current theme stays selected until something is typed.
+                p.sel = if p.filtered.is_none() && p.query.is_empty() { p.start } else { 0 };
                 p.filtered = Some(p.query.clone());
-                p.sel = 0;
             }
             let n = p.shown.len();
             if down && n > 0 { p.sel = (p.sel + 1) % n; }
             if up && n > 0 { p.sel = (p.sel + n - 1) % n; }
-            let rh = if p.mode == Mode::Files { 36.0 } else { 23.0 };
+            let rh = match p.mode { Mode::Files => 36.0, Mode::Themes => 46.0, _ => 23.0 };
             let max = if p.mode == Mode::Files { 10 } else { 15 };
             if n == 0 { ui.label(egui::RichText::new(if p.mode == Mode::Files && a.ws.roots().next().is_none() { "Add a folder to the workspace first" } else { "No matches" }).color(t.muted)); }
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut sa = egui::ScrollArea::vertical().max_height(rh * max as f32).auto_shrink([false, true]);
+            let mut sa = egui::ScrollArea::vertical().max_height(rh * max as f32)
+                // Not the height of whatever list was open before.
+                .min_scrolled_height(rh * n.min(max) as f32).auto_shrink([false, true]);
             if down || up { sa = sa.vertical_scroll_offset((p.sel as f32 - max as f32 / 2.0).max(0.0) * rh); }
             sa.show_rows(ui, rh, n, |ui, rows| for i in rows {
                 let k = p.shown[i];
@@ -152,11 +161,13 @@ pub fn show(a: &mut App) {
                 } else {
                     pt.text(l.left_center(), Align2::LEFT_CENTER, &p.entries[k].label, FontId::proportional(13.0), t.text);
                     pt.text(l.right_center(), Align2::RIGHT_CENTER, &p.entries[k].detail, FontId::proportional(11.0), t.muted);
+                    if let Some(x) = a.themes.get(k).filter(|_| p.mode == Mode::Themes) { x.sample(&pt, Rect::from_min_max(egui::pos2(l.max.x - 74.0, l.min.y), l.max)); }
                 }
                 if resp.clicked() { pick = Some(i); }
             });
         })
     }).response;
+    if p.mode == Mode::Themes && let Some(x) = p.shown.get(p.sel).map(|k| p.labels[*k].clone()) && x != a.theme.name { a.show_theme(Some(&x)); ctx.request_repaint(); }
     if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !r.rect.contains(q))) { close = true; }
     if p.mode == Mode::Line {
         if let Ok(n) = p.query.trim().parse::<usize>() && enter { a.goto_line(n.saturating_sub(1)); }
@@ -168,5 +179,5 @@ pub fn show(a: &mut App) {
         }
         return;
     }
-    if close { crate::commands::focus_editor(a); } else if a.palette.is_none() { a.palette = Some(p); }
+    if close { if p.mode == Mode::Themes { a.show_theme(None); } crate::commands::focus_editor(a); } else if a.palette.is_none() { a.palette = Some(p); }
 }

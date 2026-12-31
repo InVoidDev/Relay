@@ -255,7 +255,7 @@ pub fn show(a: &mut App, ui: &mut egui::Ui, tab: u64, s: &mut SearchTab) {
                     Some(r) if r.path != h.location.path => format!("{}/{}", r.name(), relay_core::path::relative(&h.location.path, &r.path)),
                     _ => h.location.path.clone(),
                 };
-                let at = p.text(rect.left_center(), egui::Align2::LEFT_CENTER, path, font.clone(), t.syntax[9]);
+                let at = p.text(rect.left_center(), egui::Align2::LEFT_CENTER, path, font.clone(), t.style("function"));
                 p.text(at.right_center() + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, a.engine.title(&h.location.machine), font, t.accent);
             } else {
                 p.text(rect.left_center() + vec2(48.0, 0.0), egui::Align2::RIGHT_CENTER, h.line + 1, font.clone(), t.faint);

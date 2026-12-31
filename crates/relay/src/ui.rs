@@ -53,7 +53,7 @@ fn menu(a: &mut App, ui: &mut Ui) {
         ("Goto", &[Some(QuickOpen), Some(GotoSymbol), Some(GotoLine), None, Some(NextTab), Some(PrevTab), None, Some(MatchBracket), Some(NextChange), Some(PrevChange), Some(RevealInSidebar)]),
         ("Tools", &[Some(CommandPalette), None, Some(Build), Some(BuildSelect), Some(BuildCancel), Some(ToggleBuildOutput), None, Some(NewTerminal), None, Some(GitDiff), Some(GitStage), Some(GitUnstage), Some(GitCommit), Some(GitPull), Some(GitPush), Some(GitCheckout), Some(GitLog), Some(GitRevertFile)]),
         ("Project", &[Some(AddFolder), Some(ConnectServer), None, Some(NewWorkspace), Some(SwitchWorkspace), Some(RenameWorkspace), Some(DeleteWorkspace)]),
-        ("Preferences", &[Some(Settings), Some(KeyBindings), None, Some(Servers), Some(Vault), Some(LockVault), Some(ImportSshConfig)]),
+        ("Preferences", &[Some(Settings), Some(KeyBindings), Some(Theme), None, Some(Servers), Some(Vault), Some(LockVault), Some(ImportSshConfig)]),
         ("Help", &[Some(About)]),
     ];
     let mut go = None;

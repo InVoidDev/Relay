@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 mod common;
-use common::{Server, sshd};
+use common::Server;
 use relay_core::document::{Document, Outcome, Reconcile};
 use relay_core::engine::{Engine, Event, collect};
 use relay_core::machine::*;
@@ -11,7 +11,6 @@ use relay_core::ssh::*;
 use relay_core::vault::{Identity, Secret, generate_ed25519, parse_key};
 use relay_core::{search, sync, terminal, transfer};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

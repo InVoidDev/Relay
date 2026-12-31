@@ -116,7 +116,7 @@ fn unreadable_folders_and_failed_connections_explain_themselves() {
     let Some((mut s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
     let secret = std::fs::canonicalize(s.dir.join("home")).unwrap().join("secret");
     std::fs::create_dir(&secret).unwrap();
-    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
     a.join(&id);
     until(&mut a, "the home folder", |a| shows(a, "secret"));
     let l = Location::new(id.clone(), secret.to_str().unwrap());

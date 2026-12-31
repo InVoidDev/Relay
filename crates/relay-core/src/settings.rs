@@ -72,7 +72,7 @@ impl Default for Settings {
     fn default() -> Self {
         let sn = |s: &str, t: &str, b: &str| Snippet { trigger: t.into(), syntax: s.into(), body: b.into() };
         Self {
-            theme: "Relay Dark".into(), font: String::new(), font_size: 13.0, line_height: 1.45, ui_scale: 1.0,
+            theme: "Relay Mariana".into(), font: String::new(), font_size: 13.0, line_height: 1.45, ui_scale: 1.0,
             line_numbers: true, minimap: true, highlight_line: true, show_whitespace: false, auto_pair: true, autocomplete: true,
             tab_width: 4, use_tabs: false, detect_indentation: true, trim_on_save: false, final_newline: false,
             default_encoding: "UTF-8".into(), auto_save: AutoSave::Off, auto_save_delay_ms: 1500,

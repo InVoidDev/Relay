@@ -196,6 +196,12 @@ pub fn run(a: &mut App, c: Cmd) {
         }
         Settings => a.show_settings(false),
         KeyBindings => a.show_settings(true),
+        Theme => {
+            a.reload_themes();
+            let e = a.themes.iter().map(|t| { let n = t.name.clone(); Entry::new(&t.name, "", move |a: &mut App| { a.settings.theme = n; a.show_theme(None); a.save_settings(); }) }).collect();
+            let at = a.themes.iter().position(|t| t.name == a.theme.name).unwrap_or(0);
+            a.palette = Some(Palette::themes(e, at));
+        }
         About => a.dialogs.push(Dialog::About),
     }
 }

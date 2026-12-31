@@ -213,8 +213,7 @@ impl App {
     pub fn note(&mut self, s: impl Into<String>) { self.status = Some((s.into(), Instant::now())); }
 
     pub fn apply_settings(&mut self) {
-        self.theme = self.themes.iter().find(|t| t.name == self.settings.theme).unwrap_or(&self.themes[0]).clone();
-        self.theme.apply(&self.ctx);
+        self.show_theme(None);
         self.ctx.set_zoom_factor(self.settings.ui_scale.clamp(0.6, 3.0));
         self.engine.set_monitoring(if self.settings.monitoring { self.settings.monitor_interval_s.max(2) } else { 0 });
         let (k, errors) = Keymap::new(&self.settings.keys);
@@ -222,6 +221,13 @@ impl App {
         for e in errors { self.error(e); }
         crate::fonts::load(self);
     }
+    /// Shows a theme without choosing it, or the chosen one again.
+    pub fn show_theme(&mut self, name: Option<&str>) {
+        let name = name.unwrap_or(&self.settings.theme);
+        self.theme = self.themes.iter().find(|t| t.name == name).unwrap_or(&self.themes[0]).clone();
+        self.theme.apply(&self.ctx);
+    }
+    pub fn reload_themes(&mut self) { self.themes = Theme::all(&self.engine.dirs.config.join("themes")); }
     pub fn save_settings(&mut self) {
         if let Err(e) = persist::save_json(&self.engine.dirs.config.join("settings.json"), &self.settings) { self.error(format!("Cannot save settings: {e}")); }
     }
