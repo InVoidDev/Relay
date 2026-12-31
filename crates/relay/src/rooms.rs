@@ -139,6 +139,8 @@ impl App {
         let live = terms.into_iter().flatten().filter(|t| t.term.as_ref().is_some_and(|t| !t.exited())).count();
         let mut text = format!("Delete the workspace “{name}”? Its files are not touched, and unsaved text moves to the next workspace.");
         if live > 0 { text.push_str(&format!(" {live} running terminal{} will be ended.", if live == 1 { "" } else { "s" })); }
+        let build = if self.ws.id == id { self.build.as_ref() } else { self.rooms.get(&id).and_then(|r| r.build.as_ref()) };
+        if build.is_some_and(|b| b.running) { text.push_str(" The running build will be cancelled."); }
         self.confirm("Delete workspace?", text, "Delete", move |a| a.delete_workspace(&id));
     }
     pub fn delete_workspace(&mut self, id: &str) {

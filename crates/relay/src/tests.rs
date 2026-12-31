@@ -1115,3 +1115,19 @@ fn opening_the_palette_closes_menus() {
     for _ in 0..3 { frame(&mut a); }
     assert!(a.palette.is_some() && !painted(&mut a).iter().any(|t| t.contains("Save As…")));
 }
+
+#[test]
+fn deleting_a_workspace_names_what_will_end() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let first = a.ws.id.clone();
+    a.settings.terminal_shell = "/bin/cat".into();
+    crate::terminal_view::open(&mut a, MachineId::local(), Some("/".into()));
+    until(&mut a, "a terminal", |a| a.terms[0].term.is_some());
+    a.create_workspace("Other".into());
+    a.ask_delete(first.clone());
+    for _ in 0..3 { frame(&mut a); }
+    let text = painted(&mut a).join(" ");
+    assert!(text.contains("1 running terminal will be ended"), "{text}");
+    assert!(a.rooms.contains_key(&first), "nothing happens before the answer");
+}
