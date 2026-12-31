@@ -14,6 +14,7 @@ mod instance;
 mod keys;
 mod latex;
 mod merge_view;
+mod pages;
 mod palette;
 mod panes;
 mod preview;
