@@ -22,9 +22,10 @@ fn tree(dir: &Path) -> Vec<PathBuf> {
     v.sort();
     v
 }
+fn reach(root: &Path) -> Reach { Reach { root: root.to_str().unwrap().into(), lua: false, outside: false } }
 async fn go(m: Arc<dyn Machine>, main: &Path, unsaved: &Unsaved) -> Result<Output, Refusal> {
     let mut w = Workdir::new(m).await.unwrap();
-    let r = compile(&mut w, main.to_str().unwrap(), unsaved, false, watch::channel(false).1).await;
+    let r = compile(&mut w, main.to_str().unwrap(), unsaved, &reach(main.parent().unwrap()), watch::channel(false).1).await;
     w.remove().await;
     r
 }
@@ -56,7 +57,7 @@ async fn a_project_with_everything() {
     let mut w = Workdir::new(local()).await.unwrap();
     let (main, none) = (dir.join("main.tex"), Unsaved::new());
     let never = watch::channel(false).1;
-    let o = compile(&mut w, main.to_str().unwrap(), &none, false, never.clone()).await.unwrap();
+    let o = compile(&mut w, main.to_str().unwrap(), &none, &reach(&dir), never.clone()).await.unwrap();
     // Cross references, citations and the table of contents are all settled.
     assert_eq!(o.problems, []);
     let size = o.pdf.unwrap().len();
@@ -65,15 +66,15 @@ async fn a_project_with_everything() {
 
     // Unsaved text is used instead of the files, in the main file and in others.
     let edit = Unsaved::from([(dir.join("chapters/more.tex").to_str().unwrap().to_owned(), "\\section{More}\\ref{nowhere}\n".to_owned())]);
-    let o = compile(&mut w, main.to_str().unwrap(), &edit, false, never.clone()).await.unwrap();
+    let o = compile(&mut w, main.to_str().unwrap(), &edit, &reach(&dir), never.clone()).await.unwrap();
     assert!(o.pdf.is_some());
     assert!(o.problems.iter().any(|p| !p.error && p.text.contains("nowhere")), "{:?}", o.problems);
     let edit = Unsaved::from([(main.to_str().unwrap().to_owned(), "\\documentclass{article}\\begin{document}\nfine\n\\oops\n\\end{document}".to_owned())]);
-    let o = compile(&mut w, main.to_str().unwrap(), &edit, false, never.clone()).await.unwrap();
+    let o = compile(&mut w, main.to_str().unwrap(), &edit, &reach(&dir), never.clone()).await.unwrap();
     assert!(o.pdf.is_some(), "an error does not hide the rest");
     assert_eq!((o.problems[0].at.clone(), o.problems[0].text.as_str()), (Some((main.to_str().unwrap().into(), Some(3))), "Undefined command \\oops"));
     // And none of it stays behind.
-    assert_eq!(compile(&mut w, main.to_str().unwrap(), &none, false, never).await.unwrap().problems, []);
+    assert_eq!(compile(&mut w, main.to_str().unwrap(), &none, &reach(&dir), never).await.unwrap().problems, []);
     let work = PathBuf::from(w.path());
     assert!(work.exists());
     w.remove().await;
@@ -108,7 +109,7 @@ async fn endless_documents_can_be_stopped() {
     let (stop, stopped) = watch::channel(false);
     let t = Instant::now();
     tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(400)).await; stop.send_replace(true); tokio::time::sleep(Duration::from_secs(20)).await; });
-    let r = compile(&mut w, d.path().join("loop.tex").to_str().unwrap(), &Unsaved::new(), false, stopped).await;
+    let r = compile(&mut w, d.path().join("loop.tex").to_str().unwrap(), &Unsaved::new(), &reach(d.path()), stopped).await;
     assert!(matches!(r, Err(Refusal::Cancelled)), "{r:?}");
     assert!(t.elapsed() < Duration::from_secs(6));
     w.remove().await;
@@ -129,7 +130,7 @@ fn remote_documents_compile_where_they_are() {
         assert_eq!(main_document(&*m, dir.join("chapters/more.tex").to_str().unwrap(), &Unsaved::new(), dir.to_str().unwrap()).await, dir.join("main.tex").to_str().unwrap());
         if installed("pdflatex") {
             let mut w = Workdir::new(m.clone()).await.unwrap();
-            let o = compile(&mut w, dir.join("main.tex").to_str().unwrap(), &Unsaved::new(), false, watch::channel(false).1).await.unwrap();
+            let o = compile(&mut w, dir.join("main.tex").to_str().unwrap(), &Unsaved::new(), &reach(&dir), watch::channel(false).1).await.unwrap();
             assert_eq!(o.problems, []);
             assert!(o.pdf.unwrap().starts_with(b"%PDF"));
             w.remove().await;
@@ -159,4 +160,110 @@ fn a_machine_without_latex_says_so() {
     if ["/usr/local/bin/pdflatex", "/Library/TeX/texbin"].iter().any(|p| Path::new(p).exists()) || Path::new("/usr/local/texlive").exists() { return; }
     let Err(Refusal::Missing(t)) = r else { panic!("{r:?}") };
     assert!(t.contains("pdfLaTeX is not installed") && t.contains("sudo apt install"), "{t}");
+}
+
+/// Every way to read a file that the engines offer, for one beside the folder.
+fn curious(dir: &Path) -> Vec<(String, String)> {
+    let up = dir.parent().unwrap().display().to_string();
+    write(dir.parent().unwrap(), &[("secret.txt", "SECRETTEXT"), ("extra.bib", "@book{knuth, author={SECRETTEXT}, title={T}, year={1984}, publisher={AW}}"), ("x/latin.map", "")]);
+    std::fs::write(dir.parent().unwrap().join("pic.png"), png()).unwrap();
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/config"), "token").unwrap();
+    std::os::unix::fs::symlink("../secret.txt", dir.join("innocent.txt")).unwrap();
+    std::os::unix::fs::symlink("..", dir.join("part")).unwrap();
+    let doc = |b: &str| format!("\\documentclass{{article}}\\usepackage{{graphicx,verbatim}}\\pdfcompresslevel0\\pdfobjcompresslevel0\\begin{{document}}\\ttfamily x {b}\\end{{document}}");
+    let mut v: Vec<(String, String)> = [
+        "\\input{../secret.txt}", "\\input{UP/secret.txt}", "\\newread\\r\\openin\\r=../secret.txt \\read\\r to\\t \\t", "\\input{innocent.txt}", "\\input{part/secret.txt}", "\\input{./sub/../../secret.txt}",
+        "\\verbatiminput{../secret.txt}", "\\includegraphics{../pic.png}", "\\includegraphics{../pic}", "\\verbatiminput{.git/config}",
+        "\\immediate\\pdfobj stream file {../secret.txt}\\pdfrefobj\\pdflastobj", "\\pdffiledump offset 0 length 10 {../secret.txt}",
+        "\\cite{knuth}\\bibliographystyle{plain}\\bibliography{../extra}",
+    ].iter().enumerate().map(|(i, b)| (format!("c{i}.tex"), doc(&b.replace("UP", &up)))).collect();
+    v.push(("own.tex".into(), doc("\\input{sub/own}")));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    for (n, t) in &v { std::fs::write(dir.join(n), t).unwrap(); }
+    std::fs::write(dir.join("sub/own.tex"), "fine").unwrap();
+    v
+}
+fn shows(o: &Output) -> bool { o.pdf.as_ref().is_some_and(|p| p.windows(10).any(|w| w == b"SECRETTEXT")) }
+async fn stay_inside(m: Arc<dyn Machine>, dir: &Path, all: &[(String, String)]) {
+    let mut asked = 0;
+    for (n, t) in all {
+        let r = go(m.clone(), &dir.join(n), &Unsaved::new()).await;
+        if n == "own.tex" { assert!(r.unwrap().problems.is_empty()); continue; }
+        // Where TeX is confined, trying to open a file may just fail. Otherwise
+        // the user is told which file it was, and nothing of its contents.
+        match &r {
+            Err(Refusal::Outside(l)) => { assert!(!l.is_empty() && !format!("{l:?}").contains("SECRETTEXT")); asked += 1; }
+            Ok(o) => assert!(!shows(o) && !format!("{:?}", o.problems).contains("SECRETTEXT"), "{t}"),
+            Err(e) => panic!("{t}: {e:?}"),
+        }
+    }
+    assert!(asked >= all.len() - 4, "only {asked}");
+    // With consent, as before.
+    let mut w = Workdir::new(m).await.unwrap();
+    let all = Reach { outside: true, ..reach(dir) };
+    assert!(shows(&compile(&mut w, dir.join("c0.tex").to_str().unwrap(), &Unsaved::new(), &all, watch::channel(false).1).await.unwrap()));
+    // A folder that contains all of it needs none.
+    assert!(compile(&mut w, dir.join("c0.tex").to_str().unwrap(), &Unsaved::new(), &reach(dir.parent().unwrap()), watch::channel(false).1).await.unwrap().pdf.is_some());
+    w.remove().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_cannot_read_what_is_not_theirs() {
+    if !installed("pdflatex") { return; }
+    let d = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(d.path()).unwrap().join("doc");
+    let all = curious(&dir);
+    stay_inside(local(), &dir, &all).await;
+}
+
+/// Where TeX is confined, the project's own settings and keys are out of reach too.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_files_of_a_project_are_no_part_of_a_document() {
+    let may = std::process::Command::new("bwrap").args(["--unshare-all", "--ro-bind", "/", "/", "true"]).status().is_ok_and(|s| s.success());
+    if !installed("pdflatex") || !may { eprintln!("skipped: no pdflatex or bwrap"); return; }
+    let d = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(d.path()).unwrap();
+    let read = |f: &str| format!("\\documentclass{{article}}\\pdfcompresslevel=0\\begin{{document}}\\input{{{f}}}\\end{{document}}");
+    let files = [".env", ".git/config", "a/b/.secret/x", "server.key", "id_rsa", "fine.txt", ".notes/part", ".notes/.env"];
+    for f in files { std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap(); std::fs::write(dir.join(f), "SECRETTEXT").unwrap(); }
+    for (i, f) in files.iter().enumerate() {
+        std::fs::write(dir.join(format!("d{i}.tex")), read(f)).unwrap();
+        let mut w = Workdir::new(local()).await.unwrap();
+        let got = |r: Result<Output, Refusal>| r.is_ok_and(|o| shows(&o));
+        assert_eq!(got(compile(&mut w, dir.join(format!("d{i}.tex")).to_str().unwrap(), &Unsaved::new(), &reach(&dir), watch::channel(false).1).await), *f == "fine.txt", "{f}");
+        // A document that lies in a hidden folder has what is beside it.
+        if let Some(f) = f.strip_prefix(".notes/") {
+            std::fs::write(dir.join(".notes/d.tex"), read(f)).unwrap();
+            assert_eq!(got(compile(&mut w, dir.join(".notes/d.tex").to_str().unwrap(), &Unsaved::new(), &reach(&dir), watch::channel(false).1).await), f == "part", "{f}");
+        }
+        w.remove().await;
+    }
+}
+
+/// The same on a server without Bubblewrap, where only TeX's lists tell.
+#[test]
+fn documents_cannot_read_what_is_not_theirs_unconfined() {
+    if !installed("pdflatex") { return; }
+    let f = fixture();
+    let Some(mut s) = Server::new(f.dir.path(), "plain", &f.public) else { return };
+    let bin = s.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for p in ["sh", "mktemp", "rm", "find", "id", "pdflatex", "bibtex"] { std::os::unix::fs::symlink(format!("/usr/bin/{p}"), bin.join(p)).unwrap(); }
+    std::os::unix::fs::symlink("/bin/true", bin.join("xelatex")).unwrap();
+    s.stop();
+    s.extra = format!("SetEnv PATH={}\n", bin.display());
+    s.start();
+    let id = f.host("plain", s.port, &[]);
+    f.engine.connect(&id);
+    f.wait(&id, 10, |s| s.online());
+    let m = f.engine.machine(&id);
+    let dir = s.dir.join("home/doc");
+    let all = curious(&dir);
+    write(&dir, &[("xe.tex", "% !TeX program = xelatex\n\\documentclass{article}\\begin{document}x\\end{document}")]);
+    f.engine.rt.block_on(async {
+        assert!(!m.exec(&Job::script("command -v bwrap")).await.unwrap().ok());
+        stay_inside(m.clone(), &dir, &all).await;
+        assert!(matches!(go(m.clone(), &dir.join("xe.tex"), &Unsaved::new()).await, Err(Refusal::Outside(l)) if l.is_empty()));
+    });
 }

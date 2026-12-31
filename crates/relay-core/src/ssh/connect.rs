@@ -8,7 +8,7 @@ use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{MethodKind, MethodSet};
 use russh_sftp::client::SftpSession;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -54,13 +54,13 @@ impl client::Handler for Client {
             Verdict::Changed { location } => {
                 fail(SshError::HostKeyChanged { host: self.host.clone(), location, fingerprint })
             }
-            Verdict::Unknown { other_type } => {
+            Verdict::Unknown => {
                 self.prompting.store(true, Ordering::Relaxed);
                 let q = Question::HostKey {
                     host: if self.port == 22 { self.host.clone() } else { format!("{}:{}", self.host, self.port) },
                     algorithm: key.algorithm().to_string(),
                     fingerprint,
-                    other_type_known: other_type,
+                    weak: known_hosts::is_weak(key),
                 };
                 let answer = self.prompter.ask(&self.id, q).await;
                 self.prompting.store(false, Ordering::Relaxed);
@@ -81,6 +81,8 @@ pub struct Conn {
     pub(super) handle: Handle<Client>,
     pub(super) sftp: SftpSession,
     pub(super) home: String,
+    /// Bytes received over SFTP, less those of files that were read.
+    pub(super) seen: Arc<AtomicU64>,
     closed: watch::Receiver<()>,
     dead: watch::Sender<bool>,
     _jumps: Vec<Handle<Client>>,
@@ -129,6 +131,8 @@ pub async fn connect(
             prompting: prompting.clone(), failure: failure.clone(), _alive: alive,
         };
         let mut preferred = russh::Preferred::default();
+        // Without SHA-1, like OpenSSH since 8.8: such a signature could be forged.
+        preferred.key.to_mut().retain(|k| !matches!(k, russh::keys::Algorithm::Rsa { hash: None }));
         let recorded = known_hosts::known_algorithms(known, &p.host, p.port);
         if !recorded.is_empty() {
             let mut keys = preferred.key.to_vec();
@@ -160,7 +164,10 @@ pub async fn connect(
         let mut handle = match result {
             Ok(h) => h,
             // The handler knows precisely why it refused the server.
-            Err(e) => return Err(failure.lock().unwrap().take().unwrap_or(e)),
+            Err(e) => return Err(failure.lock().unwrap().take().unwrap_or(match e {
+                SshError::Protocol(m) if m.contains("No common") => SshError::NoCommon(target, m),
+                e => e,
+            })),
         };
         let how = authenticate(&mut handle, p, creds, prompter).await?;
         if let (Auth::Default, Some(how)) = (&p.auth, how) { learned.push((p.id.clone(), how)); }
@@ -174,15 +181,16 @@ pub async fn connect(
     let open = async {
         let ch = handle.channel_open_session().await?;
         ch.request_subsystem(true, "sftp").await?;
-        let sftp = SftpSession::new(ch.into_stream())
+        let seen = Arc::<AtomicU64>::default();
+        let sftp = SftpSession::new(super::machine::Metered { inner: ch.into_stream(), seen: seen.clone() })
             .await
             .map_err(|e| SshError::Protocol(format!("the server does not offer SFTP ({e})")))?;
         sftp.set_timeout(15);
         let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
-        Ok::<_, SshError>((sftp, home))
+        Ok::<_, SshError>((sftp, home, seen))
     };
-    let (sftp, home) = tokio::time::timeout(STEP_TIMEOUT, open).await.map_err(|_| SshError::Timeout)??;
-    Ok(Conn { handle, sftp, home, closed, dead: watch::channel(false).0, _jumps: jumps, learned })
+    let (sftp, home, seen) = tokio::time::timeout(STEP_TIMEOUT, open).await.map_err(|_| SshError::Timeout)??;
+    Ok(Conn { handle, sftp, home, seen, closed, dead: watch::channel(false).0, _jumps: jumps, learned })
 }
 
 fn same_type(a: &russh::keys::Algorithm, b: &russh::keys::Algorithm) -> bool {
@@ -395,6 +403,7 @@ impl Session<'_> {
 
     async fn interactive(&mut self, mut saved: Option<Secret>) -> Result<Step, SshError> {
         let mut r = self.h.authenticate_keyboard_interactive_start(self.user.clone(), None).await?;
+        let mut rounds = 0;
         loop {
             r = match r {
                 Kbi::Success => return Ok(Step::Done),
@@ -402,14 +411,17 @@ impl Session<'_> {
                     return Ok(Step::Next { remaining: remaining_methods, partial: partial_success });
                 }
                 Kbi::InfoRequest { name, instructions, prompts } => {
+                    rounds += 1;
+                    if rounds > 20 || prompts.len() > 10 { return Err(SshError::Auth("the server asks too many questions".into())); }
                     let answers = if prompts.is_empty() {
                         Vec::new()
                     } else if prompts.len() == 1 && !prompts[0].echo && saved.is_some() {
                         vec![saved.take().unwrap()]
                     } else {
-                        let title = if name.is_empty() { format!("{}@{}", self.user, self.p.title()) } else { name };
-                        let prompts = prompts.into_iter().map(|p| (p.prompt, p.echo)).collect();
-                        self.ask(Question::Secrets { title, detail: instructions, prompts }).await?
+                        // All of this is text of the server's choice. It must not pass for Relay's own.
+                        let says = [name, instructions].iter().map(|s| plain(s, 600)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+                        let prompts = prompts.into_iter().map(|p| (quoted(&p.prompt, 120), p.echo)).collect();
+                        self.ask(Question::Server { user: self.user.clone(), says, prompts }).await?
                     };
                     self.h.authenticate_keyboard_interactive_respond(answers.iter().map(|a| a.expose().to_owned()).collect()).await?
                 }

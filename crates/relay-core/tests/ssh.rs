@@ -30,9 +30,9 @@ fn files_commands_and_terminals() {
         m.create_new(&p("run.sh"), b"one", Some(0o755)).await.unwrap();
         assert_eq!(m.create_new(&p("run.sh"), b"x", None).await, Err(FsError::Exists));
         let l = sync::load(&*m, &p("run.sh"), 100).await.unwrap();
-        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash), b"two").await.unwrap(), sync::Saved::Ok(_)));
+        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash, l.base.stat.size), b"two").await.unwrap(), sync::Saved::Ok(_)));
         assert_eq!(m.stat(&p("run.sh")).await.unwrap().mode, Some(0o755));
-        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash), b"three").await.unwrap(), sync::Saved::Conflict(_)));
+        assert!(matches!(sync::save(&*m, &p("run.sh"), sync::Expect::Version(l.base.hash, l.base.stat.size), b"three").await.unwrap(), sync::Saved::Conflict(_)));
         assert_eq!(m.list(&d).await.unwrap().len(), 1, "temporary files remain");
         assert_eq!(m.stat(&p("nope")).await, Err(FsError::NotFound));
         m.mkdir(&p("dir")).await.unwrap();
@@ -45,7 +45,7 @@ fn files_commands_and_terminals() {
         m.remove_tree(&p("ln")).await.unwrap();
         assert_eq!(m.list(&p("dir")).await.unwrap().len(), 1);
 
-        let o = m.exec("echo out; echo \"it's \\\\ err\" >&2; exit 7").await.unwrap();
+        let o = m.exec(&Job::script("echo out; echo \"it's \\\\ err\" >&2; exit 7")).await.unwrap();
         assert_eq!((o.code, o.text().as_str(), o.err_text().as_str()), (Some(7), "out\n", "it's \\ err"));
 
         assert_eq!(search::list_files(&*m, &d, &[], 10).await.unwrap(), [p("dir/é 'q'.sh")]);
@@ -61,7 +61,7 @@ fn files_commands_and_terminals() {
         let marker = p("alive");
         let script = format!("echo go; (sleep 3; touch {marker}) & sleep 30; wait");
         let (m2, t) = (m.clone(), Instant::now());
-        let j = tokio::spawn(async move { m2.spawn(&script, tx, stopped).await });
+        let j = tokio::spawn(async move { m2.spawn(&Job::script(script), tx, stopped).await });
         tokio::time::sleep(Duration::from_millis(400)).await;
         stop.send(true).unwrap();
         let (_, out) = collect(rx).await;
@@ -94,7 +94,7 @@ fn files_commands_and_terminals() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let s = t.screen();
-        m.exec(&format!("tmux kill-session -t '={name}'")).await.unwrap();
+        m.exec(&Job::program("tmux", ["kill-session", "-t", &format!("={name}")])).await.unwrap();
         assert!(seen, "{s}");
     });
 }
@@ -116,7 +116,7 @@ fn transfers_between_two_servers_and_local() {
     f.engine.rt.block_on(async {
         for (n, (x, y)) in [(l.clone(), a.clone()), (a.clone(), b.clone()), (b.clone(), l), (a.clone(), a)].into_iter().enumerate() {
             let p = transfer::Progress::default();
-            transfer::copy(x, &format!("{d}/src"), y, &format!("{d}/o{n}"), &p).await.unwrap();
+            transfer::copy(x, &format!("{d}/src"), y, &format!("{d}/o{n}"), transfer::Links::Refuse, &p).await.unwrap();
             assert_eq!(p.fraction(), 1.0);
             assert_eq!(std::fs::read(format!("{d}/o{n}/sub/big")).unwrap(), big);
             assert_eq!(std::fs::read(format!("{d}/o{n}/empty")).unwrap(), b"");
@@ -212,7 +212,8 @@ fn ten_simultaneous_connections() {
     ids.iter().for_each(|i| drop(f.wait(i, 20, ConnState::online)));
     f.engine.rt.block_on(async {
         let ms: Vec<_> = ids.iter().map(|i| f.engine.machine(i)).collect();
-        let r = futures::future::join_all(ms.iter().map(|m| m.exec("echo hi"))).await;
+        let job = Job::script("echo hi");
+        let r = futures::future::join_all(ms.iter().map(|m| m.exec(&job))).await;
         assert!(r.iter().all(|r| r.as_ref().unwrap().text() == "hi\n"));
     });
 }
@@ -227,16 +228,17 @@ fn passphrase_protected_key_files_prompt() {
     std::fs::write(&kf, key.expose()).unwrap();
     let Some(s) = Server::new(dir.path(), "a", &public) else { return };
     let titles = Arc::new(Mutex::new(vec![]));
-    let t = titles.clone();
+    let asked = titles.clone();
     let engine = Engine::new(Dirs::at(&dir.path().join("r")), Arc::new(move |e| {
         let Event::Ask { question, reply, .. } = e else { return };
         let a = match question {
             Question::HostKey { .. } => vec![],
             Question::Secrets { detail, .. } => {
-                let mut t = t.lock().unwrap();
+                let mut t = asked.lock().unwrap();
                 t.push(detail);
                 vec![Secret::new(if t.len() == 1 { "wrong" } else { "pw" })]
             }
+            Question::Server { .. } => return,
         };
         let _ = reply.send(Some(a));
     })).unwrap();

@@ -8,9 +8,12 @@ use russh::ChannelMsg;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::Metadata;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 pub struct SshMachine {
@@ -29,6 +32,38 @@ fn attrs(mode: Option<u32>) -> FileAttributes {
     a.permissions = mode.map(|m| m & 0o7777);
     a
 }
+
+/// Counts what arrives over SFTP. The library collects listings before it hands
+/// them over, so this is the only place where an endless one can be noticed.
+pub(super) struct Metered<S> { pub inner: S, pub seen: Arc<AtomicU64> }
+
+impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.seen.fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        r
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> { Pin::new(&mut self.inner).poll_write(cx, b) }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> { Pin::new(&mut self.inner).poll_flush(cx) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> { Pin::new(&mut self.inner).poll_shutdown(cx) }
+}
+
+/// A file being read, whose bytes were asked for and so do not count as a listing.
+struct Asked { file: russh_sftp::client::fs::File, seen: Arc<AtomicU64> }
+impl AsyncRead for Asked {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.file).poll_read(cx, buf);
+        self.seen.fetch_sub((buf.filled().len() - before) as u64, Ordering::Relaxed);
+        r
+    }
+}
+
+/// The most a listing may take, in bytes: more than half a million files.
+const MAX_LISTING: u64 = 96 << 20;
 
 impl SshMachine {
     pub fn new(id: MachineId) -> Self {
@@ -59,7 +94,8 @@ impl SshMachine {
                 StatusCode::NoSuchFile => FsError::NotFound,
                 StatusCode::PermissionDenied => FsError::PermissionDenied,
                 StatusCode::NoConnection | StatusCode::ConnectionLost => FsError::Disconnected,
-                _ => FsError::Other(s.error_message),
+                // The server's own words, which may say anything.
+                _ => FsError::Other(super::quoted(&s.error_message, 200)),
             },
             // A server that stops answering is as good as gone. Dropping the
             // connection lets the supervisor establish a working one.
@@ -74,6 +110,29 @@ impl SshMachine {
             }
             e => FsError::other(e),
         }
+    }
+
+    /// The entries of a folder, without names that would lead out of it.
+    async fn entries(&self, c: &Conn, path: &str) -> FsResult<Vec<russh_sftp::client::fs::DirEntry>> {
+        let start = c.seen.load(Ordering::Relaxed);
+        let watch = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Signed, as files being read may be counted down first.
+                if c.seen.load(Ordering::Relaxed).wrapping_sub(start) as i64 > MAX_LISTING as i64 { return; }
+            }
+        };
+        let dir = tokio::select! {
+            r = self.op(c, c.sftp.read_dir(path)) => r?,
+            // Only without this connection does the library stop collecting.
+            _ = watch => { c.abandon(); return Err(FsError::Other("the server lists more files than Relay can show".into())); }
+        };
+        Ok(dir.filter(|e| {
+            let n = e.file_name();
+            let ok = crate::path::is_component(&n);
+            if !ok && n != "." && n != ".." { log::warn!("{}: ignored a file name that is a path", self.id); }
+            ok
+        }).collect())
     }
 
     async fn write_to(&self, c: &Conn, path: &str, flags: OpenFlags, mode: Option<u32>, data: &[u8]) -> FsResult<()> {
@@ -149,9 +208,7 @@ impl Machine for SshMachine {
 
     async fn list(&self, path: &str) -> FsResult<Vec<Entry>> {
         let c = self.conn()?;
-        let dir = self.op(&c, c.sftp.read_dir(path)).await?;
-        let mut out: Vec<Entry> = dir
-            .filter(|e| e.file_name() != "." && e.file_name() != "..")
+        let mut out: Vec<Entry> = self.entries(&c, path).await?.into_iter()
             .map(|e| {
                 let m = e.metadata();
                 Entry { name: e.file_name(), kind: to_stat(&m).kind, symlink: m.is_symlink(), size: m.size.unwrap_or(0) }
@@ -170,9 +227,14 @@ impl Machine for SshMachine {
         Ok(out)
     }
 
-    async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+    async fn read(&self, path: &str, limit: u64) -> FsResult<Vec<u8>> {
         let c = self.conn()?;
-        self.op(&c, c.sftp.read(path)).await
+        self.op(&c, async {
+            let mut f = Asked { file: c.sftp.open(path).await?, seen: c.seen.clone() }.take(limit.saturating_add(1));
+            let mut v = Vec::new();
+            f.read_to_end(&mut v).await?;
+            Ok(v)
+        }).await.and_then(|v| if v.len() as u64 > limit { Err(FsError::TooLarge(v.len() as u64)) } else { Ok(v) })
     }
 
     async fn canonicalize(&self, path: &str) -> FsResult<String> {
@@ -233,10 +295,8 @@ impl Machine for SshMachine {
         while next < dirs.len() {
             let dir = dirs[next].clone();
             next += 1;
-            for e in self.op(&c, c.sftp.read_dir(dir.as_str())).await? {
-                let name = e.file_name();
-                if name == "." || name == ".." { continue; }
-                let p = crate::path::join(&dir, &name);
+            for e in self.entries(&c, &dir).await? {
+                let p = crate::path::join(&dir, &e.file_name());
                 if e.metadata().is_dir() { dirs.push(p) } else { self.op(&c, c.sftp.remove_file(p)).await? }
             }
         }
@@ -248,7 +308,7 @@ impl Machine for SshMachine {
 
     async fn open_read(&self, path: &str) -> FsResult<Reader> {
         let c = self.conn()?;
-        Ok(Box::new(self.op(&c, c.sftp.open(path)).await?))
+        Ok(Box::new(Asked { file: self.op(&c, c.sftp.open(path)).await?, seen: c.seen.clone() }))
     }
 
     async fn open_write_new(&self, path: &str, mode: Option<u32>) -> FsResult<Writer> {
@@ -260,14 +320,18 @@ impl Machine for SshMachine {
         Ok(Box::new(self.op(&c, c.sftp.open_with_flags_and_attributes(path, flags, attrs(mode))).await?))
     }
 
-    async fn exec(&self, script: &str) -> FsResult<ExecOutput> {
+    async fn exec(&self, job: &Job) -> FsResult<ExecOutput> {
         let c = self.conn()?;
         let run = async {
             let mut ch = c.handle.channel_open_session().await.map_err(FsError::other)?;
-            ch.exec(true, format!("exec sh -c {}", sh_quote(script))).await.map_err(FsError::other)?;
+            ch.exec(true, format!("exec sh -c {}", sh_quote(&job.to_sh()))).await.map_err(FsError::other)?;
             let _ = ch.eof().await;
             let mut out = ExecOutput::default();
             while let Some(m) = ch.wait().await {
+                if out.stdout.len().max(out.stderr.len()) > job.limit {
+                    let _ = ch.close().await;
+                    return Err(FsError::Other(format!("a command wrote more than {} MB and was stopped", job.limit >> 20)));
+                }
                 match m {
                     ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
                     ChannelMsg::ExtendedData { data, .. } => out.stderr.extend_from_slice(&data),
@@ -278,16 +342,20 @@ impl Machine for SshMachine {
             }
             Ok(out)
         };
-        tokio::select! { r = run => r, _ = c.wait_closed() => Err(FsError::Disconnected) }
+        tokio::select! {
+            r = run => r,
+            _ = c.wait_closed() => Err(FsError::Disconnected),
+            _ = tokio::time::sleep(job.time) => Err(FsError::Other(format!("a command did not finish within {} s", job.time.as_secs()))),
+        }
     }
 
-    async fn spawn(&self, script: &str, out: mpsc::Sender<ProcEvent>, mut cancel: watch::Receiver<bool>) -> FsResult<()> {
+    async fn spawn(&self, job: &Job, out: mpsc::Sender<ProcEvent>, mut cancel: watch::Receiver<bool>) -> FsResult<()> {
         let c = self.conn()?;
         // SSH has no portable way to signal a process group, so the script
         // reports how to reach it: "<group or -> <pid>" on its first line.
         let inner = format!(
             "exec 2>&1; g=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' '); \
-             if [ \"$g\" != \"$$\" ] && [ \"$g\" != \"$PPID\" ]; then g=-; fi; echo \"$g $$\"; {script}"
+             if [ \"$g\" != \"$$\" ] && [ \"$g\" != \"$PPID\" ]; then g=-; fi; echo \"$g $$\"; {}", job.to_sh()
         );
         let cmd = format!(
             "if command -v setsid >/dev/null 2>&1; then exec setsid -w sh -c {q} 2>/dev/null; else exec sh -c {q}; fi",
@@ -308,7 +376,7 @@ impl Machine for SshMachine {
                     if t.is_empty() { let _ = ch.close().await; continue; }
                     // Politely first; forcefully if it is still there.
                     let kill = format!("kill -TERM {t} 2>/dev/null; for i in 1 2 3 4; do kill -0 {t} 2>/dev/null || exit 0; sleep 0.5 2>/dev/null || sleep 1; done; kill -KILL {t} 2>/dev/null");
-                    let _ = tokio::time::timeout(Duration::from_secs(10), self.exec(&kill)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(10), self.exec(&Job::script(kill))).await;
                     continue;
                 }
             };
@@ -320,7 +388,10 @@ impl Machine for SshMachine {
                     let mut data = data.to_vec();
                     if target.is_none() {
                         header.extend_from_slice(&data);
-                        let Some(i) = header.iter().position(|b| *b == b'\n') else { continue };
+                        let Some(i) = header.iter().position(|b| *b == b'\n') else {
+                            if header.len() > 4096 { return Err(FsError::Other("the server did not run the command as asked".into())); }
+                            continue;
+                        };
                         let line = String::from_utf8_lossy(&header[..i]).into_owned();
                         let mut w = line.split_whitespace();
                         let numeric = |s: Option<&str>| s.filter(|s| s.parse::<u32>().is_ok_and(|n| n > 1)).map(str::to_owned);

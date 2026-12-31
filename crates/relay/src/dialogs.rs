@@ -15,6 +15,8 @@ pub type Button = (String, Box<dyn FnOnce(&mut App) + Send>);
 
 pub enum Dialog {
     Confirm { title: String, text: String, buttons: Vec<Button> },
+    /// The same for what must not be agreed to by accident: Enter does nothing.
+    Consent { title: String, text: String, buttons: Vec<Button> },
     Input { title: String, label: String, value: String, ok: Option<Box<dyn FnOnce(&mut App, String) + Send>>, fresh: bool },
     Ask { host: String, question: Question, answers: Vec<String>, reply: Option<oneshot::Sender<Option<Vec<Secret>>>>, fresh: bool },
     /// A message or question of a previewed page; `value` is there for `prompt`.
@@ -67,13 +69,16 @@ impl Browse {
 
 impl Dialog {
     pub fn ask(host: String, question: Question, reply: oneshot::Sender<Option<Vec<Secret>>>) -> Self {
-        let n = if let Question::Secrets { prompts, .. } = &question { prompts.len() } else { 0 };
+        let n = if let Question::Secrets { prompts, .. } | Question::Server { prompts, .. } = &question { prompts.len() } else { 0 };
         Self::Ask { host, question, answers: vec![String::new(); n], reply: Some(reply), fresh: true }
     }
     pub fn is_modal(&self) -> bool { true }
 }
 
 impl App {
+    pub fn consent(&mut self, title: impl Into<String>, text: impl Into<String>, ok: &str, f: impl FnOnce(&mut App) + Send + 'static) {
+        self.dialogs.push(Dialog::Consent { title: title.into(), text: text.into(), buttons: vec![(ok.into(), Box::new(f))] });
+    }
     pub fn confirm(&mut self, title: &str, text: impl Into<String>, ok: &str, f: impl FnOnce(&mut App) + Send + 'static) {
         self.dialogs.push(Dialog::Confirm { title: title.into(), text: text.into(), buttons: vec![(ok.into(), Box::new(f))] });
     }
@@ -163,11 +168,11 @@ fn buttons_with(ui: &mut egui::Ui, labels: &[&str], suggest: bool) -> Option<usi
 
 fn body(a: &mut App, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     let t = a.theme.clone();
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let enter = ui.input(|i| i.key_pressed(Key::Enter)) && !matches!(d, Dialog::Consent { .. });
     match d {
-        Dialog::Confirm { title, text, buttons: b } => {
+        Dialog::Confirm { title, text, buttons: b } | Dialog::Consent { title, text, buttons: b } => {
             heading(ui, title);
-            ui.label(text.as_str());
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| ui.label(text.as_str()));
             let mut l = vec!["Cancel"];
             l.extend(b.iter().rev().map(|b| b.0.as_str()));
             match buttons(ui, &l).or(enter.then_some(l.len() - 1)) {
@@ -200,12 +205,12 @@ fn body(a: &mut App, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
         Dialog::Ask { host, question, answers, reply, fresh } => {
             let server = a.engine.title(&MachineId(host.clone()));
             let (labels, ok) = match question {
-                Question::HostKey { host, algorithm, fingerprint, other_type_known } => {
+                Question::HostKey { host, algorithm, fingerprint, weak } => {
                     heading(ui, &format!("Verify the identity of {server}"));
                     ui.label(format!("Relay has not connected to {host} before. Compare this fingerprint with one you obtained from the server's administrator or console:"));
                     ui.add_space(6.0);
                     ui.label(RichText::new(format!("{algorithm}\n{fingerprint}")).monospace().color(t.caret));
-                    if *other_type_known { ui.add_space(4.0); ui.label(RichText::new("This host is known with a different type of key. Be careful: this can be a sign of interception.").color(t.deleted)); }
+                    if *weak { ui.add_space(4.0); ui.label(RichText::new("This key is short, and could be forged with enough effort. The server should get a new one.").color(t.deleted)); }
                     // Deliberately not triggered by Enter.
                     (["Cancel", "Trust and Connect"], false)
                 }
@@ -217,6 +222,25 @@ fn body(a: &mut App, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
                         if i == 0 && std::mem::take(fresh) { e.request_focus(); }
                     }
                     (["Cancel", "Connect"], enter)
+                }
+                // Everything the server says is set apart, so that it cannot pass for Relay.
+                Question::Server { user, says, prompts } => {
+                    heading(ui, &format!("Sign in to {server}"));
+                    ui.label(RichText::new(format!("The server asks {user}:")).color(t.muted));
+                    egui::Frame::new().fill(t.editor).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(4.0).inner_margin(10.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            if !says.is_empty() { ui.label(says.as_str()); }
+                            for (i, (p, echo)) in prompts.iter().enumerate() {
+                                ui.add_space(4.0);
+                                ui.label(p.as_str());
+                                let e = ui.add(TextEdit::singleline(&mut answers[i]).password(!*echo).desired_width(f32::INFINITY));
+                                if i == 0 && std::mem::take(fresh) { e.request_focus(); }
+                            }
+                        });
+                    });
+                    ui.label(RichText::new("Your answers are sent to this server. Never enter the master password of your vault here.").size(11.5).color(t.muted));
+                    (["Cancel", "Send"], enter)
                 }
             };
             match buttons_with(ui, &labels, !matches!(question, Question::HostKey { .. })).or(ok.then_some(1)) {
@@ -354,7 +378,7 @@ fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
                 (Purpose::File, [s]) if is_dir(s) => { b.dir = path::join(&b.dir, s); refresh = true; }
                 // Folders in a selection of files are left out.
                 (Purpose::File, s) => chosen = s.iter().filter(|s| !is_dir(s)).map(|s| path::join(&b.dir, s)).collect(),
-                (Purpose::Save(n), _) if path::is_valid_name(n.trim()) => chosen = vec![path::join(&b.dir, n.trim())],
+                (Purpose::Save(n), _) if path::is_valid_name(n.trim(), b.machine.is_windows()) => chosen = vec![path::join(&b.dir, n.trim())],
                 _ => {}
             }
         }

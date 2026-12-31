@@ -71,7 +71,7 @@ pub fn store(a: &mut App, mut h: HostProfile, password: Option<Secret>, keep: bo
 }
 
 #[derive(Default)]
-pub struct VaultUi { edit: Option<Identity>, key: String, password: String, passphrase: String, new_master: String, error: String }
+pub struct VaultUi { edit: Option<Identity>, key: String, password: String, passphrase: String, master: String, new_master: String, error: String }
 
 impl App {
     pub fn show_servers(&mut self, h: Option<HostProfile>) {
@@ -291,12 +291,21 @@ pub fn show_vault(a: &mut App, ui: &mut Ui, s: &mut VaultUi) -> bool {
                 ui.add_space(16.0);
                 ui.label("Change master password");
                 ui.horizontal(|ui| {
-                    ui.add(TextEdit::singleline(&mut s.new_master).password(true).hint_text("New master password").desired_width(240.0));
-                    if ui.add_enabled(s.new_master.chars().count() >= 8, Button::new("Change")).clicked() {
-                        let (v, p) = (a.engine.vault.clone(), Secret::new(std::mem::take(&mut s.new_master)));
-                        a.blocking(move || v.lock().unwrap().change_password(p.expose()).map_err(|e| e.to_string()), |a, r| match r { Ok(()) => a.info("Master password changed"), Err(e) => a.error(e) });
+                    ui.add(TextEdit::singleline(&mut s.master).password(true).hint_text("Current password").desired_width(170.0));
+                    ui.add(TextEdit::singleline(&mut s.new_master).password(true).hint_text("New password").desired_width(170.0));
+                    if ui.add_enabled(!s.master.is_empty() && s.new_master.chars().count() >= 8, Button::new("Change")).clicked() {
+                        let (v, old, new, keep) = (a.engine.vault.clone(), Secret::new(std::mem::take(&mut s.master)), Secret::new(std::mem::take(&mut s.new_master)), a.settings.vault_keychain);
+                        a.blocking(move || {
+                            let mut v = v.lock().unwrap();
+                            v.change_password(old.expose(), new.expose()).map_err(|e| e.to_string())?;
+                            // The entry in the keychain opens the vault no longer.
+                            let r = if keep { v.remember() } else { v.forget() };
+                            if keep && let Err(e) = r { return Ok(Some(format!("The system keychain could not be updated, so Relay will ask for the new password: {e}"))); }
+                            Ok(None)
+                        }, |a, r: Result<_, String>| match r { Ok(w) => { a.info("Master password changed"); if let Some(w) = w { a.error(w); } } Err(e) => a.error(e) });
                     }
                 });
+                ui.label(RichText::new("Backups of the vault made before can still be opened with the old password.").size(11.5).color(t.muted));
                 return;
             };
             Grid::new("identity").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
@@ -320,7 +329,7 @@ pub fn show_vault(a: &mut App, ui: &mut Ui, s: &mut VaultUi) -> bool {
                             let at = relay_core::Location::local(relay_core::path::from_native(&home));
                             a.dialogs.push(Dialog::Browse(Browse::new(Purpose::File, Some(at), Box::new(|a, l| {
                                 let m = a.engine.machine(&l.machine);
-                                a.task(async move { { if m.stat(&l.path).await?.size > 1 << 20 { return Err(relay_core::FsError::TooLarge(1 << 20)); } m.read(&l.path).await } }, |a, r| {
+                                a.task(async move { { if m.stat(&l.path).await?.size > 1 << 20 { return Err(relay_core::FsError::TooLarge(1 << 20)); } m.read(&l.path, 1 << 20).await } }, |a, r| {
                                     let Some(Dialog::VaultManager(v)) = a.dialogs.iter_mut().find(|d| matches!(d, Dialog::VaultManager(_))) else { return };
                                     match r.map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| "That is not a private key.".into())) { Ok(k) => v.key = k, Err(e) => v.error = e }
                                 });

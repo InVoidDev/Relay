@@ -28,6 +28,9 @@ pub struct TermTab {
     tmux: Option<String>,
     dir: Option<String>,
     scroll: f32,
+    /// Text a program wants to put on the clipboard, and whether it may.
+    clip: Option<String>,
+    clip_ok: bool,
 }
 
 pub struct Build {
@@ -60,7 +63,7 @@ pub fn open(a: &mut App, machine: MachineId, dir: Option<String>) {
     let tmux = a.engine.host(&machine.0).filter(|h| h.tmux).and_then(|_| {
         (1..).map(|i| format!("relay-{i}")).find(|s| !a.all_terms().any(|t| t.machine == machine && t.tmux.as_ref() == Some(s)))
     });
-    a.terms.push(TermTab { id, machine, name, term: None, error: None, focus: true, tmux, dir, scroll: 0.0 });
+    a.terms.push(TermTab { id, machine, name, term: None, error: None, focus: true, tmux, dir, scroll: 0.0, clip: None, clip_ok: false });
     a.term_active = a.terms.len() - 1;
     crate::commands::unfocus_editor(a);
     start_shell(a, id);
@@ -70,7 +73,7 @@ pub fn open(a: &mut App, machine: MachineId, dir: Option<String>) {
 pub fn end_session(a: &App, t: &TermTab) {
     let Some(s) = t.tmux.clone().filter(|_| t.term.as_ref().is_some_and(|t| !t.exited())) else { return };
     let m = a.engine.machine(&t.machine);
-    a.task(async move { m.exec(&format!("tmux kill-session -t '={s}'")).await }, |_, r| if let Err(e) = r { log::warn!("ending tmux session: {e}"); });
+    a.task(async move { m.exec(&relay_core::machine::Job::program("tmux", ["kill-session".into(), "-t".into(), format!("={s}")])).await }, |_, r| if let Err(e) = r { log::warn!("ending tmux session: {e}"); });
 }
 
 /// Attaches again to the tmux sessions that a dropped connection left running.
@@ -135,7 +138,7 @@ fn start(a: &mut App, l: Location, p: Plan) {
     a.ws.layout.terminal = true;
     a.term_active = usize::MAX;
     let m = a.engine.machine(&l.machine);
-    a.task(async move { m.spawn(&p.script, tx, cancelled).await }, move |a, r| if let Some(b) = a.all_builds_mut().find(|b| b.run == run) {
+    a.task(async move { m.spawn(&p.job, tx, cancelled).await }, move |a, r| if let Some(b) = a.all_builds_mut().find(|b| b.run == run) {
         if let Err(e) = r { b.output.push_str(&format!("\n[could not finish: {e}]\n")); }
         b.running = false;
     });
@@ -255,7 +258,44 @@ pub fn panel(a: &mut App, ui: &mut Ui) {
     });
     if focus { resp.request_focus(); }
     a.term_focus = ui.memory(|m| m.has_focus(resp.id)) && !modal;
-    terminal(ui, &t, area.shrink2(vec2(8.0, 3.0)), &resp, term, &mut x.scroll, &font);
+    if let Some(s) = term.take_clipboard().filter(|s| !s.is_empty()) { x.clip = Some(s); }
+    // What is on the clipboard may be pasted anywhere, so a program on a
+    // server cannot simply replace it.
+    let mut inner = area.shrink2(vec2(8.0, 3.0));
+    let bar = x.clip.is_some().then(|| { let (b, rest) = inner.split_top_bottom_at_y(inner.min.y + 26.0); inner = rest; b });
+    let pasted = terminal(ui, &t, inner, &resp, term, &mut x.scroll, &font);
+    let (machine, clip, allowed) = (x.machine.clone(), x.clip.clone(), x.clip_ok);
+    if let (Some(b), Some(s)) = (bar, clip) { clipboard_bar(a, ui, b, id, &machine, s, allowed); }
+    if let Some(s) = pasted {
+        let n = s.trim_end().lines().count();
+        let shown: String = s.chars().take(1500).collect();
+        a.consent(format!("Paste {n} lines?"), format!("The program in “{name}” treats each line as if you had typed it and pressed Enter:\n\n{shown}{}", if shown.len() < s.len() { "…" } else { "" }), "Paste", move |a| {
+            if let Some(t) = a.all_terms().find(|t| t.id == id).and_then(|t| t.term.as_ref()) { t.write(s.replace("\r\n", "\r").replace('\n', "\r")); }
+        });
+    }
+}
+
+/// Asks whether a terminal may set the clipboard. Not a dialog: whoever is
+/// typing in the terminal must not answer by accident.
+fn clipboard_bar(a: &mut App, ui: &mut Ui, area: Rect, id: u64, machine: &MachineId, s: String, allowed: bool) {
+    let place = Location::new(machine.clone(), "/");
+    let set = |a: &mut App, copy: bool, always: bool| if let Some(x) = a.terms.iter_mut().find(|x| x.id == id) {
+        x.clip = None;
+        x.clip_ok |= always;
+        if copy { a.ctx.copy_text(s.clone()); a.note("A program in the terminal set the clipboard"); }
+    };
+    if allowed || a.trusts("clipboard", &place, &[]) { return set(a, true, false); }
+    let t = a.theme.clone();
+    let title = a.engine.title(machine);
+    let preview: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+    let more = if s.lines().count() > 1 { format!(" ({} lines)", s.lines().count()) } else { String::new() };
+    ui.painter().rect_filled(area, 4.0, t.raised);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(area.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+        if ui.small_button("No").clicked() { set(a, false, false); }
+        if ui.small_button(format!("Always for {title}")).clicked() { a.trust("clipboard", place, vec![]); set(a, true, true); }
+        if ui.small_button("Allow Here").on_hover_text("Until this terminal is closed").clicked() { set(a, true, true); }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(RichText::new(format!("A program wants to set your clipboard to: {preview}{more}")).size(12.0)).truncate()));
+    });
 }
 
 /// The selected text, if any.
@@ -324,7 +364,8 @@ fn color(c: Color, t: &Theme, bold: bool) -> Color32 {
     }
 }
 
-fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mut Terminal, scroll: &mut f32, font: &FontId) {
+fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mut Terminal, scroll: &mut f32, font: &FontId) -> Option<String> {
+    let mut ask = None;
     let (cw, ch) = ui.painter().fonts_mut(|f| (f.glyph_width(font, 'm'), f.row_height(font)));
     let ch = ch.ceil();
     term.resize(Size { cols: (area.width() / cw).max(2.0) as u16, rows: (area.height() / ch).max(1.0) as u16 });
@@ -334,9 +375,8 @@ fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mu
     if keys {
         if resp.gained_focus() { ui.ctx().request_repaint(); }
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
-        for e in ui.input(|i| i.events.clone()) { input(ui, term, e, mode); }
+        for e in ui.input(|i| i.events.clone()) { if let Some(s) = input(ui, term, e, mode) { ask = Some(s); } }
     }
-    if let Some(s) = term.take_clipboard() { ui.ctx().copy_text(s); }
     let pointer = ui.input(|i| i.pointer.latest_pos()).unwrap_or(area.min);
     let mut lock = term.term.lock();
     let cols = lock.columns();
@@ -432,14 +472,20 @@ fn terminal(ui: &mut Ui, t: &Theme, area: Rect, resp: &egui::Response, term: &mu
     drop(lock);
     if above > 0 { painter.text(area.right_top(), Align2::RIGHT_TOP, format!("↑ {above}"), FontId::proportional(10.0), t.muted); }
     if term.exited() { painter.text(area.right_bottom(), Align2::RIGHT_BOTTOM, "session ended", FontId::proportional(11.0), t.deleted); }
+    ask
 }
 
-fn input(ui: &Ui, term: &Terminal, e: Event, mode: TermMode) {
+/// Handles a key or text; returns text to be pasted only once the user agrees.
+fn input(ui: &Ui, term: &Terminal, e: Event, mode: TermMode) -> Option<String> {
     let send = |s: &[u8]| { let mut l = term.term.lock(); l.scroll_display(Scroll::Bottom); l.selection = None; drop(l); term.write(s); };
     let paste = |s: String| {
+        // Control characters are never meant, and could end the bracketed paste early.
+        let s: String = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).collect();
+        let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
+        if !bracketed && s.trim_end().contains(['\n', '\r']) { return Some(s); }
         let s = s.replace("\r\n", "\r").replace('\n', "\r");
-        // Pasted text must not be able to end the bracketed paste early.
-        if mode.contains(TermMode::BRACKETED_PASTE) { send(format!("\x1b[200~{}\x1b[201~", s.replace('\x1b', "")).as_bytes()) } else { send(s.as_bytes()) }
+        if bracketed { send(format!("\x1b[200~{s}\x1b[201~").as_bytes()) } else { send(s.as_bytes()) }
+        None
     };
     let copy = || if let Some(s) = selected(term) { ui.ctx().copy_text(s); };
     let mac = cfg!(target_os = "macos");
@@ -451,7 +497,7 @@ fn input(ui: &Ui, term: &Terminal, e: Event, mode: TermMode) {
         // Ctrl+C arrives as a request to copy, but in a terminal it interrupts.
         Event::Copy => if mac || !ctrl { copy() } else { send(&[3]) },
         Event::Cut => if !mac { send(&[24]) },
-        Event::Paste(s) => paste(s),
+        Event::Paste(s) => return paste(s),
         Event::Key { key: Key::C, pressed: true, modifiers: m, .. } if !mac && m.ctrl && m.shift && !m.alt => copy(),
         // The text follows as an event of its own.
         Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if !mac && m.ctrl && m.shift && !m.alt => ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste),
@@ -459,6 +505,7 @@ fn input(ui: &Ui, term: &Terminal, e: Event, mode: TermMode) {
         Event::Key { key, pressed: true, modifiers: m, .. } => if let Some(b) = encode(key, m, mode) { send(&b) },
         _ => {}
     }
+    None
 }
 
 fn encode(k: Key, m: Modifiers, mode: TermMode) -> Option<Vec<u8>> {

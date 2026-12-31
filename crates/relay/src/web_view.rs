@@ -24,6 +24,8 @@ pub struct Web {
     /// The page shown instead of the document.
     pub place: Option<String>,
     blocked: Vec<String>,
+    /// Files outside of the page's folder that it asked for.
+    wanted: Vec<String>,
     list: Option<([f32; 4], Vec<Choice>, usize)>,
     cursor: CursorIcon,
     error: Option<String>,
@@ -31,11 +33,13 @@ pub struct Web {
     held: u8,
     /// Seen in this frame, and what the page was told last.
     seen: bool, shown: bool,
+    /// When it was hidden, unless its browser was ended since.
+    hidden: Option<std::time::Instant>,
 }
 
 impl Web {
     /// Tells the page whether anyone sees it.
-    pub fn pace(&mut self) { let seen = std::mem::take(&mut self.seen); if seen != self.shown { self.shown = seen; self.page.show(seen); } }
+    pub fn pace(&mut self) { let seen = std::mem::take(&mut self.seen); if seen != self.shown { self.shown = seen; self.hidden = (!seen).then(std::time::Instant::now); self.page.show(seen); } }
 }
 
 pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
@@ -45,17 +49,22 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
     let l = at.clone().unwrap_or_else(|| Location::local("/nowhere/file.html"));
     if a.previews.web.get(&tab).is_none_or(|w| w.doc != doc || w.path != l.path || w.root.machine != l.machine) {
         let root = a.ws.root_of(&l).filter(|r| l.is_within(r)).or_else(|| l.parent()).unwrap_or_else(|| l.clone());
-        let fetch = if at.is_some() { crate::preview::fetcher(a.engine.machine(&l.machine), root.path.clone(), a.engine.rt.handle().clone()) } else { Arc::new(|_: String, r: relay_preview::Reply| r(None)) as Fetch };
+        let near = l.parent().unwrap_or_else(|| l.clone());
+        let ask = a.poster();
+        let wanted = move |p: String| ask(Box::new(move |a: &mut App| if let Some(w) = a.previews.web.get_mut(&tab) && w.wanted.len() < 50 && !w.wanted.contains(&p) { w.wanted.push(p); }));
+        let all = a.trusts("page", &root, &[]);
+        let fetch = if at.is_some() { crate::preview::page_fetcher(a.engine.machine(&l.machine), root.path.clone(), near.path, all, a.engine.rt.handle().clone(), wanted) } else { Arc::new(|_: String, r: relay_preview::Reply| r(None)) as Fetch };
         let post = a.poster();
         let page = Page::new(a.settings.preview_browser.clone(), fetch, move |e| post(Box::new(move |a: &mut App| on_event(a, tab, e))));
-        a.previews.web.insert(tab, Web { page, doc, path: l.path.clone(), root, loaded: None, size: None, frame: None, #[cfg(test)] pixels: None, place: None, blocked: vec![], list: None, cursor: CursorIcon::Default, error: None, held: 0, seen: true, shown: true });
+        a.previews.web.insert(tab, Web { page, doc, path: l.path.clone(), root, loaded: None, size: None, frame: None, #[cfg(test)] pixels: None, place: None, blocked: vec![], wanted: vec![], list: None, cursor: CursorIcon::Default, error: None, held: 0, seen: true, shown: true, hidden: None });
     }
     let (version, text) = { let b = &a.docs[&doc].d.buffer; (b.version, (a.previews.web[&tab].loaded != Some(b.version)).then(|| b.text())) };
     let w = a.previews.web.get_mut(&tab).unwrap();
     w.seen = true;
     let mut full = ui.available_rect_before_wrap();
     let mut go = None;
-    if w.place.is_some() || !w.blocked.is_empty() {
+    let mut allow = false;
+    if w.place.is_some() || !w.blocked.is_empty() || !w.wanted.is_empty() {
         let (top, rest) = full.split_top_bottom_at_y(full.min.y + 24.0);
         full = rest;
         ui.painter().rect_filled(top, 0.0, t.chrome);
@@ -66,11 +75,25 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
                 ui.label(RichText::new(p).size(11.5).color(t.muted));
                 if ui.link(RichText::new("Open source").size(11.5)).clicked() { go = Some(Location::new(w.root.machine.clone(), path::join(&w.root.path, p))); }
             }
+            if !w.wanted.is_empty() {
+                let list = w.wanted.iter().map(|p| path::relative(p, &w.root.path)).collect::<Vec<_>>().join(", ");
+                let all = format!("Lets pages in {} read everything there except hidden files and keys. Only for pages you trust.", w.root.path);
+                if ui.link(RichText::new("Allow").size(11.5)).on_hover_text(all).clicked() { allow = true; }
+                ui.add(egui::Label::new(RichText::new(format!("Not loaded, as it is outside of the page's folder: {list}")).size(11.5).color(t.modified)).truncate()).on_hover_text(list);
+            }
             if !w.blocked.is_empty() {
                 let list = w.blocked.join(", ");
                 ui.add(egui::Label::new(RichText::new(format!("Not loaded, as previews have no network access: {list}")).size(11.5).color(t.modified)).truncate()).on_hover_text(list);
             }
         });
+    }
+    if allow {
+        // The page starts anew, with more to read.
+        let root = w.root.clone();
+        a.previews.web.remove(&tab);
+        a.trust("page", root, vec![]);
+        ui.ctx().request_repaint();
+        return;
     }
     let r = ui.interact(full, egui::Id::unique(("web", tab)), Sense::click_and_drag());
     ui.painter().rect_filled(full, 0.0, Color32::WHITE);
@@ -159,6 +182,15 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
     }
     open(a, go);
 }
+
+/// Each browser takes hundreds of megabytes: of the pages in hidden tabs, only
+/// those seen last stay ready.
+pub fn rest_old(webs: &mut std::collections::HashMap<u64, Web>) {
+    let mut v: Vec<_> = webs.values_mut().filter(|w| w.hidden.is_some()).collect();
+    v.sort_by_key(|w| std::cmp::Reverse(w.hidden));
+    for w in v.into_iter().skip(READY) { w.hidden = None; w.page.rest(); }
+}
+const READY: usize = 2;
 
 fn open(a: &mut App, l: Option<Location>) { if let Some(l) = l { a.open(l); } }
 

@@ -303,7 +303,7 @@ fn ask_replace(a: &mut App, tab: u64, s: &SearchTab) {
                     if new == t { return Ok(false); }
                     let bytes = text::encode(&new, &f).map_err(|e| e.to_string())?;
                     history.record(&l, &x.data, "previous").map_err(|e| e.to_string())?;
-                    match sync::save(&*m, &l.path, sync::Expect::Version(x.base.hash), &bytes).await.map_err(|e| e.to_string())? {
+                    match sync::save(&*m, &l.path, sync::Expect::Version(x.base.hash, x.base.stat.size), &bytes).await.map_err(|e| e.to_string())? {
                         sync::Saved::Ok(_) => Ok(true),
                         _ => Err("changed at the same time".to_owned()),
                     }

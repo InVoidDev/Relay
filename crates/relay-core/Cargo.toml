@@ -37,6 +37,7 @@ tempfile = "3"
 ignore = "0.4"
 portable-pty = "0.9"
 alacritty_terminal = "0.26"
+# `crypto-rust` encrypts what passes between Relay and the keychain service.
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 log = "0.4"
 parking_lot = "0.12"

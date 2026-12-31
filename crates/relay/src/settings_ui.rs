@@ -68,8 +68,9 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
                     });
                     row(ui, "Monitor connected servers", |ui| { ui.checkbox(&mut s.monitoring, ""); });
                     row(ui, "Monitoring interval (s)", |ui| { ui.add(DragValue::new(&mut s.monitor_interval_s).range(2..=300)); });
-                    row(ui, "Lock vault after idle minutes", |ui| { ui.add(DragValue::new(&mut s.vault_lock_minutes).range(0..=1440)); ui.label(RichText::new("0 = never").color(t.muted)); });
+                    row(ui, "Lock vault after idle minutes", |ui| { let mut m = s.autolock(); if ui.add(DragValue::new(&mut m).range(0..=1440)).changed() { s.vault_autolock_minutes = Some(m); } ui.label(RichText::new("0 = never").color(t.muted)); });
                     row(ui, "Open vault with system keychain", |ui| { ui.checkbox(&mut s.vault_keychain, ""); });
+                    row(ui, "Permissions given to folders", |ui| { if ui.add_enabled(a.trusts_any(), egui::Button::new("Forget All")).on_hover_text("For previews, LaTeX and the programs of Git repositories. Relay will ask again.").clicked() { a.trust_nothing(); } });
                     row(ui, "Servers and keys", |ui| { if ui.button("SSH Servers…").clicked() { a.show_servers(None); }
                         if ui.button("Vault…").clicked() { a.show_vault(); } });
                 }),

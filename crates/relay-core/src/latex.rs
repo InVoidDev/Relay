@@ -6,8 +6,9 @@
 //! LuaTeX cannot be confined like this and needs the user's consent.
 
 use crate::machine::*;
-use crate::path::{extension, is_within, join, name, normalize, parent, relative, sh_quote};
+use crate::path::{extension, is_within, join, name, normalize, parent, relative};
 use regex::Regex;
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
@@ -16,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 
 const TIME_LIMIT: Duration = Duration::from_secs(90);
 const MAX_PDF: u64 = 256 << 20;
+const MAX_TEXT: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TexEngine { Pdf, Xe, Lua }
@@ -42,6 +44,9 @@ pub struct Output {
 pub enum Refusal {
     /// The document asks for LuaLaTeX, which can change files.
     NeedsConsent,
+    /// It uses files outside of its folder; these are some of them. Without
+    /// any, there is no telling, as for XeLaTeX that nothing confines.
+    Outside(Vec<String>),
     /// Something is missing on the machine; the text says what to install.
     Missing(String),
     Cancelled,
@@ -62,17 +67,18 @@ impl Workdir {
             let mut n: u64 = rand::random();
             loop {
                 let p = std::env::temp_dir().join(format!("relay-latex-{n:016x}"));
-                let mut b = std::fs::DirBuilder::new();
                 #[cfg(unix)]
-                std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-                match b.create(&p) {
+                let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&p);
+                #[cfg(not(unix))]
+                let made = std::fs::create_dir(&p);
+                match made {
                     Ok(()) => break crate::path::from_native(&p),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n = n.wrapping_add(1),
                     Err(e) => return Err(e.into()),
                 }
             }
         } else {
-            let o = machine.exec("umask 077; find \"${TMPDIR:-/tmp}\" -maxdepth 1 -type d -user \"$(id -u)\" -name 'relay-latex-??????????' -mtime +2 -exec rm -rf {} + 2>/dev/null; mktemp -d \"${TMPDIR:-/tmp}/relay-latex-XXXXXXXXXX\"").await?;
+            let o = machine.exec(&Job::script("umask 077; find \"${TMPDIR:-/tmp}\" -maxdepth 1 -type d -user \"$(id -u)\" -name 'relay-latex-??????????' -mtime +2 -exec rm -rf {} + 2>/dev/null; mktemp -d \"${TMPDIR:-/tmp}/relay-latex-XXXXXXXXXX\"")).await?;
             let d = o.text().trim().to_owned();
             if !o.ok() || !d.starts_with('/') { return Err(FsError::Other(format!("cannot create a temporary folder: {}", o.err_text()))); }
             d
@@ -127,7 +133,7 @@ pub async fn main_document(m: &dyn Machine, file: &str, unsaved: &Unsaved, top: 
     let read = |p: String| async move {
         if let Some(t) = unsaved.get(&p) { return Some((p, t.clone())); }
         if m.stat(&p).await.ok()?.size > 2 << 20 { return None; }
-        let b = m.read(&p).await.ok()?;
+        let b = m.read(&p, 2 << 20).await.ok()?;
         Some((p, String::from_utf8_lossy(&b).into_owned()))
     };
     let Some((_, text)) = read(file.to_owned()).await else { return file.to_owned() };
@@ -175,36 +181,69 @@ fn wanted_engine(text: &str) -> TexEngine {
 
 // ---- running programs ---------------------------------------------------
 
-/// One command, for `sh`, or for `cmd` on a local Windows machine.
-struct Cmd<'a> { dir: &'a str, env: Vec<(&'a str, String)>, program: &'a str, args: Vec<String> }
-
 /// TeX is often installed where only login shells look.
 const SH_PATH: &str = "for d in /Library/TeX/texbin /usr/local/texlive/*/bin/* /opt/texlive/*/bin/* \"$HOME\"/texlive/*/bin/* \"$HOME\"/.TinyTeX/bin/* /usr/local/bin /opt/homebrew/bin; do [ -d \"$d\" ] && PATH=\"$PATH:$d\"; done; export PATH; ";
+/// A runaway document must not fill the disk or keep a server busy.
+const SH_LIMITS: &str = "ulimit -t 80 2>/dev/null; ulimit -f 1048576 2>/dev/null; ";
 
-impl Cmd<'_> {
-    fn script(&self, windows: bool) -> String {
-        if windows {
-            // Double quotes cannot occur in Windows paths.
-            let q = |s: &str| format!("\"{}\"", s.replace(['"', '%'], ""));
-            let env: String = self.env.iter().map(|(k, v)| format!("set \"{k}={}\" && ", v.replace(['"', '%'], ""))).collect();
-            return format!("cd /d {} && {env}{} {}", q(self.dir), self.program, self.args.iter().map(|a| q(a)).collect::<Vec<_>>().join(" "));
-        }
-        let env: String = self.env.iter().map(|(k, v)| format!("{k}={} ", sh_quote(v))).collect();
-        // A runaway document must not fill the disk or keep a server busy.
-        format!("{SH_PATH}ulimit -t 80 2>/dev/null; ulimit -f 1048576 2>/dev/null; cd {} && {env}{} {}", sh_quote(self.dir), self.program, self.args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" "))
-    }
+/// What a compilation may see of the machine it runs on.
+#[derive(Clone, Debug)]
+pub struct Reach {
+    /// The folder with everything that belongs to the document.
+    pub root: String,
+    /// Consent to LuaLaTeX, and to reading files outside of `root`.
+    pub lua: bool,
+    pub outside: bool,
 }
 
-struct Runner { m: Arc<dyn Machine>, windows: bool, cancel: watch::Receiver<bool>, end: tokio::time::Instant }
+/// Hides the user's files from TeX, except for the document's folder and what
+/// TeX itself needs, where Bubblewrap is installed. `$1` is the document's
+/// folder, `$2` the temporary one, `$3` tells whether TeX may keep caches.
+const CONFINE: &str = r#"[ -n "${HOME:-}" ] && command -v bwrap >/dev/null 2>&1 || exit 1
+    r=$1 w=$2 c=$3 doc=$4; shift 4
+    n='
+'
+    set -- "$@" --unshare-all --die-with-parent --new-session --ro-bind / / --dev /dev --proc /proc
+    for d in /home /root /tmp /var/tmp /run /mnt /media /srv "$HOME"; do [ -d "$d" ] && [ ! -L "$d" ] && set -- "$@" --tmpfs "$d"; done
+    set -- "$@" --ro-bind "$r" "$r"
+    # Settings, repositories and keys in the project are no part of a document, unless it lies there.
+    IFS=$n; set -f
+    for t in "$r" "$doc"; do
+        [ "$t" = "$r" ] || set -- "$@" --ro-bind "$t" "$t"
+        for f in $(find "$t" -mindepth 1 -maxdepth 3 \( -name '.?*' -o -name '*.pem' -o -name '*.key' -o -name 'id_rsa*' -o -name 'id_ed25519*' \) -prune -print 2>/dev/null | head -n 400); do
+            case $f in "$t"/*) if [ -L "$f" ]; then :; elif [ -d "$f" ]; then set -- "$@" --tmpfs "$f"; elif [ -e "$f" ]; then set -- "$@" --ro-bind /dev/null "$f"; fi;; esac
+        done
+        [ "$r" != "$doc" ] || break
+    done
+    unset IFS; set +f
+    for d in "$HOME"/texlive "$HOME"/.TinyTeX "$HOME"/texmf "$HOME"/.fonts "$HOME"/.local/share/fonts "$HOME"/.config/fontconfig "$HOME"/.cache/fontconfig /run/current-system /run/opengl-driver; do [ -d "$d" ] && set -- "$@" --ro-bind "$d" "$d"; done
+    for d in "$HOME"/.texlive*; do [ -d "$d" ] && set -- "$@" "--$c" "$d" "$d"; done
+    set -- "$@" --bind "$w" "$w"
+    bwrap "$@" true >/dev/null 2>&1 || exit 1
+    for a in "$@"; do printf '%s\n' "$a"; done"#;
+
+/// The arguments for Bubblewrap, or `None` where it is missing or not allowed.
+async fn confine(m: &dyn Machine, root: &str, dir: &str, work: &str, caches: bool) -> Option<Vec<String>> {
+    if m.id().is_windows() || cfg!(target_os = "macos") && m.id().is_local() || root.contains('\n') || dir.contains('\n') { return None; }
+    let bind = if caches { "bind" } else { "ro-bind" };
+    let o = m.exec(&Job::program("sh", ["-c", CONFINE, "sh", root, work, bind, dir]).time(Duration::from_secs(20))).await.ok()?;
+    o.ok().then(|| o.text().lines().map(String::from).collect())
+}
+
+struct Runner { m: Arc<dyn Machine>, confined: Option<Vec<String>>, cancel: watch::Receiver<bool>, end: tokio::time::Instant }
 
 impl Runner {
     /// Runs to the end and returns the exit code and the last part of the output.
-    async fn run(&self, c: Cmd<'_>) -> Result<(Option<i32>, String), Refusal> {
-        let script = c.script(self.windows);
+    async fn run(&self, mut job: Job) -> Result<(Option<i32>, String), Refusal> {
+        if let (Some(c), What::Program(p, args)) = (&self.confined, &mut job.what) {
+            let own = std::mem::take(args);
+            args.extend(c.iter().cloned().chain(["--chdir".into(), job.dir.clone().unwrap_or_else(|| "/".into()), "--".into(), std::mem::replace(p, "bwrap".into())]).chain(own));
+        }
+        let job = job.before(format!("{SH_PATH}{SH_LIMITS}"));
         let (tx, mut rx) = mpsc::channel(64);
         let (stop, stopped) = watch::channel(false);
         let m = self.m.clone();
-        let job = async move { m.spawn(&script, tx, stopped).await };
+        let job = async move { m.spawn(&job, tx, stopped).await };
         let mut user = self.cancel.clone();
         let watcher = async {
             let r = tokio::select! {
@@ -236,11 +275,11 @@ impl Runner {
 
 const TOOLS: [&str; 6] = ["pdflatex", "xelatex", "lualatex", "bibtex", "biber", "makeindex"];
 
-async fn tools(m: &dyn Machine, windows: bool) -> FsResult<Vec<String>> {
-    let script = if windows { format!("for %p in ({}) do @(where %p >nul 2>nul && echo %p)", TOOLS.join(" ")) } else {
-        format!("{SH_PATH}for p in {} pacman apt-get dnf zypper apk brew; do command -v $p >/dev/null 2>&1 && echo $p; done; true", TOOLS.join(" "))
-    };
-    Ok(m.exec(&script).await?.text().split_whitespace().map(String::from).collect())
+async fn tools(m: &dyn Machine) -> FsResult<Vec<String>> {
+    #[cfg(windows)]
+    if m.id().is_windows() { return Ok(TOOLS.iter().filter(|t| crate::local::find_program(t).is_some()).map(|t| t.to_string()).collect()); }
+    let script = format!("{SH_PATH}for p in {} pacman apt-get dnf zypper apk brew; do command -v $p >/dev/null 2>&1 && echo $p; done; true", TOOLS.join(" "));
+    Ok(m.exec(&Job::script(script)).await?.text().split_whitespace().map(String::from).collect())
 }
 
 fn install_hint(tools: &[String], engine: TexEngine) -> String {
@@ -255,22 +294,30 @@ fn install_hint(tools: &[String], engine: TexEngine) -> String {
 
 // ---- compiling ----------------------------------------------------------
 
-/// Compiles `main`. `consent` allows LuaLaTeX.
-pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, consent: bool, cancel: watch::Receiver<bool>) -> Result<Output, Refusal> {
+/// Compiles `main`.
+pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, reach: &Reach, cancel: watch::Receiver<bool>) -> Result<Output, Refusal> {
     let m = w.machine.clone();
-    let windows = cfg!(windows) && m.id().is_local();
     let (dir, out, src) = (parent(main).unwrap_or("/").to_owned(), join(&w.dir, "out"), join(&w.dir, "src"));
     let job = name(main).rsplit_once('.').map_or(name(main), |x| x.0).to_owned();
-    let run = Runner { m: m.clone(), windows, cancel, end: tokio::time::Instant::now() + TIME_LIMIT };
+    let mut run = Runner { m: m.clone(), confined: None, cancel, end: tokio::time::Instant::now() + TIME_LIMIT };
 
-    let text = match unsaved.get(main) { Some(t) => t.clone(), None => String::from_utf8_lossy(&m.read(main).await?).into_owned() };
-    let have = tools(&*m, windows).await?;
+    let text = match unsaved.get(main) { Some(t) => t.clone(), None => String::from_utf8_lossy(&m.read(main, 64 << 20).await?).into_owned() };
+    let have = tools(&*m).await?;
     let found = |e: TexEngine| have.iter().any(|t| t == e.program());
     let mut engine = wanted_engine(&text);
     // XeLaTeX compiles most documents written for pdfLaTeX.
     if engine == TexEngine::Pdf && !found(engine) && found(TexEngine::Xe) { engine = TexEngine::Xe; }
     if !found(engine) { return Err(Refusal::Missing(format!("{} is not installed on this machine. {}", engine.title(), install_hint(&have, engine)))); }
-    if engine == TexEngine::Lua && !consent { return Err(Refusal::NeedsConsent); }
+    if engine == TexEngine::Lua && !reach.lua { return Err(Refusal::NeedsConsent); }
+    // The folder may be given by way of a link, which would not lead anywhere in there.
+    let root = if is_within(&dir, &reach.root) { reach.root.clone() } else { dir.clone() };
+    if !reach.outside && m.canonicalize(&root).await.is_ok_and(|r| r == root) {
+        let own = m.canonicalize(&dir).await.is_ok_and(|d| d == dir);
+        run.confined = confine(&*m, &root, if own { &dir } else { &root }, &w.dir, engine == TexEngine::Lua).await;
+    }
+    let scope = Scope { m: &*m, dir: &dir, root: &root, work: w.dir.clone(), open: reach.outside, seen: Default::default() };
+    // The lists of files that the others keep are complete, but not this one's.
+    if engine == TexEngine::Xe && run.confined.is_none() && !reach.outside { return Err(Refusal::Outside(vec![])); }
 
     // Unsaved text goes where TeX looks first.
     match m.remove_tree(&src).await { Ok(()) | Err(FsError::NotFound) => {} Err(e) => return Err(e.into()) }
@@ -282,26 +329,30 @@ pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, consent: bo
         m.create_new(&to, t.as_bytes(), Some(0o600)).await?;
         if p == main { source = to; }
     }
-    let sep = if windows { ";" } else { ":" };
+    let sep = if m.id().is_windows() { ";" } else { ":" };
     // A trailing separator adds the default places.
     let search = format!("{src}{sep}.{sep}{dir}{sep}");
     let file = |ext: &str| join(&out, &format!("{job}.{ext}"));
     let _ = m.remove_file(&file("pdf")).await;
 
-    let tex = |search: String| Cmd {
-        dir: &dir, program: engine.program(),
-        env: vec![("TEXINPUTS", search), ("openout_any", "p".into()), ("MKTEXFMT", "0".into()), ("max_print_line", "2000".into()), ("error_line", "254".into()), ("half_error_line", "238".into())],
-        args: ["-no-shell-escape", "-interaction=nonstopmode", "-file-line-error"].map(String::from).into_iter().chain([format!("-output-directory={out}"), format!("-jobname={job}"), source.clone()]).collect(),
-    };
+    let tex = |search: &str| Job::program(engine.program(), ["-no-shell-escape", "-interaction=nonstopmode", "-file-line-error", "-recorder"].map(String::from).into_iter()
+        .chain([format!("-output-directory={out}"), format!("-jobname={job}"), source.clone()])).dir(&*dir)
+        .env("TEXINPUTS", search).env("openout_any", "p").env("MKTEXFMT", "0").env("max_print_line", "2000").env("error_line", "254").env("half_error_line", "238");
     let mut notes = Vec::new();
     let (mut passes, mut folders) = (0, 0);
     let mut before = generated(&*m, &file).await;
     let log = loop {
-        let (code, said) = run.run(tex(search.clone())).await?;
-        let log = match m.read(&file("log")).await { Ok(l) => String::from_utf8_lossy(&l).into_owned(), Err(FsError::NotFound) => said.clone(), Err(e) => return Err(e.into()) };
+        let (code, said) = run.run(tex(&search)).await?;
+        // Neither the pages nor the messages are shown then: both can contain what was read.
+        let list = match m.read(&file("fls"), MAX_TEXT).await { Ok(t) => String::from_utf8_lossy(&t).into_owned(), Err(FsError::NotFound) => String::new(), Err(e) => return Err(e.into()) };
+        scope.check(list.lines().filter_map(|l| l.strip_prefix("INPUT "))).await?;
+        let log = match m.read(&file("log"), MAX_TEXT).await { Ok(l) => String::from_utf8_lossy(&l).into_owned(), Err(FsError::NotFound) => said.clone(), Err(e) => return Err(e.into()) };
         if said.contains("can't find the format file") {
             return Err(Refusal::Missing(format!("{} is only partly installed on this machine: its format file is missing. {}", engine.title(), install_hint(&have, engine))));
         }
+        // Where TeX is confined, such files are only missing.
+        static MISSED: LazyLock<Regex> = LazyLock::new(|| Regex::new("[`'\"]([^`'\"\n]+)['\"]|^No file (.+)\\.$|\\(file ([^)]+)\\)").unwrap());
+        if run.confined.is_some() { scope.check(log.lines().filter(|l| l.contains("find") || l.contains("found") || l.contains("load") || l.contains("open") || l.starts_with("No file")).flat_map(|l| MISSED.captures_iter(l)).map(|c| c.iter().skip(1).flatten().next().map_or("", |x| x.as_str()))).await?; }
         // `\include{chapters/one}` writes to a folder of that name.
         static FOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"I can't write on file `([^']+)'").unwrap());
         if folders < 40 && let Some(c) = FOLDER.captures(&log) {
@@ -312,10 +363,10 @@ pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, consent: bo
         if code.is_none() || passes >= 6 { break log; }
         let after = generated(&*m, &file).await;
         let mut again = after.hash != before.hash;
-        again |= bibliography(w, &run, &have, &after, &dir, &src, &out, &job, &mut notes).await?;
+        again |= bibliography(w, &run, &have, &after, &scope, &src, &out, &job, &mut notes).await?;
         if let Some(i) = &after.index && hash(i) != w.index {
             w.index = hash(i);
-            if have.iter().any(|t| t == "makeindex") { run.run(Cmd { dir: &out, env: vec![], program: "makeindex", args: vec!["-q".into(), format!("{job}.idx")] }).await?; again = true; }
+            if have.iter().any(|t| t == "makeindex") { run.run(Job::program("makeindex", ["-q", &format!("{job}.idx")]).dir(&*out)).await?; again = true; }
             else { notes.push(Problem { at: None, text: "makeindex is not installed on this machine; the index is missing.".into(), error: false }); }
         }
         before = after;
@@ -325,12 +376,63 @@ pub async fn compile(w: &mut Workdir, main: &str, unsaved: &Unsaved, consent: bo
     problems.extend(notes);
     let pdf = match m.stat(&file("pdf")).await {
         Ok(s) if s.size > MAX_PDF => { problems.insert(0, Problem::general("The document is too large to preview.")); None }
-        Ok(_) => Some(m.read(&file("pdf")).await?),
+        Ok(_) => Some(m.read(&file("pdf"), MAX_PDF).await?),
         Err(FsError::NotFound) => None,
         Err(e) => return Err(e.into()),
     };
     if pdf.is_none() && !problems.iter().any(|p| p.error) { problems.push(Problem::general(if log.contains("No pages of output") { "The document has no pages." } else { "LaTeX did not produce a document." })); }
     Ok(Output { pdf, problems, engine })
+}
+
+/// Which files a document may use without asking.
+struct Scope<'a> { m: &'a dyn Machine, dir: &'a str, root: &'a str, work: String, open: bool, seen: std::sync::Mutex<std::collections::HashSet<String>> }
+
+impl Scope<'_> {
+    /// Fails if one of the files exists and belongs neither to the document nor to TeX.
+    async fn check(&self, files: impl Iterator<Item = &str>) -> Result<(), Refusal> {
+        if self.open { return Ok(()); }
+        let (m, dir, root) = (self.m, self.dir, self.root);
+        let mut out = Vec::new();
+        let mut look = Vec::new();
+        for f in files {
+            if f.contains("://") { out.push(f.to_owned()); continue; }
+            let f = f.replace('\\', "/");
+            let p = normalize(&if f.starts_with('/') || f.contains(":/") { f } else { join(dir, &f) });
+            if is_within(&p, &self.work) || !is_within(&p, root) && installed(&p) { continue; }
+            // Each once, not again in every pass.
+            if self.seen.lock().unwrap().insert(p.clone()) { look.push(p); }
+        }
+        if look.is_empty() && out.is_empty() { return Ok(()); }
+        let real = m.canonicalize(root).await.unwrap_or_else(|_| root.into());
+        let real = &real;
+        let found = look.into_iter().map(|p| async move {
+            // A link inside the folder is no way out of it either.
+            let mut at = None;
+            for e in ["", ".tex", ".pdf", ".png", ".jpg"] { if let Ok(r) = m.canonicalize(&format!("{p}{e}")).await { at = Some(r); break; } }
+            let at = at?;
+            if belongs(&p, root, dir) && (at == p || belongs(&at, root, dir) || belongs(&at, real, real)) { return None; }
+            // Folders are looked up along the way. Some servers name even what does not exist.
+            m.stat(&at).await.is_ok_and(|s| s.kind != Kind::Dir).then_some(p)
+        });
+        out.extend(futures::stream::iter(found).buffered(32).filter_map(|x| async { x }).collect::<Vec<_>>().await);
+        out.sort();
+        out.truncate(5);
+        if out.is_empty() { Ok(()) } else { Err(Refusal::Outside(out)) }
+    }
+}
+
+/// Whether a path is part of a TeX installation or a font.
+fn installed(p: &str) -> bool {
+    ["/usr/", "/opt/", "/nix/", "/gnu/", "/Library/", "/System/", "/run/current-system/", "/etc/fonts/"].iter().any(|d| p.starts_with(d)) || p == "/dev/null"
+        || p.split('/').any(|c| c.starts_with("texmf") || c.starts_with(".texlive") || matches!(c, "texlive" | ".TinyTeX" | "TinyTeX" | "MiKTeX" | ".fonts" | "Fonts"))
+        || p.contains("/.local/share/fonts/")
+}
+
+/// Whether a path is part of the document's folder. Hidden files are not,
+/// unless the document is hidden itself: they hold settings and secrets.
+fn belongs(p: &str, root: &str, dir: &str) -> bool {
+    let base = if is_within(p, dir) { dir } else { root };
+    is_within(p, base) && !relative(p, base).split('/').any(|c| c.starts_with('.'))
 }
 
 fn hash(x: &impl Hash) -> u64 { let mut h = std::hash::DefaultHasher::new(); x.hash(&mut h); h.finish() }
@@ -351,7 +453,7 @@ async fn make_dirs(m: &dyn Machine, base: &str, to: &str) -> FsResult<bool> {
 struct Generated { hash: u64, aux: String, bcf: Option<String>, index: Option<Vec<u8>> }
 
 async fn generated(m: &dyn Machine, file: &impl Fn(&str) -> String) -> Generated {
-    let read = |e: &'static str| async move { m.read(&file(e)).await.ok() };
+    let read = |e: &'static str| async move { m.read(&file(e), MAX_TEXT).await.ok() };
     let (aux, toc, lof, lot, out, bcf, index) = tokio::join!(read("aux"), read("toc"), read("lof"), read("lot"), read("out"), read("bcf"), read("idx"));
     let hash = hash(&(&aux, &toc, &lof, &lot, &out));
     let text = |b: Option<Vec<u8>>| b.map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -360,7 +462,7 @@ async fn generated(m: &dyn Machine, file: &impl Fn(&str) -> String) -> Generated
 
 /// Runs BibTeX or Biber if citations or their sources changed.
 #[allow(clippy::too_many_arguments)]
-async fn bibliography(w: &mut Workdir, run: &Runner, have: &[String], g: &Generated, dir: &str, src: &str, out: &str, job: &str, notes: &mut Vec<Problem>) -> Result<bool, Refusal> {
+async fn bibliography(w: &mut Workdir, run: &Runner, have: &[String], g: &Generated, scope: &Scope<'_>, src: &str, out: &str, job: &str, notes: &mut Vec<Problem>) -> Result<bool, Refusal> {
     static CITES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(?:citation|bibdata|bibstyle)\{([^}]*)\}").unwrap());
     static DATA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\bibdata\{([^}]*)\}").unwrap());
     static NESTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\@input\{([^}]*)\}").unwrap());
@@ -370,23 +472,24 @@ async fn bibliography(w: &mut Workdir, run: &Runner, have: &[String], g: &Genera
         ("biber", SOURCE.captures_iter(b).map(|c| c[1].to_owned()).collect::<Vec<_>>(), b.clone())
     } else if let Some(d) = DATA.captures(&g.aux) {
         let mut all = g.aux.clone();
-        for c in NESTED.captures_iter(&g.aux) { if let Ok(b) = m.read(&join(out, &c[1])).await { all += &String::from_utf8_lossy(&b); } }
+        for c in NESTED.captures_iter(&g.aux) { if normalize(&c[1]) == c[1] && !c[1].starts_with(['/', '.']) && let Ok(b) = m.read(&join(out, &c[1]), MAX_TEXT).await { all += &String::from_utf8_lossy(&b); } }
         ("bibtex", d[1].split(',').map(|s| format!("{}.bib", s.trim().trim_end_matches(".bib"))).collect(), CITES.find_iter(&all).map(|x| x.as_str()).collect())
     } else { return Ok(false) };
-    let mut key = vec![(cited, 0, 0)];
+    let (mut key, dir, names) = (vec![(cited, 0, 0)], scope.dir, sources.clone());
     for s in sources {
         for d in [src, dir] { if let Ok(x) = m.stat(&if s.starts_with('/') { s.clone() } else { join(d, &s) }).await { key.push((s.clone(), x.mtime, x.size)); break; } }
     }
     if hash(&key) == w.bibliography { return Ok(false); }
+    scope.check(names.iter().map(String::as_str)).await?;
     w.bibliography = hash(&key);
     if !have.iter().any(|t| t == program) {
         notes.push(Problem::general(format!("{program} is not installed on this machine; the bibliography is missing.")));
         return Ok(false);
     }
-    let sep = if run.windows { ";" } else { ":" };
+    let sep = if m.id().is_windows() { ";" } else { ":" };
     let places = format!("{src}{sep}{dir}{sep}");
     let args = if program == "biber" { vec!["--noconf".into(), "--quiet".into(), format!("--input-directory={dir}"), job.to_owned()] } else { vec!["-terse".into(), job.to_owned()] };
-    let (_, said) = run.run(Cmd { dir: out, env: vec![("BIBINPUTS", places.clone()), ("BSTINPUTS", places), ("openout_any", "p".into())], program, args }).await?;
+    let (_, said) = run.run(Job::program(program, args).dir(out).env("BIBINPUTS", &*places).env("BSTINPUTS", places).env("openout_any", "p")).await?;
     // A missing entry shows up as an undefined citation; this is for the rest.
     for l in said.lines().filter(|l| l.contains("couldn't open") || l.starts_with("ERROR") || l.contains("error message")).take(5) { notes.push(Problem::general(format!("{program}: {}", l.trim()))); }
     Ok(true)
@@ -477,9 +580,8 @@ mod tests {
         assert_eq!(wanted_engine("\\usepackage{amsmath,fontspec}"), TexEngine::Xe);
         assert_eq!(wanted_engine("%\\usepackage{fontspec}\n\\usepackage[x]{graphicx}"), TexEngine::Pdf);
         assert_eq!(wanted_engine("\\directlua{x}"), TexEngine::Lua);
-        let c = Cmd { dir: "/it's", env: vec![("A", "b c".into())], program: "x", args: vec!["$(d)".into()] };
-        assert!(c.script(false).ends_with("cd '/it'\\''s' && A='b c' x '$(d)'"));
-        assert_eq!(Cmd { dir: "C:/My Docs", ..c }.script(true), "cd /d \"C:/My Docs\" && set \"A=b c\" && x \"$(d)\"");
+        assert_eq!(Job::program("x", ["$(d)"]).dir("/it's").env("A", "b c").to_sh(), "cd '/it'\\''s' || exit 127; export A='b c'; exec x '$(d)'");
+        assert!(belongs("/p/a/b.tex", "/p", "/p/a") && belongs("/p/x.tex", "/p", "/p/a") && !belongs("/p/.env", "/p", "/p/a") && !belongs("/q", "/p", "/p") && belongs("/h/.w/t/x", "/h/.w/t", "/h/.w/t"));
     }
 
     #[test]

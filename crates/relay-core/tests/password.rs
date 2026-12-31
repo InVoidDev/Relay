@@ -67,6 +67,10 @@ fn fixture(method: MethodKind, auth: Auth, answers: &[&[&str]]) -> Fx {
                 q.lock().unwrap().push(format!("{title}|{detail}|{}", prompts.len()));
                 queue.lock().unwrap().pop_front()
             }
+            Question::Server { user, says, prompts } => {
+                q.lock().unwrap().push(format!("server for {user}|{says}|{}", prompts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(",")));
+                queue.lock().unwrap().pop_front()
+            }
         });
     })).unwrap();
     let mut engine = Arc::try_unwrap(engine).ok().unwrap();
@@ -141,7 +145,7 @@ fn refusals_end_and_never_reveal_the_password() {
 fn several_prompts_are_asked_together() {
     let f = fixture(MethodKind::KeyboardInteractive, Auth::AskPassword, &[&[PASSWORD, "123456"]]);
     assert_eq!(f.connect(), ConnState::Online);
-    assert_eq!(*f.questions.lock().unwrap(), ["ada@box|Two steps|2"]);
+    assert_eq!(*f.questions.lock().unwrap(), ["server for ada|Two steps|Password:,Code:"]);
 }
 
 #[test]

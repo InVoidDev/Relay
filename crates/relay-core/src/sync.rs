@@ -43,7 +43,7 @@ pub async fn load(m: &dyn Machine, path: &str, limit: u64) -> FsResult<Loaded> {
         if before.size > limit {
             return Err(FsError::TooLarge(before.size));
         }
-        let data = m.read(path).await?;
+        let data = m.read(path, limit).await?;
         let stat = m.stat(path).await?;
         // Retry when a writer was active, rather than keep a torn read.
         // Special files such as /proc entries report a size of zero.
@@ -56,11 +56,15 @@ pub async fn load(m: &dyn Machine, path: &str, limit: u64) -> FsResult<Loaded> {
     Err(FsError::Other("the file keeps changing while it is being read".into()))
 }
 
+/// How much larger than ours another version may be to be looked at. Without
+/// a limit, a server could fill the memory of this computer.
+const SLACK: u64 = 512 << 20;
+
 /// What to require of the destination before writing.
 #[derive(Clone, Debug)]
 pub enum Expect {
-    /// The file must still be this version.
-    Version(Hash),
+    /// The file must still be this version, whose size was so.
+    Version(Hash, u64),
     /// Nothing may exist at the path.
     Absent,
 }
@@ -83,7 +87,7 @@ pub async fn save(m: &dyn Machine, path: &str, expect: Expect, data: &[u8]) -> F
         Err(e) => return Err(e),
     };
     let (stat, expected) = match (current, &expect) {
-        (None, Expect::Version(_)) => return Ok(Saved::Deleted),
+        (None, Expect::Version(..)) => return Ok(Saved::Deleted),
         (Some(_), Expect::Absent) => return Ok(Saved::Exists),
         (None, Expect::Absent) => {
             return match m.create_new(&target, data, None).await {
@@ -92,7 +96,7 @@ pub async fn save(m: &dyn Machine, path: &str, expect: Expect, data: &[u8]) -> F
                 Err(e) => Err(e),
             };
         }
-        (Some(s), Expect::Version(h)) => (s, *h),
+        (Some(s), Expect::Version(h, n)) => (s, (*h, SLACK.saturating_add(*n).saturating_add(data.len() as u64))),
     };
     if stat.kind != Kind::File {
         return Err(FsError::Other("not a regular file".into()));
@@ -149,8 +153,8 @@ pub async fn save(m: &dyn Machine, path: &str, expect: Expect, data: &[u8]) -> F
 }
 
 /// `None` when the file is still the expected version.
-async fn check(m: &dyn Machine, path: &str, expected: &Hash, ours: &[u8]) -> FsResult<Option<Saved>> {
-    match load(m, path, u64::MAX).await {
+async fn check(m: &dyn Machine, path: &str, (expected, limit): &(Hash, u64), ours: &[u8]) -> FsResult<Option<Saved>> {
+    match load(m, path, *limit).await {
         Ok(l) if l.base.hash == *expected => Ok(None),
         // Someone, possibly an earlier attempt of ours whose confirmation was
         // lost with the connection, already wrote exactly this content.
@@ -165,7 +169,7 @@ async fn finish(m: &dyn Machine, path: &str, data: &[u8]) -> FsResult<Saved> {
     let stat = m.stat(path).await?;
     if stat.size != data.len() as u64 {
         // Either the write was cut short or someone wrote right after us.
-        let l = load(m, path, u64::MAX).await?;
+        let l = load(m, path, SLACK.saturating_add(data.len() as u64)).await?;
         return Ok(if l.data == data { Saved::Ok(l.base) } else { Saved::Conflict(l) });
     }
     Ok(Saved::Ok(Base { hash: hash(data), stat }))
@@ -184,7 +188,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     async fn save_v(m: &LocalMachine, p: &str, base: &[u8], new: &[u8]) -> Saved {
-        save(m, p, Expect::Version(hash(base)), new).await.unwrap()
+        save(m, p, Expect::Version(hash(base), base.len() as u64), new).await.unwrap()
     }
 
     #[tokio::test]

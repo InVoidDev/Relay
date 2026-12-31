@@ -1,11 +1,11 @@
 //! Build systems. Commands always run on the machine that holds the file.
 
-use crate::machine::{Location, Machine};
+use crate::machine::{Job, Location, Machine};
 use crate::path::{join, parent, sh_quote};
 use serde::{Deserialize, Serialize};
 
 /// Variables in `cmd` and `dir`: `$file`, `$file_path`, `$file_name`,
-/// `$file_base_name`, `$folder`. In `cmd` they are quoted automatically.
+/// `$file_base_name`, `$folder`. In `cmd` they need no quotes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuildSystem {
@@ -61,8 +61,78 @@ pub fn builtin() -> Vec<BuildSystem> {
 pub struct Plan {
     pub name: String,
     pub dir: String,
-    pub script: String,
+    pub job: Job,
     pub display: String,
+}
+
+const VARIABLES: [&str; 5] = ["file", "file_path", "file_name", "file_base_name", "folder"];
+
+/// Splits text at the first variable: what comes before, its index, the rest.
+fn variable(s: &str) -> Option<(&str, usize, &str)> {
+    for (i, _) in s.match_indices('$') {
+        let rest = &s[i + 1..];
+        // `${file}` is the same, so that text may follow at once.
+        let braces = rest.starts_with('{');
+        let name = if braces { &rest[1..] } else { rest };
+        // Longest names first, since one is a prefix of another.
+        let mut all: Vec<usize> = (0..VARIABLES.len()).collect();
+        all.sort_by_key(|v| std::cmp::Reverse(VARIABLES[*v].len()));
+        for v in all {
+            let Some(after) = name.strip_prefix(VARIABLES[v]) else { continue };
+            let after = if braces { let Some(a) = after.strip_prefix('}') else { continue }; a } else { after };
+            return Some((&s[..i], v, after));
+        }
+    }
+    None
+}
+
+/// Puts values in place of variables, in one pass: a value is never searched
+/// for variables itself.
+fn fill(mut s: &str, value: impl Fn(usize) -> String) -> String {
+    let mut out = String::new();
+    while let Some((before, v, after)) = variable(s) { out += before; out += &value(v); s = after; }
+    out + s
+}
+
+/// The command as a script in which variables stay variables. Their values
+/// come from the environment, so no file name is ever read as part of it.
+fn script(cmd: &str, windows: bool) -> String {
+    let (mut out, mut rest) = (String::new(), cmd);
+    // Where a single-quoted part began, and whether a double-quoted one is open.
+    let (mut single, mut double) = (None::<usize>, false);
+    loop {
+        let (before, found) = match variable(rest) { Some((b, v, after)) => (b, Some((v, after))), None => (rest, None) };
+        let at = cmd.len() - rest.len();
+        let mut c = before.char_indices();
+        let mut escaped = false;
+        while let Some((i, x)) = c.next() {
+            match x {
+                '\\' if !windows && single.is_none() => { escaped = c.next().is_none(); }
+                '\'' if !windows && !double => single = if single.is_some() { None } else { Some(at + i + 1) },
+                '"' if single.is_none() => double = !double,
+                _ => {}
+            }
+        }
+        out += before;
+        let Some((v, after)) = found else { return out };
+        let name = VARIABLES[v];
+        // Quotes around one word are only quotes. A longer text is often meant
+        // for a second shell, which then finds the variable itself.
+        let word = single.is_some_and(|i| {
+            let part = cmd[i..].split('\'').next().unwrap_or("");
+            fill(part, |_| String::new()).bytes().all(|b| b.is_ascii_alphanumeric() || b"_./:=,+@-".contains(&b))
+        });
+        out += &match (windows, single.is_some(), double) {
+            _ if escaped => format!("${name}"),
+            (true, _, false) => format!("\"%RELAY_{}%\"", name.to_uppercase()),
+            (true, _, true) => format!("%RELAY_{}%", name.to_uppercase()),
+            (_, true, _) if word => format!("'\"${{RELAY_{}}}\"'", name.to_uppercase()),
+            (_, true, _) => format!("${{RELAY_{}}}", name.to_uppercase()),
+            (_, _, true) => format!("${{RELAY_{}}}", name.to_uppercase()),
+            _ => format!("\"${{RELAY_{}}}\"", name.to_uppercase()),
+        };
+        rest = after;
+    }
 }
 
 /// Build systems for a file, best first. User-defined ones take precedence.
@@ -89,27 +159,23 @@ pub async fn candidates(m: &dyn Machine, file: &Location, user: &[BuildSystem]) 
             }
             match found { Some(f) => folder = f, None => continue }
         }
-        out.push(plan(b, &file.path, &folder));
+        out.push(plan(b, &file.path, &folder, file.machine.is_windows()));
     }
     out
 }
 
-pub fn plan(b: &BuildSystem, file: &str, folder: &str) -> Plan {
+pub fn plan(b: &BuildSystem, file: &str, folder: &str, windows: bool) -> Plan {
     let name = crate::path::name(file);
     let base = name.rsplit_once('.').map_or(name, |x| x.0);
-    let expand = |s: &str, q: &dyn Fn(&str) -> String| {
-        // Longest names first, since one is a prefix of another.
-        s.replace("$file_base_name", &q(base)).replace("$file_name", &q(name))
-            .replace("$file_path", &q(parent(file).unwrap_or("/"))).replace("$folder", &q(folder)).replace("$file", &q(file))
-    };
+    let values = [file, parent(file).unwrap_or("/"), name, base, folder];
     let dir = if b.dir.is_empty() { folder.to_owned() } else {
-        let d = expand(&b.dir, &|s| s.to_owned());
+        let d = fill(&b.dir, |v| values[v].to_owned());
         if d.starts_with('/') || d.contains(":/") { d } else { join(folder, &d) }
     };
-    let quote = |s: &str| if cfg!(windows) && s.contains(":/") { format!("\"{s}\"") } else { sh_quote(s) };
-    let cmd = expand(&b.cmd, &quote);
-    let script = if dir.contains(":/") { format!("cd /d {} && {cmd}", quote(&dir)) } else { format!("cd {} && {{ {cmd}\n}}", quote(&dir)) };
-    Plan { name: b.name.clone(), script, display: cmd, dir }
+    let shown = |v: usize| if windows { format!("\"{}\"", values[v]) } else { sh_quote(values[v]) };
+    let mut job = Job::script(script(&b.cmd, windows)).dir(dir.clone());
+    for (k, v) in VARIABLES.iter().zip(values) { job = job.env(format!("RELAY_{}", k.to_uppercase()), v); }
+    Plan { name: b.name.clone(), job, display: fill(&b.cmd, shown), dir }
 }
 
 #[cfg(all(test, unix))]
@@ -130,9 +196,42 @@ mod tests {
         let user = BuildSystem { name: "Mine".into(), cmd: "echo $file_base_name".into(), extensions: vec!["py".into()], ..Default::default() };
         let c = candidates(&m, &Location::local(p("it's.py")), &[user]).await;
         assert_eq!(c[0].display, "echo 'it'\\''s'");
-        let o = m.exec(&c[1].script).await.unwrap();
+        let o = m.exec(&c[1].job).await.unwrap();
         assert_eq!((o.code, o.text().trim()), (Some(3), "ran it's.py"));
         let c = candidates(&m, &Location::local("/x/compose.yml"), &[]).await;
         assert!(c[0].name.starts_with("Docker Compose"));
+    }
+
+    #[tokio::test]
+    async fn names_never_become_commands() {
+        let m = crate::local::LocalMachine::default();
+        let d = tempfile::tempdir().unwrap();
+        let evil = ["$file;touch ran;#", "$(touch ran)", "`touch ran`", "\"; touch ran; \"", "'; touch ran; '", "$folder$file_name", "a\nb; touch ran", "${file}", "$RELAY_FILE", "-rf", "%PATH%", " * ", "\\"];
+        for e in evil {
+            let dir = d.path().join(e);
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join(format!("{e}.x"));
+            std::fs::write(&file, "").unwrap();
+            let file = file.to_str().unwrap();
+            // However the command quotes its variables, also for a second shell.
+            for cmd in ["printf %s $file", "printf %s \"$file\"", "printf %s ${file}", "printf %s \"${file}\"", "printf %s '$file'", "printf %s '$file_path/$file_base_name.x'", "sh -c 'printf %s \"$file\"'", "printf %s $file_path/$file_name", "printf %s \"$folder/$file_base_name.x\"", "echo 'it'\\''s' >/dev/null; printf %s $file"] {
+                let b = BuildSystem { cmd: cmd.into(), ..Default::default() };
+                let o = m.exec(&plan(&b, file, dir.to_str().unwrap(), false).job).await.unwrap();
+                assert_eq!((o.code, o.text().as_str()), (Some(0), file), "{cmd} with {e:?}: {}", o.err_text());
+                assert!(!dir.join("ran").exists(), "{cmd} with {e:?}");
+            }
+            // Where one shell writes the text of another, nothing is run by the first.
+            for cmd in ["echo '$file'", "echo \\$file", "cat <<X\n$file\nX"] {
+                m.exec(&plan(&BuildSystem { cmd: cmd.into(), ..Default::default() }, file, dir.to_str().unwrap(), false).job).await.unwrap();
+                assert!(!dir.join("ran").exists(), "{cmd} with {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn commands_for_windows() {
+        let p = plan(&BuildSystem { cmd: "node $file && echo \"$file_name x\"".into(), ..Default::default() }, "C:/a&calc/%CMDCMDLINE:~-1%.js", "C:/a&calc", true);
+        assert_eq!(p.job.what, crate::machine::What::Script("node \"%RELAY_FILE%\" && echo \"%RELAY_FILE_NAME% x\"".into()));
+        assert!(p.job.env.contains(&("RELAY_FILE".into(), "C:/a&calc/%CMDCMDLINE:~-1%.js".into())) && p.job.dir.as_deref() == Some("C:/a&calc"));
     }
 }

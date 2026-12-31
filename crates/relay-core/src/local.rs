@@ -64,21 +64,83 @@ async fn apply_mode(_: &str, _: Option<u32>) -> FsResult<()> {
     Ok(())
 }
 
-/// The interpreter for scripts: `sh` where it exists, `cmd` on plain Windows.
-fn shell(script: &str) -> tokio::process::Command {
+/// Turns a job into a process. Programs are looked up in `PATH` only, never in
+/// the folder they are to work in, and start without a shell.
+fn command(j: &Job) -> tokio::process::Command {
     let mut c;
-    if cfg!(windows) {
-        c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(script);
-    } else {
-        c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(script);
+    match &j.what {
+        #[cfg(windows)]
+        What::Script(s) => {
+            c = tokio::process::Command::new("cmd");
+            // `cmd` has quoting rules of its own; it gets the text as it is.
+            c.raw_arg(format!("/D /V:OFF /S /C \"{s}\""));
+        }
+        #[cfg(not(windows))]
+        What::Script(_) => { c = tokio::process::Command::new("sh"); c.arg("-c").arg(j.to_sh()); }
+        #[cfg(not(windows))]
+        What::Program(..) if !j.before.is_empty() => { c = tokio::process::Command::new("sh"); c.arg("-c").arg(j.to_sh()); }
+        What::Program(p, args) => { c = tokio::process::Command::new(p); c.args(args); }
+    }
+    if let Some(d) = &j.dir { c.current_dir(d); }
+    c.envs(j.env.iter().map(|(k, v)| (k, v)));
+    #[cfg(windows)]
+    {
+        // Neither `cmd` nor what it starts may prefer programs that lie in a project.
+        c.env("NoDefaultCurrentDirectoryInExePath", "1");
+        c.creation_flags(0x0800_0000); // no console window
     }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     c.process_group(0);
     c.kill_on_drop(true);
     c
+}
+
+/// The full path of a program, as Windows would find it in `PATH`.
+#[cfg(windows)]
+pub fn find_program(name: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).filter(|d| d.is_absolute()).map(|d| d.join(format!("{name}.exe"))).find(|p| p.is_file())
+}
+
+fn too_large(limit: usize) -> FsError { FsError::Other(format!("a command wrote more than {} MB and was stopped", limit >> 20)) }
+
+/// Opens `path`, which must be canonical and below the canonical `root`,
+/// without following any link that has appeared since.
+#[cfg(unix)]
+fn open_below(root: &str, path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut at: OwnedFd = std::fs::File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(root)?.into();
+    let parts: Vec<&str> = crate::path::relative(path, root).split('/').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        let name = std::ffi::CString::new(*part)?;
+        let dir = if i + 1 < parts.len() { libc::O_DIRECTORY } else { 0 };
+        // A pipe must not block the reader for ever.
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | dir;
+        // SAFETY: `at` is open, `name` ends with a zero, and the result is owned by nobody else.
+        at = unsafe {
+            let fd = libc::openat(at.as_raw_fd(), name.as_ptr(), flags);
+            if fd < 0 { return Err(std::io::Error::last_os_error()); }
+            OwnedFd::from_raw_fd(fd)
+        };
+    }
+    Ok(at.into())
+}
+
+/// Opens `path` and refuses if the file turns out to be outside of `root`.
+#[cfg(windows)]
+fn open_below(root: &str, path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetFinalPathNameByHandleW(file: *mut std::ffi::c_void, path: *mut u16, len: u32, flags: u32) -> u32; }
+    let f = std::fs::File::open(path)?;
+    let mut b = vec![0u16; 32768];
+    // SAFETY: the handle is open and the buffer as long as stated.
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle().cast(), b.as_mut_ptr(), b.len() as u32, 0) } as usize;
+    if n == 0 || n >= b.len() { return Err(std::io::Error::last_os_error()); }
+    let real = crate::path::from_native(std::path::Path::new(&String::from_utf16_lossy(&b[..n])));
+    if !crate::path::is_within(&real.to_lowercase(), &root.to_lowercase()) { return Err(std::io::ErrorKind::PermissionDenied.into()); }
+    Ok(f)
 }
 
 #[async_trait]
@@ -111,8 +173,17 @@ impl Machine for LocalMachine {
         .map_err(FsError::other)?
     }
 
-    async fn read(&self, path: &str) -> FsResult<Vec<u8>> {
-        Ok(tokio::fs::read(path).await?)
+    async fn read(&self, path: &str, limit: u64) -> FsResult<Vec<u8>> {
+        read_all(tokio::fs::File::open(path).await?, limit).await
+    }
+
+    async fn read_below(&self, root: &str, path: &str, limit: u64) -> FsResult<(String, Vec<u8>)> {
+        let (root, at) = (self.canonicalize(root).await?, self.canonicalize(path).await?);
+        if !crate::path::is_within(&at, &root) { return Err(FsError::PermissionDenied); }
+        let to = at.clone();
+        let f = tokio::task::spawn_blocking(move || open_below(&root, &to)).await.map_err(FsError::other)??;
+        if !f.metadata()?.is_file() { return Err(FsError::PermissionDenied); }
+        Ok((at, read_all(tokio::fs::File::from_std(f), limit).await?))
     }
 
     async fn canonicalize(&self, path: &str) -> FsResult<String> {
@@ -176,18 +247,28 @@ impl Machine for LocalMachine {
         Ok(Box::new(new_file_options(mode).open(path).await?))
     }
 
-    async fn exec(&self, script: &str) -> FsResult<ExecOutput> {
-        let out = shell(script).output().await?;
-        Ok(ExecOutput { code: out.status.code(), stdout: out.stdout, stderr: out.stderr })
+    async fn exec(&self, job: &Job) -> FsResult<ExecOutput> {
+        let mut child = command(job).spawn()?;
+        let pid = child.id();
+        let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let (limit, mut o) = (job.limit, ExecOutput::default());
+        let work = async {
+            tokio::try_join!(take(&mut out, &mut o.stdout, limit), take(&mut err, &mut o.stderr, limit))?;
+            o.code = child.wait().await?.code();
+            Ok(())
+        };
+        let r = tokio::time::timeout(job.time, work).await.unwrap_or_else(|_| Err(FsError::Other(format!("a command did not finish within {} s and was stopped", job.time.as_secs()))));
+        if r.is_err() { terminate_group(pid, true); }
+        r.map(|()| o)
     }
 
     async fn spawn(
         &self,
-        script: &str,
+        job: &Job,
         out: mpsc::Sender<ProcEvent>,
         mut cancel: watch::Receiver<bool>,
     ) -> FsResult<()> {
-        let mut child = shell(script).spawn()?;
+        let mut child = command(job).spawn()?;
         let pid = child.id();
         let pump = |mut r: Box<dyn tokio::io::AsyncRead + Send + Unpin>, tx: mpsc::Sender<ProcEvent>| {
             tokio::spawn(async move {
@@ -222,6 +303,18 @@ impl Machine for LocalMachine {
     }
 }
 
+async fn read_all(f: tokio::fs::File, limit: u64) -> FsResult<Vec<u8>> {
+    let mut v = Vec::new();
+    f.take(limit.saturating_add(1)).read_to_end(&mut v).await?;
+    if v.len() as u64 > limit { Err(FsError::TooLarge(v.len() as u64)) } else { Ok(v) }
+}
+
+/// Reads to the end, but no more than `limit` bytes.
+async fn take(r: &mut (impl tokio::io::AsyncRead + Unpin), v: &mut Vec<u8>, limit: usize) -> FsResult<()> {
+    r.take(limit as u64 + 1).read_to_end(v).await?;
+    if v.len() > limit { Err(too_large(limit)) } else { Ok(()) }
+}
+
 /// Stops the command and everything it started.
 fn terminate_group(pid: Option<u32>, force: bool) {
     let Some(pid) = pid else { return };
@@ -232,7 +325,9 @@ fn terminate_group(pid: Option<u32>, force: bool) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("taskkill");
+        c.creation_flags(0x0800_0000);
         c.args(["/T", "/PID", &pid.to_string()]);
         if force {
             c.arg("/F");

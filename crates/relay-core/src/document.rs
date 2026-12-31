@@ -107,7 +107,7 @@ impl Document {
 
     fn expect(&self) -> Expect {
         match &self.base {
-            Some(b) if !self.missing => Expect::Version(b.hash),
+            Some(b) if !self.missing => Expect::Version(b.hash, b.stat.size),
             _ => Expect::Absent,
         }
     }
@@ -122,7 +122,7 @@ impl Document {
 
     /// `replace` is the version the user agreed to overwrite, if any.
     pub fn save_as(&mut self, location: Location, replace: Option<Base>) -> Result<SaveJob, TextError> {
-        let expect = replace.map_or(Expect::Absent, |b| Expect::Version(b.hash));
+        let expect = replace.map_or(Expect::Absent, |b| Expect::Version(b.hash, b.stat.size));
         let r = self.job(location, expect, self.buffer.text(), self.buffer.revision());
         self.saving = r.is_ok();
         r

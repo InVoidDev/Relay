@@ -88,10 +88,33 @@ pub fn normalize(p: &str) -> String {
     if absolute { format!("/{s}") } else { s }
 }
 
-/// A file name must be a single, non-special path component.
-pub fn is_valid_name(n: &str) -> bool {
+/// Whether `n` is the name of one thing in a folder. Whatever a machine lists
+/// has to pass this before it becomes part of a path.
+pub fn is_component(n: &str) -> bool {
     !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\0'])
-        && !(cfg!(windows) && n.contains(['\\', ':', '*', '?', '"', '<', '>', '|']))
+}
+
+/// Whether something of this name can be created. On Windows some names lead
+/// elsewhere: `a\..\b`, `C:x`, `file:stream`, devices like `NUL`, and names
+/// whose end is cut off.
+pub fn is_valid_name(n: &str, windows: bool) -> bool {
+    if !is_component(n) { return false; }
+    if !windows { return true; }
+    let stem = n.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|d| matches!(d, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+    let device = matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT");
+    !device && !n.ends_with(['.', ' ']) && !n.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) && !n.contains(|c: char| c < ' ')
+}
+
+/// The path that an address in a document means, if it can be one. Windows
+/// would take some for a computer in the network, and sign in there: `/\\host/x`.
+pub fn from_address(p: &str, windows: bool) -> Option<String> {
+    if !windows { return Some(normalize(p)); }
+    let p = normalize(p);
+    let p = p.trim_start_matches('/');
+    let (drive, rest) = p.split_once('/')?;
+    let letter = drive.len() == 2 && drive.ends_with(':') && drive.as_bytes()[0].is_ascii_alphabetic();
+    (letter && rest.split('/').all(|c| is_valid_name(c, true))).then(|| p.to_owned())
 }
 
 /// Quotes `s` as one word for POSIX shells and fish.
@@ -120,6 +143,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn addresses_stay_on_this_computer() {
+        for (p, want) in [("/C:/a/../b/x y.png", Some("C:/b/x y.png")), ("C:/a/x.png", Some("C:/a/x.png")), ("/\\host/share/x.png", None), ("/\\\\host\\share\\x", None), ("//host/share/x", None), ("/host/x", None),
+            ("/C:/a/..\\..\\x", None), ("/C:/a/x.png:stream", None), ("/C:/a/NUL", None), ("/C:/../\\\\host/x", None), ("/?/UNC/host/x", None), ("", None)] {
+            assert_eq!(from_address(p, true).as_deref(), want, "{p}");
+        }
+        assert_eq!(from_address("/a/b/../c\\d", false).unwrap(), "/a/c\\d");
+    }
+
+    #[test]
     fn components() {
         assert_eq!(parent("/a/b"), Some("/a"));
         assert_eq!(parent("/a"), Some("/"));
@@ -134,6 +166,14 @@ mod tests {
         assert_eq!(relative("/a/b/c", "/a"), "b/c");
         assert_eq!(normalize("/a/./b/../c"), "/a/c");
         assert_eq!(normalize("/../a"), "/a");
+    }
+
+    #[test]
+    fn names() {
+        for n in ["", ".", "..", "a/b", "../x", "/x", "a\0"] { assert!(!is_component(n) && !is_valid_name(n, false), "{n:?}"); }
+        for n in ["a", "...", "a:b", "a\\b", "-x", " "] { assert!(is_component(n) && is_valid_name(n, false), "{n:?}"); }
+        for n in ["..\\x", "C:x", "a:stream", "nul", "NUL.txt", "com1", "Lpt9.a.b", "aux .c", "a.", "a ", "a\u{1}", "x?"] { assert!(!is_valid_name(n, true), "{n:?}"); }
+        for n in ["a.txt", ".git", "comb", "com10", "console", "nullable.rs"] { assert!(is_valid_name(n, true), "{n:?}"); }
     }
 
     #[cfg(unix)]

@@ -80,7 +80,7 @@ impl History {
     pub fn new(state: &Path, max_versions: usize, days: u64) -> std::io::Result<Self> {
         let dir = state.join("history");
         private_dir(&dir)?;
-        Ok(Self { dir, max_versions, max_age: Duration::from_secs(days * 86400) })
+        Ok(Self { dir, max_versions: max_versions.max(1), max_age: Duration::from_secs(days * 86400) })
     }
 
     fn folder(&self, l: &Location) -> PathBuf {
@@ -100,19 +100,32 @@ impl History {
             }
         let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         write_atomic(&dir.join(format!("{ms:015}-{label}")), data)?;
-        let now = SystemTime::now();
-        for (i, old) in v.iter().enumerate() {
-            let expired = now.duration_since(old.time).is_ok_and(|a| a > self.max_age);
-            if i + 1 >= self.max_versions || expired {
-                let _ = std::fs::remove_file(&old.path);
-            }
-        }
+        self.prune(v, self.max_versions - 1);
         Ok(())
     }
 
+    fn prune(&self, v: Vec<Version>, keep: usize) {
+        let now = SystemTime::now();
+        for (i, old) in v.iter().enumerate() {
+            let expired = now.duration_since(old.time).is_ok_and(|a| a > self.max_age);
+            if i >= keep || expired { let _ = std::fs::remove_file(&old.path); }
+        }
+    }
+
+    /// Removes the old versions of all files, also of those never saved again.
+    pub fn clean(&self) {
+        for d in std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter(|d| d.file_type().is_ok_and(|t| t.is_dir())) {
+            self.prune(Self::inside(&d.path()), self.max_versions);
+            // Succeeds only for empty ones.
+            let _ = std::fs::remove_dir(d.path());
+        }
+    }
+
     /// Newest first.
-    pub fn versions(&self, l: &Location) -> Vec<Version> {
-        let mut v: Vec<Version> = std::fs::read_dir(self.folder(l))
+    pub fn versions(&self, l: &Location) -> Vec<Version> { Self::inside(&self.folder(l)) }
+
+    fn inside(dir: &Path) -> Vec<Version> {
+        let mut v: Vec<Version> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
@@ -148,6 +161,27 @@ mod tests {
         let v: Vec<_> = h.versions(&l).iter().map(|v| std::fs::read_to_string(&v.path).unwrap()).collect();
         assert_eq!(v, ["d", "c", "b"]);
         assert!(h.versions(&Location::new(crate::MachineId("srv".into()), "/x")).is_empty());
+    }
+
+    #[test]
+    fn old_versions_go_even_if_the_file_is_never_saved_again() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::new(d.path(), 3, 30).unwrap();
+        let (gone, kept) = (Location::local("/gone"), Location::local("/kept"));
+        for l in [&gone, &kept] { h.record(l, b"new", "saved").unwrap(); }
+        let old = |l: &Location, days: u64| {
+            let ms = (SystemTime::now() - Duration::from_secs(days * 86400)).duration_since(UNIX_EPOCH).unwrap().as_millis();
+            std::fs::write(h.folder(l).join(format!("{ms:015}-saved")), "old").unwrap();
+        };
+        old(&kept, 31);
+        old(&kept, 29);
+        std::fs::remove_file(&h.versions(&gone)[0].path).unwrap();
+        old(&gone, 400);
+        std::fs::write(d.path().join("history/note"), "not ours").unwrap();
+        std::fs::write(h.folder(&kept).join("note"), "not ours").unwrap();
+        h.clean();
+        assert_eq!(h.versions(&kept).len(), 2);
+        assert!(!h.folder(&gone).exists() && d.path().join("history/note").exists() && h.folder(&kept).join("note").exists());
     }
 
     #[test]

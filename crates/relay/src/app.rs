@@ -118,7 +118,12 @@ pub struct Transfer {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Global { workspace: String, order: Vec<String>, recent: Vec<Location>, window: Option<[f32; 2]> }
+struct Global { workspace: String, order: Vec<String>, recent: Vec<Location>, window: Option<[f32; 2]>, trust: Vec<Trust> }
+
+/// Something the user has allowed for a folder, once and for all. If it depends
+/// on more, like programs that would run, `what` lists what was shown.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Trust { kind: String, place: Location, #[serde(default)] what: Vec<String> }
 
 pub struct App {
     pub ctx: egui::Context,
@@ -177,6 +182,8 @@ pub struct App {
     session_dirty: bool,
     last_poll: Instant,
     last_activity: Instant,
+    /// The same by the clock, which goes on while the computer sleeps.
+    pub active_at: std::time::SystemTime,
     quitting: bool,
     pub font: String,
     /// How `panes` divide `pane_area`.
@@ -205,6 +212,9 @@ impl App {
         let store = Store::new(&dirs.config)?;
         let recovery = Arc::new(Recovery::new(&dirs.state)?);
         let history = Arc::new(History::new(&dirs.state, settings.history_versions.max(1), settings.history_days.max(1))?);
+        let h = history.clone();
+        // At once and then daily, as Relay may run for weeks.
+        std::thread::Builder::new().name("history".into()).spawn(move || loop { h.clean(); std::thread::sleep(Duration::from_secs(86400)); })?;
         let mut spaces = store.list();
         spaces.sort_by_key(|s| global.order.iter().position(|o| *o == s.0).unwrap_or(usize::MAX));
         let ws = store.load(&global.workspace).or_else(|| spaces.first().and_then(|w| store.load(&w.0)))
@@ -221,7 +231,7 @@ impl App {
             terms: vec![], term_active: 0, term_focus: false, web_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), latex: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
-            last_activity: now, quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
+            last_activity: now, active_at: std::time::SystemTime::now(), quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
             #[cfg(test)]
             on_ask: None,
         };
@@ -347,6 +357,24 @@ impl App {
         }
     }
 
+    /// Locks the vault if nobody has used Relay for long, or tells when to look again.
+    fn lock_if_idle(&mut self) -> Option<Duration> {
+        let limit = Duration::from_secs(self.settings.autolock().checked_mul(60).filter(|l| *l > 0)?);
+        // A worker is using it, which may take a moment.
+        let Ok(open) = self.engine.vault.try_lock().map(|v| v.unlocked()) else { return Some(Duration::from_secs(1)) };
+        if !open { return None; }
+        let idle = self.last_activity.elapsed().max(self.active_at.elapsed().unwrap_or_default());
+        if idle < limit { return Some(limit - idle + Duration::from_millis(100)); }
+        self.lock_vault("Vault locked after a time without use");
+        None
+    }
+    pub fn lock_vault(&mut self, why: &str) {
+        self.engine.vault.lock().unwrap().lock();
+        // This window holds a copy of what is being edited.
+        self.dialogs.retain(|d| !matches!(d, Dialog::VaultManager(_)));
+        self.note(why);
+    }
+
     /// Runs `then` once the vault is unlocked, asking for the password if needed.
     pub fn with_vault(&mut self, then: Action) {
         let (exists, open) = { let v = self.engine.vault.lock().unwrap(); (v.exists(), v.unlocked()) };
@@ -381,6 +409,11 @@ impl App {
                 let docs: Vec<DocId> = self.docs.iter().filter(|d| d.1.d.location.as_ref().is_some_and(|l| l.machine == id)).map(|d| *d.0).collect();
                 self.check_visible_views();
                 for d in docs { if self.is_placeholder(d) { self.fill_placeholder(d); } else { self.check(d, true); self.refresh_doc_git(d); } }
+            }
+            // Lost while the vault was locked: once it is open, go on.
+            ConnState::Offline { error: Some(e) } if e.contains("vault is locked") && self.needs_vault(&id.0, 0) && self.engine.vault.try_lock().is_ok_and(|v| !v.unlocked()) => {
+                self.metrics.remove(&id);
+                self.connect(&id);
             }
             ConnState::Offline { error: Some(e) } => {
                 let t = self.engine.title(&id);
@@ -544,6 +577,22 @@ impl App {
         self.global.recent.retain(|r| r != l);
         self.global.recent.insert(0, l.clone());
         self.global.recent.truncate(20);
+    }
+    /// Whether the user has allowed `kind` for this place, including all of `what`.
+    pub fn trusts(&self, kind: &str, place: &Location, what: &[String]) -> bool {
+        self.global.trust.iter().any(|t| t.kind == kind && t.place == *place && what.iter().all(|w| t.what.contains(w)))
+    }
+    pub fn trust(&mut self, kind: &str, place: Location, what: Vec<String>) {
+        self.global.trust.retain(|t| t.kind != kind || t.place != place);
+        self.global.trust.push(Trust { kind: kind.into(), place, what });
+        self.save_global();
+    }
+    pub fn trusts_any(&self) -> bool { !self.global.trust.is_empty() }
+    pub fn trust_nothing(&mut self) {
+        self.global.trust.clear();
+        self.save_global();
+        // What is open goes by the new state too.
+        self.previews.web.clear();
     }
     pub fn recent(&self) -> &[Location] { &self.global.recent }
 
@@ -1175,9 +1224,12 @@ impl App {
         }
         if focused { let w = Duration::from_secs(4); wake = Some(wake.map_or(w, |x| x.min(w))); }
 
-        if self.ctx.input(|i| !i.events.is_empty()) { self.last_activity = now; self.session_dirty = true; }
-        let limit = self.settings.vault_lock_minutes * 60;
-        if limit > 0 && self.last_activity.elapsed().as_secs() > limit { self.engine.vault.lock().unwrap().lock(); }
+        if self.ctx.input(|i| !i.events.is_empty()) {
+            // Input after a long sleep must not count before the vault is locked.
+            self.lock_if_idle();
+            (self.last_activity, self.active_at, self.session_dirty) = (now, std::time::SystemTime::now(), true);
+        }
+        if let Some(w) = self.lock_if_idle() { wake = Some(wake.map_or(w, |x| x.min(w))); }
 
         self.toasts.retain(|t| t.until > now);
         if let Some(t) = self.toasts.iter().map(|t| t.until).min() { let w = t - now + Duration::from_millis(20); wake = Some(wake.map_or(w, |x| x.min(w))); }

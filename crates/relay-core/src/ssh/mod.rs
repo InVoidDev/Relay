@@ -95,12 +95,25 @@ pub enum Question {
         host: String,
         algorithm: String,
         fingerprint: String,
-        /// The host is known, but with a key of a different type.
-        other_type_known: bool,
+        /// Too short to withstand an effort to forge it.
+        weak: bool,
     },
     /// Each prompt is a label and whether the answer may be shown.
     Secrets { title: String, detail: String, prompts: Vec<(String, bool)> },
+    /// The same, but asked by the server in its own words.
+    Server { user: String, says: String, prompts: Vec<(String, bool)> },
 }
+
+/// Text of a server's choice, made fit to be shown: without characters that
+/// control or reorder, and not longer than `most`.
+fn plain(s: &str, most: usize) -> String {
+    let hidden = |c: char| (c.is_control() && c != '\n') || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let s: String = s.replace("\r\n", "\n").chars().filter(|c| !hidden(*c)).collect();
+    let s = s.trim();
+    if s.chars().count() > most { s.chars().take(most).chain(['…']).collect() } else { s.into() }
+}
+/// The same on one line.
+fn quoted(s: &str, most: usize) -> String { plain(&s.split_whitespace().collect::<Vec<_>>().join(" "), most) }
 
 #[async_trait]
 pub trait Prompter: Send + Sync {
@@ -140,6 +153,8 @@ pub enum SshError {
          Presented key: {fingerprint}"
     )]
     HostKeyChanged { host: String, location: String, fingerprint: String },
+    #[error("{0} and Relay have no secure method in common ({1}). The server's SSH software may be very old")]
+    NoCommon(String, String),
     #[error("the host key of {0} has been revoked")]
     HostKeyRevoked(String),
     #[error("host key verification was declined")]
@@ -161,6 +176,6 @@ impl SshError {
 
 impl From<russh::Error> for SshError {
     fn from(e: russh::Error) -> Self {
-        SshError::Protocol(e.to_string())
+        SshError::Protocol(quoted(&e.to_string(), 300))
     }
 }

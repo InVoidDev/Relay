@@ -44,7 +44,7 @@ impl Previews {
     /// Ends all browsers and waits until their files are gone.
     pub fn end(&mut self) { for (_, w) in self.web.drain() { w.page.end(); } }
     /// Ends previews whose tab no longer shows one.
-    pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.web.retain(|k, w| { w.pace(); tabs.contains(k) }); self.svg.retain(|k, _| tabs.contains(k)); }
+    pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.web.retain(|k, w| { w.pace(); tabs.contains(k) }); crate::web_view::rest_old(&mut self.web); self.svg.retain(|k, _| tabs.contains(k)); }
 }
 
 /// The engine for Markdown runs in a process of its own, which is this program.
@@ -58,15 +58,52 @@ fn engine() -> relay_preview::Place {
 
 /// Reads files of the document's own machine, inside its folder only.
 pub fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fetch {
+    fetch_with(rt, move |p| { let (m, root) = (m.clone(), root.clone()); async move {
+        // Judged by its name first: with some, already looking for the file would tell others about it.
+        let p = path::from_address(&p, m.id().is_windows()).filter(|p| path::is_within(p, &root))?;
+        Some(m.read_below(&root, &p, MAX_RESOURCE).await.ok()?.1)
+    } })
+}
+
+/// The same for pages with scripts, which could show or pass on what they read:
+/// nothing hidden, no keys, and without consent only the page's own folder.
+/// `wanted` is told of files that exist elsewhere below `root`.
+pub fn page_fetcher(m: Arc<dyn Machine>, root: String, near: String, all: bool, rt: tokio::runtime::Handle, wanted: impl Fn(String) + Send + Sync + 'static) -> Fetch {
+    let wanted = Arc::new(wanted);
+    fetch_with(rt, move |p| {
+        let (m, root, near, wanted) = (m.clone(), root.clone(), near.clone(), wanted.clone());
+        async move {
+            let p = path::from_address(&p, m.id().is_windows())?;
+            // In a home folder, or above, only what is right beside the page.
+            let broad = m.home().await.is_ok_and(|h| path::is_within(&h, &near));
+            let beside = |p: &str, near: &str| path::is_within(p, near) && (!broad || path::parent(p) == Some(near));
+            if !all && !beside(&p, &near) {
+                // Folders are asked for by mistake only.
+                if path::is_within(&p, &root) && m.stat(&p).await.is_ok_and(|s| s.kind == relay_core::machine::Kind::File) { wanted(p); }
+                return None;
+            }
+            let base = if all { root } else { near };
+            let (real, data) = m.read_below(&base, &p, MAX_RESOURCE).await.ok()?;
+            // Judged by where links have led. What contains the page itself is no secret to it.
+            let base = m.canonicalize(&base).await.ok()?;
+            if !all && !beside(&real, &base) { return None; }
+            (!private(path::relative(&real, &base))).then_some(data)
+        }
+    })
+}
+
+/// Whether a file is likely to hold secrets, by its name.
+fn private(p: &str) -> bool {
+    let name = path::name(p).to_lowercase();
+    p.split('/').any(|c| c.starts_with('.'))
+        || matches!(path::extension(&name), "pem" | "key" | "p12" | "pfx" | "p8" | "kdbx" | "kdb" | "jks" | "keystore" | "ppk" | "ovpn" | "asc" | "gpg" | "tfstate" | "tfvars" | "env" | "htpasswd")
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials", "secrets"].iter().any(|n| name == *n || name.starts_with(&format!("{n}.")) || name.starts_with(&format!("{n}_")))
+}
+
+fn fetch_with<T: Future<Output = Option<Vec<u8>>> + Send + 'static>(rt: tokio::runtime::Handle, load: impl Fn(String) -> T + Send + Sync + 'static) -> Fetch {
     Arc::new(move |p, reply| {
-        let (m, root) = (m.clone(), root.clone());
+        let load = load(p);
         rt.spawn(async move {
-            let load = async {
-                // Links must not lead out of the folder either.
-                let (root, p) = (m.canonicalize(&root).await.ok()?, m.canonicalize(&path::normalize(&p)).await.ok()?);
-                if !path::is_within(&p, &root) || m.stat(&p).await.ok()?.size > MAX_RESOURCE { return None; }
-                m.read(&p).await.ok()
-            };
             let r = load.await;
             let _ = tokio::task::spawn_blocking(move || reply(r)).await;
         });
@@ -159,13 +196,15 @@ fn on_event(a: &mut App, tab: u64, e: Event) {
         Event::Failed(e) => { l.error = Some(e); l.frame = None; }
         Event::Link(u) => {
             let base = a.docs.get(&l.doc).and_then(|d| d.d.location.as_ref()?.parent());
+            // An address without a scheme leads to the network too.
+            let u = if u.starts_with("//") { format!("https:{u}") } else { u };
             if u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:") {
                 let text = format!("Open this address in your browser?\n\n{u}");
                 a.confirm("Open link?", text, "Open", move |a| a.ctx.open_url(egui::OpenUrl::new_tab(u)));
             } else if let Some(b) = base && !u.contains(':') {
                 let p = u.split(['#', '?']).next().unwrap_or("").replace("%20", " ");
-                let to = if p.starts_with('/') { p } else { path::normalize(&path::join(&b.path, &p)) };
-                a.open(Location::new(b.machine, to));
+                let to = path::from_address(&if p.starts_with('/') { p } else { path::join(&b.path, &p) }, b.machine.is_windows());
+                if let Some(to) = to { a.open(Location::new(b.machine, to)); }
             }
         }
     }

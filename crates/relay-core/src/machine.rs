@@ -19,6 +19,11 @@ impl MachineId {
     pub fn is_local(&self) -> bool {
         self.0 == Self::LOCAL
     }
+    /// Whether file names and commands follow the rules of Windows. Servers
+    /// are taken for Unix-like systems.
+    pub fn is_windows(&self) -> bool {
+        cfg!(windows) && self.is_local()
+    }
 }
 
 impl Default for MachineId {
@@ -75,6 +80,9 @@ pub enum FsError {
     ReadOnly,
     #[error("file is too large ({} MB). The limit can be changed under Settings, Files", .0 >> 20)]
     TooLarge(u64),
+    /// Links that lead out of a folder to be copied, or to other folders.
+    #[error("it contains links to places outside of it: {}", .0.join(", "))]
+    Links(Vec<String>),
     #[error("{0}")]
     Other(String),
 }
@@ -149,6 +157,62 @@ impl ExecOutput {
     }
 }
 
+/// Something to run on a machine.
+///
+/// A program gets its arguments as they are: they never become part of a text
+/// that a shell reads, where a file name could turn into a command. Scripts
+/// are for text the user or Relay wrote; what varies goes into `env`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub what: What,
+    pub dir: Option<String>,
+    pub env: Vec<(String, String)>,
+    /// Shell text that prepares the environment; not used on Windows.
+    pub before: String,
+    /// The most output `exec` accepts, in bytes.
+    pub limit: usize,
+    /// How long `exec` waits for the end.
+    pub time: std::time::Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum What { Program(String, Vec<String>), Script(String) }
+
+impl Job {
+    fn new(what: What) -> Self {
+        Self { what, dir: None, env: Vec::new(), before: String::new(), limit: 16 << 20, time: std::time::Duration::from_secs(120) }
+    }
+    pub fn program<S: Into<String>>(name: &str, args: impl IntoIterator<Item = S>) -> Self {
+        Self::new(What::Program(name.into(), args.into_iter().map(Into::into).collect()))
+    }
+    /// For `sh`, or for `cmd` on Windows.
+    pub fn script(s: impl Into<String>) -> Self { Self::new(What::Script(s.into())) }
+    pub fn dir(mut self, d: impl Into<String>) -> Self { self.dir = Some(d.into()); self }
+    pub fn env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.env.push((k.into(), v.into())); self }
+    pub fn before(mut self, s: impl Into<String>) -> Self { self.before = s.into(); self }
+    pub fn limit(mut self, n: usize) -> Self { self.limit = n; self }
+    pub fn time(mut self, d: std::time::Duration) -> Self { self.time = d; self }
+    /// All of it as text for a POSIX shell.
+    pub fn to_sh(&self) -> String {
+        use crate::path::sh_quote;
+        let mut s = self.before.clone();
+        if let Some(d) = &self.dir { s.push_str(&format!("cd {} || exit 127; ", sh_quote(d))); }
+        for (k, v) in &self.env {
+            debug_assert!(k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+            s.push_str(&format!("export {k}={}; ", sh_quote(v)));
+        }
+        match &self.what {
+            What::Script(t) => s.push_str(t),
+            What::Program(p, args) => {
+                s.push_str("exec ");
+                s.push_str(&sh_quote(p));
+                for a in args { s.push(' '); s.push_str(&sh_quote(a)); }
+            }
+        }
+        s
+    }
+}
+
 #[derive(Debug)]
 pub enum ProcEvent {
     Output(Vec<u8>),
@@ -175,8 +239,21 @@ pub trait Machine: Send + Sync {
 
     /// Follows symlinks.
     async fn stat(&self, path: &str) -> FsResult<Stat>;
+    /// Every name is a single component of a path.
     async fn list(&self, path: &str) -> FsResult<Vec<Entry>>;
-    async fn read(&self, path: &str) -> FsResult<Vec<u8>>;
+    /// Fails with `TooLarge` for more than `limit` bytes, whatever size the
+    /// machine claims the file has.
+    async fn read(&self, path: &str, limit: u64) -> FsResult<Vec<u8>>;
+    /// Reads a regular file and tells where it really is, but only if that is
+    /// inside `root` once all links are followed.
+    async fn read_below(&self, root: &str, path: &str, limit: u64) -> FsResult<(String, Vec<u8>)> {
+        let (root, at) = (self.canonicalize(root).await?, self.canonicalize(path).await?);
+        if !crate::path::is_within(&at, &root) || self.stat(&at).await?.kind != Kind::File { return Err(FsError::PermissionDenied); }
+        let data = self.read(&at, limit).await?;
+        // A link may have been put into the way meanwhile.
+        if self.canonicalize(&at).await? != at { return Err(FsError::PermissionDenied); }
+        Ok((at, data))
+    }
     async fn canonicalize(&self, path: &str) -> FsResult<String>;
     async fn home(&self) -> FsResult<String>;
 
@@ -198,12 +275,12 @@ pub trait Machine: Send + Sync {
     /// Opens a new file for streaming; fails if it already exists.
     async fn open_write_new(&self, path: &str, mode: Option<u32>) -> FsResult<Writer>;
 
-    /// Runs a POSIX shell script and captures its output.
-    async fn exec(&self, script: &str) -> FsResult<ExecOutput>;
-    /// Runs a script, streaming merged output until exit or until `cancel` turns true.
+    /// Runs something and captures its output, within the job's limits.
+    async fn exec(&self, job: &Job) -> FsResult<ExecOutput>;
+    /// Runs something, streaming merged output until exit or until `cancel` turns true.
     async fn spawn(
         &self,
-        script: &str,
+        job: &Job,
         out: mpsc::Sender<ProcEvent>,
         cancel: watch::Receiver<bool>,
     ) -> FsResult<()>;

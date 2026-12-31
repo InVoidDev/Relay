@@ -156,7 +156,7 @@ pub fn run(a: &mut App, c: Cmd) {
         GitLog => {
             let Some((m, dir)) = repo(a) else { return a.note("Not in a Git repository") };
             let mm = a.engine.machine(&m);
-            a.task(async move { git::run(&*mm, &dir, &["log", "--date=short", "--pretty=format:%h  %ad  %an  %s", "-n", "300"]).await }, |a, r| match r {
+            a.task(async move { git::read(&*mm, &dir, &["log", "--date=short", "--pretty=format:%h  %ad  %an  %s", "-n", "300"]).await }, |a, r| match r {
                 Ok(t) => { let e = t.lines().map(|l| { let h = l.split(' ').next().unwrap_or("").to_owned(); Entry::new(l, "", move |a: &mut App| show_commit(a, h)) }).collect(); a.palette = Some(Palette::list("Git log", e)); }
                 Err(e) => a.error(e.to_string()),
             });
@@ -164,7 +164,7 @@ pub fn run(a: &mut App, c: Cmd) {
         GitCheckout => {
             let Some((m, dir)) = repo(a) else { return a.note("Not in a Git repository") };
             let mm = a.engine.machine(&m);
-            a.task(async move { git::run(&*mm, &dir, &["branch", "--format=%(refname:short)"]).await }, |a, r| match r {
+            a.task(async move { git::read(&*mm, &dir, &["branch", "--format=%(refname:short)"]).await }, |a, r| match r {
                 Ok(t) => { let e = t.lines().map(|b| { let n = b.to_owned(); Entry::new(b, "", move |a: &mut App| git_run(a, vec!["checkout".into(), n])) }).collect(); a.palette = Some(Palette::list("Switch branch", e)); }
                 Err(e) => a.error(e.to_string()),
             });
@@ -179,7 +179,7 @@ pub fn run(a: &mut App, c: Cmd) {
         DeleteWorkspace => a.ask_delete(a.ws.id.clone()),
         Servers => a.show_servers(None),
         Vault => a.show_vault(),
-        LockVault => { a.engine.vault.lock().unwrap().lock(); a.note("Vault locked"); }
+        LockVault => a.lock_vault("Vault locked"),
         ConnectServer => {
             let mut e: Vec<Entry> = a.engine.hosts().into_iter().map(|h| {
                 let id = MachineId(h.id.clone());
@@ -273,7 +273,22 @@ fn git_run(a: &mut App, args: Vec<String>) {
     let Some((m, dir)) = repo(a) else { return a.note("Not in a Git repository") };
     let l = Location::new(m.clone(), dir.clone());
     if a.deny_read_only(&l) { return; }
+    // What the repository would run is shown once, and again if there is more.
     let mm = a.engine.machine(&m);
+    let d = dir.clone();
+    a.task(async move { git::programs(&*mm, &d).await }, move |a, r| {
+        let (root, programs) = match r { Ok(r) => r, Err(e) => return a.error(format!("Git: {e}")) };
+        let place = Location::new(m, root);
+        if programs.is_empty() || a.trusts("git", &place, &programs) { return git_now(a, l, args); }
+        let most = 12;
+        let mut list = programs.iter().take(most).map(|p| format!("•  {}", p.chars().take(100).collect::<String>())).collect::<Vec<_>>().join("\n");
+        if programs.len() > most { list.push_str(&format!("\n•  and {} more", programs.len() - most)); }
+        let text = format!("{}\n\nThis repository brings its own programs, which “git {}” can run with your rights:\n\n{list}\n\nThat is normal for a repository you have set up yourself. If you got the folder from someone else, look at them first.", a.describe(&place), args[0]);
+        a.consent("Trust this repository?", text, "Trust and Continue", move |a| { a.trust("git", place, programs); git_now(a, l, args); });
+    });
+}
+fn git_now(a: &mut App, l: Location, args: Vec<String>) {
+    let (mm, dir) = (a.engine.machine(&l.machine), l.path.clone());
     a.note(format!("git {}…", args[0]));
     a.task(async move { let v: Vec<&str> = args.iter().map(String::as_str).collect(); git::run(&*mm, &dir, &v).await }, move |a, r| {
         match r { Ok(t) => { let t = t.trim().to_owned(); a.info(if t.is_empty() { "Done".into() } else { t }) } Err(e) => a.error(format!("Git: {e}")) }
@@ -288,9 +303,9 @@ fn git_file(a: &mut App, args: &[&str]) {
     git_run(a, v);
 }
 fn show_commit(a: &mut App, hash: String) {
-    let Some((m, dir)) = repo(a) else { return };
+    let Some((m, dir)) = repo(a).filter(|_| hash.len() >= 4 && hash.bytes().all(|b| b.is_ascii_hexdigit())) else { return };
     let mm = a.engine.machine(&m);
-    a.task(async move { let r = git::run(&*mm, &dir, &["show", "--stat", "-p", &hash]).await; (hash, r) }, |a, (h, r)| match r {
+    a.task(async move { let r = git::read(&*mm, &dir, &["show", "--stat", "-p", &hash]).await; (hash, r) }, |a, (h, r)| match r {
         Ok(t) => {
             let mut d = relay_core::document::Document::untitled(1);
             d.title = format!("{h}.diff");

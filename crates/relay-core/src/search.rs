@@ -54,15 +54,18 @@ pub async fn list_files(m: &dyn Machine, root: &str, exclude: &[String], limit: 
                 .map(|e| crate::path::from_native(e.path())).collect())
         }).await.map_err(FsError::other)?;
     }
-    let r = sh_quote(root);
     // A repository listing is faster and already excludes ignored files.
-    let script = format!(
-        "cd {r} && if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
-         git -c core.quotepath=off ls-files -co --exclude-standard; else find . {} -type f -print 2>/dev/null; fi | head -n {limit}",
-        prune(exclude)
-    );
-    let out = m.exec(&script).await?;
-    Ok(out.text().lines().map(|l| join(root, l.strip_prefix("./").unwrap_or(l))).collect())
+    let text = match crate::git::read(m, root, &["ls-files", "-co", "--exclude-standard"]).await {
+        Ok(t) => t,
+        Err(FsError::Disconnected) => return Err(FsError::Disconnected),
+        Err(_) => {
+            let script = format!("find . {} -type f -print 2>/dev/null | head -n {limit}", prune(exclude));
+            m.exec(&Job::script(script).dir(root).limit(64 << 20)).await?.text()
+        }
+    };
+    // A prepared index can name files elsewhere.
+    let inside = |l: &&str| l.split('/').all(crate::path::is_component);
+    Ok(text.lines().map(|l| l.strip_prefix("./").unwrap_or(l)).filter(inside).take(limit).map(|l| join(root, l)).collect())
 }
 
 fn prune(exclude: &[String]) -> String {
@@ -103,19 +106,20 @@ pub async fn grep(
     let pat = literal.unwrap_or_default();
     let flags = if q.case { "" } else { "i" };
     let ex: String = exclude.iter().map(|e| format!(" --exclude-dir={}", sh_quote(e))).collect();
-    let r = sh_quote(&root);
     let p = sh_quote(&pat);
     // BusyBox grep lacks -I and --exclude-dir.
     let script = format!(
-        "cd {r} || exit 2; if grep -I --exclude-dir=x x /dev/null >/dev/null 2>&1; [ $? -le 1 ]; then \
+        "if grep -I --exclude-dir=x x /dev/null >/dev/null 2>&1; [ $? -le 1 ]; then \
          grep -rnIF{flags}{ex} -e {p} . 2>/dev/null; else grep -rnF{flags} -e {p} . 2>/dev/null; fi | cut -c1-2000 | head -n 200000"
     );
+    let root2 = root.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     let (cancel, cancelled) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(async move { m.spawn(&script, tx, cancelled).await });
-    let mut rest = Vec::new();
+    let task = tokio::spawn(async move { m.spawn(&Job::script(script).dir(root2), tx, cancelled).await });
+    let (mut rest, mut count) = (Vec::new(), 0);
     while let Some(ev) = rx.recv().await {
-        if stop.load(Ordering::Relaxed) { let _ = cancel.send(true); break; }
+        // The script limits both, but only an honest server keeps to that.
+        if stop.load(Ordering::Relaxed) || count > 400_000 || rest.len() > 1 << 20 { let _ = cancel.send(true); break; }
         let ProcEvent::Output(b) = ev else { continue };
         rest.extend(b);
         let Some(n) = rest.iter().rposition(|b| *b == b'\n') else { continue };
@@ -129,6 +133,7 @@ pub async fn grep(
                 line: line - 1, text: clip(text),
             })
         }).collect();
+        count += hits.len();
         if !hits.is_empty() { found(hits); }
     }
     drop(rx);

@@ -6,7 +6,7 @@ use crate::theme::Theme;
 use crate::pages::{Fit, PageView};
 use egui::{Align, Layout, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 use relay_core::document::Document;
-use relay_core::latex::{self, Output, Problem, Refusal, Unsaved, Workdir};
+use relay_core::latex::{self, Output, Problem, Reach, Refusal, Unsaved, Workdir};
 use relay_core::{Location, MachineId, path};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -28,11 +28,17 @@ struct Live {
     /// State of the sources: last seen, since when, and last compiled.
     seen: (u64, Instant),
     compiled: Option<u64>,
-    consent: bool,
-    message: Option<(String, bool)>,
+    /// Whether LuaLaTeX may run.
+    lua: bool,
+    message: Option<(String, Option<Wish>)>,
     problems: Vec<Problem>,
     expanded: bool,
 }
+
+/// What the user is asked to allow. Files outside of a folder are allowed for
+/// all its documents; what LuaLaTeX can do, only while the preview is open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wish { Lua, Outside }
 
 /// Running previews by tab.
 #[derive(Default)]
@@ -73,22 +79,31 @@ fn state(a: &App, m: &MachineId) -> u64 {
     h.finish()
 }
 
+/// The folder a document belongs to as a whole, and the one it is in.
+fn scope(a: &App, at: &Location) -> (Location, Location) {
+    let near = at.parent().unwrap_or_else(|| Location::new(at.machine.clone(), "/"));
+    (a.ws.root_of(at).filter(|r| at.is_within(r)).unwrap_or_else(|| near.clone()), near)
+}
+
 fn compile(a: &mut App, tab: u64, at: &Location) {
     let unsaved: Unsaved = a.docs.values().filter_map(|d| { let l = d.d.location.as_ref()?; (l.machine == at.machine && is_source(&l.path) && d.d.buffer.modified()).then(|| (l.path.clone(), d.d.buffer.text())) }).collect();
-    let top = a.ws.root_of(at).or_else(|| at.parent()).map_or_else(|| "/".into(), |l| l.path);
+    let (top, near) = scope(a, at);
+    let allowed = a.trusts("latex", &top, &[]);
     let (m, file) = (a.engine.machine(&at.machine), at.path.clone());
     let now = state(a, &at.machine);
     let l = a.latex.live.get_mut(&tab).unwrap();
     let (cancel, cancelled) = watch::channel(false);
     (l.running, l.compiled) = (Some(cancel), Some(now));
-    let (work, consent) = (l.work.take(), l.consent);
+    let (work, lua) = (l.work.take(), l.lua);
     let post = a.poster();
     a.task(async move {
         let mut w = match work { Some(w) if !w.is_gone().await => w, _ => Workdir::new(m.clone()).await? };
         let dir = w.path().to_owned();
         post(Box::new(move |a| if let Some(l) = a.latex.live.get_mut(&tab) { l.dir = Some(dir) }));
-        let main = latex::main_document(&*m, &file, &unsaved, &top).await;
-        let r = latex::compile(&mut w, &main, &unsaved, consent, cancelled).await;
+        let main = latex::main_document(&*m, &file, &unsaved, &top.path).await;
+        // A home folder holds far more than what belongs to a document.
+        let root = if m.home().await.is_ok_and(|h| path::is_within(&h, &top.path)) { near.path } else { top.path };
+        let r = latex::compile(&mut w, &main, &unsaved, &Reach { root, lua, outside: allowed }, cancelled).await;
         Ok::<_, relay_core::FsError>((w, r))
     }, move |a, r| {
         let machine = a.latex.live.get(&tab).map(|l| if l.machine.is_local() { "this computer".into() } else { a.engine.title(&l.machine) });
@@ -105,12 +120,16 @@ fn compile(a: &mut App, tab: u64, at: &Location) {
                 for p in &mut l.problems { p.text = p.text.replace("this machine", &machine); }
                 if let Some(p) = pdf { l.pages.load(std::sync::Arc::new(p), ""); }
             }
-            Err(Refusal::NeedsConsent) => l.message = Some((format!("This document uses LuaLaTeX. Its code could read, change and delete your files on {machine}. Continue only if you trust the document."), true)),
-            Err(Refusal::Missing(t)) => l.message = Some((t.replace("this machine", &machine), false)),
+            Err(Refusal::NeedsConsent) => l.message = Some((format!("This document uses LuaLaTeX. Its code could read, change and delete your files on {machine}. Continue only if you trust the document."), Some(Wish::Lua))),
+            Err(Refusal::Outside(files)) => {
+                let why = if files.is_empty() { format!("XeLaTeX can put any of your files on {machine} into its pages without telling.") } else { format!("This document uses files outside of its folder:\n{}", files.join("\n")) };
+                l.message = Some((format!("{why}\nAllow this for documents in this folder only if you trust them."), Some(Wish::Outside)));
+            }
+            Err(Refusal::Missing(t)) => l.message = Some((t.replace("this machine", &machine), None)),
             Err(Refusal::Cancelled) => {}
             Err(Refusal::Fs(relay_core::FsError::Disconnected)) => l.compiled = None,
             Err(Refusal::Fs(e)) => {
-                l.message = Some((format!("The preview could not be made: {e}"), false));
+                l.message = Some((format!("The preview could not be made: {e}"), None));
                 // The temporary folder may be gone; the next attempt makes a new one.
                 if let Some(w) = l.work.take() { a.engine.rt.spawn(w.remove()); }
             }
@@ -127,13 +146,13 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
         let post = a.poster();
         let pages = PageView::new(move |e| post(Box::new(move |a: &mut App| {
             let ctx = a.ctx.clone();
-            if let Some(l) = a.latex.live.get_mut(&tab) { l.pages.event(&ctx, e); if let Some((e, _)) = l.pages.error.take() { l.message = Some((e, false)); } }
+            if let Some(l) = a.latex.live.get_mut(&tab) { l.pages.event(&ctx, e); if let Some((e, _)) = l.pages.error.take() { l.message = Some((e, None)); } }
         })), Fit::Width);
         let keep: Vec<u64> = a.latex.live.keys().copied().filter(|k| *k != tab).collect();
         let engine = a.engine.clone();
         a.latex.keep(&engine, &keep);
         a.latex.live.insert(tab, Live {
-            doc, machine: at.machine.clone(), pages, work: None, dir: None, running: None, seen: (0, Instant::now() - PAUSE), compiled: None, consent: false, message: None,
+            doc, machine: at.machine.clone(), pages, work: None, dir: None, running: None, seen: (0, Instant::now() - PAUSE), compiled: None, lua: false, message: None,
             problems: vec![], expanded: false,
         });
     }
@@ -196,9 +215,14 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
         });
     }
 
-    let message = if !online { Some((format!("{} is not connected. The preview continues after reconnecting.", a.engine.title(&at.machine)), None)) } else { l.message.clone().map(|(m, consent)| (m, consent.then_some("Trust and Run"))) };
+    let message = if !online { Some((format!("{} is not connected. The preview continues after reconnecting.", a.engine.title(&at.machine)), None)) } else { l.message.clone().map(|(m, wish)| (m, wish.map(|w| match w { Wish::Lua => "Trust and Run", Wish::Outside => "Allow for This Folder" }))) };
     if let Some((text, button)) = message.filter(|m| l.pages.is_empty() || m.1.is_some() || l.message.is_some()) {
-        if hint(ui, body, &t, &text, button).is_some() { l.consent = true; l.compiled = None; l.seen.0 = 0; }
+        if hint(ui, body, &t, &text, button).is_some() {
+            let wish = l.message.as_ref().and_then(|m| m.1);
+            l.lua |= wish == Some(Wish::Lua);
+            (l.compiled, l.seen.0) = (None, 0);
+            if wish == Some(Wish::Outside) { let top = scope(a, &at).0; a.trust("latex", top, vec![]); }
+        }
     } else if l.pages.is_empty() {
         let text = if l.running.is_some() || l.compiled.is_none() { "Compiling…" } else if l.problems.iter().any(|p| p.error) { "The document could not be compiled." } else { "" };
         hint(ui, body, &t, text, None);

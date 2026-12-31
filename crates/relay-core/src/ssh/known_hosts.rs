@@ -10,8 +10,8 @@ use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Trusted,
-    /// Never seen. `other_type` when keys of other types are on record.
-    Unknown { other_type: bool },
+    /// No key of any type is on record.
+    Unknown,
     Changed { location: String },
     Revoked,
 }
@@ -86,10 +86,18 @@ pub fn verify(files: &KnownHosts, host: &str, port: u16, key: &PublicKey) -> Ver
     if r.iter().any(|x| !x.revoked && same(&x)) {
         return Verdict::Trusted;
     }
-    match r.iter().find(|x| !x.revoked && x.key.algorithm() == key.algorithm()) {
+    // The server was asked for the types on record. One that answers with
+    // another type does not have the key we know, which is no better than a
+    // different key of the same type.
+    let known = |same_type: bool| r.iter().find(|x| !x.revoked && (!same_type || x.key.algorithm() == key.algorithm()));
+    match known(true).or_else(|| known(false)) {
         Some(x) => Verdict::Changed { location: x.location.clone() },
-        None => Verdict::Unknown { other_type: r.iter().any(|x| !x.revoked) },
+        None => Verdict::Unknown,
     }
+}
+
+pub fn is_weak(key: &PublicKey) -> bool {
+    key.key_data().rsa().is_some_and(|k| k.n().as_bytes().iter().skip_while(|b| **b == 0).count() < 256)
 }
 
 /// Key types on record, so that the server is asked for one we can verify.
@@ -102,7 +110,11 @@ pub fn learn(own: &Path, host: &str, port: u16, key: &PublicKey) -> std::io::Res
     if let Some(d) = own.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(own)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(own)?;
     writeln!(f, "{} {line}", canonical(host, port))
 }
 
@@ -136,19 +148,24 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = KnownHosts { own: d.path().join("own"), system: vec![d.path().join("sys")] };
         let (a, b) = (key(), key());
-        assert_eq!(verify(&f, "h", 22, &a), Verdict::Unknown { other_type: false });
+        assert_eq!(verify(&f, "h", 22, &a), Verdict::Unknown);
         learn(&f.own, "H", 2222, &a).unwrap();
         assert_eq!(verify(&f, "h", 2222, &a), Verdict::Trusted);
-        assert_eq!(verify(&f, "h", 22, &a), Verdict::Unknown { other_type: false });
+        assert_eq!(verify(&f, "h", 22, &a), Verdict::Unknown);
         assert!(matches!(verify(&f, "h", 2222, &b), Verdict::Changed { .. }));
+        // A key of a type not on record is no reason to start over with trust.
+        let other = |a| russh::keys::PrivateKey::random(&mut russh::keys::key::safe_rng(), a).unwrap().public_key().clone();
+        let ecdsa = other(russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 });
+        assert!(matches!(verify(&f, "h", 2222, &ecdsa), Verdict::Changed { .. }));
+        assert!(!is_weak(&a) && !is_weak(&ecdsa));
         assert!(forget(&f.own, "h", 2222).unwrap());
-        assert_eq!(verify(&f, "h", 2222, &b), Verdict::Unknown { other_type: false });
+        assert_eq!(verify(&f, "h", 2222, &b), Verdict::Unknown);
 
         let line = |k: &PublicKey| k.to_openssh().unwrap();
         // A malformed line must not hide the ones after it.
         std::fs::write(&f.system[0], format!("x ssh-dss AAAA\n*.lan,!bad.lan {}\n@revoked * {}\n", line(&a), line(&b))).unwrap();
         assert_eq!(verify(&f, "nas.lan", 22, &a), Verdict::Trusted);
-        assert_eq!(verify(&f, "bad.lan", 22, &a), Verdict::Unknown { other_type: false });
+        assert_eq!(verify(&f, "bad.lan", 22, &a), Verdict::Unknown);
         assert_eq!(verify(&f, "nas.lan", 22, &b), Verdict::Revoked);
     }
 

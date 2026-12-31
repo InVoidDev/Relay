@@ -50,6 +50,11 @@ pub struct Settings {
     pub history_days: u64,
     pub max_file_mb: u64,
     /// Minutes of inactivity before the vault locks; 0 never locks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_autolock_minutes: Option<u64>,
+    /// The same in earlier versions, whose files say 0 without anyone having
+    /// chosen that.
+    #[serde(skip_serializing_if = "is_zero")]
     pub vault_lock_minutes: u64,
     pub vault_keychain: bool,
     /// Program that runs HTML previews; empty to look for one.
@@ -70,6 +75,13 @@ pub struct Snippet {
     pub body: String,
 }
 
+fn is_zero(n: &u64) -> bool { *n == 0 }
+
+impl Settings {
+    /// Minutes of inactivity before the vault locks; 0 never locks.
+    pub fn autolock(&self) -> u64 { self.vault_autolock_minutes.unwrap_or(if self.vault_lock_minutes > 0 { self.vault_lock_minutes } else { 30 }) }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let sn = |s: &str, t: &str, b: &str| Snippet { trigger: t.into(), syntax: s.into(), body: b.into() };
@@ -82,7 +94,7 @@ impl Default for Settings {
             exclude: [".git", "node_modules", "target", "__pycache__", ".venv", ".svn", ".hg", ".cache", "dist"].map(String::from).into(),
             terminal_shell: String::new(), terminal_font_size: 13.0, terminal_scrollback: 10_000,
             monitoring: true, monitor_interval_s: 5, history_versions: 50, history_days: 30, max_file_mb: 256,
-            vault_lock_minutes: 0, vault_keychain: false, preview_browser: String::new(), keys: BTreeMap::new(), build_systems: Vec::new(),
+            vault_autolock_minutes: None, vault_lock_minutes: 0, vault_keychain: false, preview_browser: String::new(), keys: BTreeMap::new(), build_systems: Vec::new(),
             snippets: vec![
                 sn("Rust", "fn", "fn ${1:name}($2) {\n\t$0\n}"),
                 sn("Rust", "test", "#[test]\nfn ${1:name}() {\n\t$0\n}"),
@@ -140,5 +152,7 @@ mod tests {
         let s: super::Settings = serde_json::from_str("{\"font_size\": 20, \"unknown\": 1}").unwrap();
         assert_eq!(s.font_size, 20.0);
         assert!(s.minimap);
+        let lock = |t: &str| serde_json::from_str::<super::Settings>(t).unwrap().autolock();
+        assert_eq!([lock("{}"), lock("{\"vault_lock_minutes\":0}"), lock("{\"vault_lock_minutes\":5}"), lock("{\"vault_lock_minutes\":5,\"vault_autolock_minutes\":0}")], [30, 30, 5, 0]);
     }
 }

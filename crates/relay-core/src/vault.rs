@@ -19,6 +19,8 @@ pub enum VaultError {
     WrongPassword,
     #[error("the vault is locked")]
     Locked,
+    #[error("the vault file was changed by something else since it was unlocked, so nothing was written. Lock the vault and unlock it again")]
+    Changed,
     #[error("the vault file is damaged")]
     Damaged,
     #[error("a vault already exists")]
@@ -160,14 +162,13 @@ impl Vault {
         if self.exists() {
             return Err(VaultError::Exists);
         }
-        let key: Key = Zeroizing::new(random());
-        self.open = Some((key, Contents::default()));
-        self.write_with_password(password)
+        let (key, contents) = (Zeroizing::new(random()), Contents::default());
+        self.write(&key, &contents, password, new_id())?;
+        self.open = Some((key, contents));
+        Ok(())
     }
 
-    fn write_with_password(&self, password: &str) -> Result<()> {
-        let (key, contents) = self.open.as_ref().ok_or(VaultError::Locked)?;
-        let id = self.file().map(|f| f.id).unwrap_or_else(|_| new_id());
+    fn write(&self, key: &Key, contents: &Contents, password: &str, id: String) -> Result<()> {
         let empty = || Sealed { nonce: String::new(), data: String::new() };
         let mut f = File {
             version: 1, id, salt: B64.encode(random::<16>()),
@@ -176,6 +177,10 @@ impl Vault {
         f.key = seal(&derive(password, &f)?, "relay-vault-key", key.as_slice());
         let plain = Zeroizing::new(serde_json::to_vec(contents).map_err(|_| VaultError::Damaged)?);
         f.contents = seal(key, "relay-vault-contents", &plain);
+        // What replaces the only copy must open again.
+        let k = unseal(&derive(password, &f)?, "relay-vault-key", &f.key).ok_or(VaultError::Damaged)?;
+        let k: Key = Zeroizing::new(k.as_slice().try_into().map_err(|_| VaultError::Damaged)?);
+        if unseal(&k, "relay-vault-contents", &f.contents).is_none_or(|p| p != plain) { return Err(VaultError::Damaged); }
         Ok(crate::persist::save_json(&self.path, &f)?)
     }
 
@@ -194,13 +199,25 @@ impl Vault {
         Ok(())
     }
 
-    pub fn change_password(&mut self, new: &str) -> Result<()> {
-        self.write_with_password(new)
+    /// Slow by design: call from a worker thread. The data key changes too, so
+    /// whoever had the old one, or the keychain entry, cannot read what is
+    /// saved from now on. The caller renews or removes the keychain entry.
+    pub fn change_password(&mut self, current: &str, new: &str) -> Result<()> {
+        let (old, _) = self.open.as_ref().ok_or(VaultError::Locked)?;
+        let f = self.file()?;
+        let k = unseal(&derive(current, &f)?, "relay-vault-key", &f.key).ok_or(VaultError::WrongPassword)?;
+        if k.as_slice() != old.as_slice() || unseal(old, "relay-vault-contents", &f.contents).is_none() { return Err(VaultError::Changed); }
+        let key: Key = Zeroizing::new(random());
+        self.write(&key, &self.open.as_ref().ok_or(VaultError::Locked)?.1, new, f.id)?;
+        if let Some(o) = &mut self.open { o.0 = key; }
+        Ok(())
     }
 
     fn save(&self) -> Result<()> {
         let (key, contents) = self.open.as_ref().ok_or(VaultError::Locked)?;
         let mut f = self.file()?;
+        // Otherwise the result could not be opened with any password.
+        if unseal(key, "relay-vault-contents", &f.contents).is_none() { return Err(VaultError::Changed); }
         let plain = Zeroizing::new(serde_json::to_vec(contents).map_err(|_| VaultError::Damaged)?);
         f.contents = seal(key, "relay-vault-contents", &plain);
         Ok(crate::persist::save_json(&self.path, &f)?)
@@ -319,7 +336,17 @@ mod tests {
         assert!(!w.unlocked());
         w.unlock("master").unwrap();
         assert_eq!(w.password("h1").unwrap().expose(), "hunter2");
-        w.change_password("new").unwrap();
+        let old = std::fs::read(d.path().join("vault.json")).unwrap();
+        let old_key = w.open.as_ref().unwrap().0.clone();
+        assert!(matches!(w.change_password("guess", "new"), Err(VaultError::WrongPassword)));
+        assert_eq!(std::fs::read(d.path().join("vault.json")).unwrap(), old);
+        w.change_password("master", "new").unwrap();
+        // What opened the vault before is of no use for anything written later.
+        let f = w.file().unwrap();
+        assert!(unseal(&old_key, "relay-vault-contents", &f.contents).is_none() && *w.open.as_ref().unwrap().0 != *old_key);
+        // An instance that still holds the old key destroys nothing.
+        assert!(matches!(v.set_password("h2", None), Err(VaultError::Changed)));
+        w.set_password("h2", Some(Secret::new("x"))).unwrap();
         assert!(matches!(v.unlock("master"), Err(VaultError::WrongPassword)));
         w.unlock("new").unwrap();
         assert_eq!(w.identities().len(), 1);
@@ -327,6 +354,10 @@ mod tests {
         let bad = Identity { passphrase: Some(Secret::new("wrong")), ..id };
         assert!(matches!(w.put_identity(bad), Err(VaultError::WrongPassphrase)));
         assert!(matches!(w.create("x"), Err(VaultError::Exists)));
+        // Files of earlier versions have the same form.
+        std::fs::write(d.path().join("vault.json"), old).unwrap();
+        w.unlock("master").unwrap();
+        assert_eq!(w.password("h1").unwrap().expose(), "hunter2");
     }
 
     #[test]

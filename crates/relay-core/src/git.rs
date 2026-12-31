@@ -1,7 +1,11 @@
 //! Git, always run on the machine that hosts the repository.
+//!
+//! Git runs programs that a repository's own configuration names, for example
+//! to find changed files. What Relay does by itself, only because a file or
+//! folder was opened, must never do that: see `quiet`. Commands the user asks
+//! for run like in a terminal, once `programs` has been shown and agreed to.
 
-use crate::machine::{FsError, FsResult, Machine};
-use crate::path::sh_quote;
+use crate::machine::{FsError, FsResult, Job, Machine};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,20 +42,72 @@ impl RepoStatus {
     }
 }
 
-/// `git` in `dir`, without optional locks so that status polling never
-/// disturbs a command the user is running.
-fn git(dir: &str, args: &str) -> String {
-    format!("GIT_OPTIONAL_LOCKS=0 git -C {} {args}", sh_quote(dir))
+/// `git` in `dir`, unable to run anything a repository could bring along.
+/// `more` holds further settings, from `Own`.
+fn quiet(dir: &str, more: &[String], args: &[&str]) -> Job {
+    let mut v: Vec<String> = ["-C", dir, "--no-pager"].map(String::from).into();
+    for c in [
+        "core.fsmonitor=false", "core.hooksPath=/dev/null", "core.quotePath=off",
+        // A folder inside a repository that looks like a repository of its own
+        // can be part of an ordinary clone, configuration included.
+        "safe.bareRepository=explicit",
+        "log.showSignature=false", "diff.external=", "status.submoduleSummary=false",
+    ].into_iter().map(String::from).chain(more.iter().cloned()) { v.extend(["-c".into(), c]); }
+    v.extend(args.iter().map(|a| a.to_string()));
+    Job::program("git", v)
+        // Status polling must not disturb a command the user is running.
+        .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0")
+        // Missing objects would be fetched, with programs the configuration names.
+        .env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none")
+        .limit(64 << 20)
+}
+
+/// What a repository's own configuration says, by the names of its settings.
+struct Own { names: Vec<String> }
+
+impl Own {
+    /// `None` if it cannot be read.
+    async fn read(m: &dyn Machine, dir: &str) -> FsResult<Option<Self>> {
+        let list = |scope: &'static str| async move {
+            let o = m.exec(&quiet(dir, &[], &["config", scope, "--includes", "--null", "--name-only", "--list"])).await?;
+            Ok::<_, FsError>(o.ok().then(|| o.text().split('\0').filter(|n| !n.is_empty()).map(String::from).collect::<Vec<_>>()))
+        };
+        let Some(mut names) = list("--local").await? else { return Ok(None) };
+        if names.iter().any(|n| n == "extensions.worktreeconfig") {
+            match list("--worktree").await? { Some(n) => names.extend(n), None => return Ok(None) }
+        }
+        Ok(Some(Self { names }))
+    }
+    /// Settings that turn off the filters of this repository, which `status`
+    /// runs over files that may have changed. Those the user has set up for all
+    /// repositories, such as Git LFS, stay. `None` if one cannot be named safely.
+    fn without_filters(&self) -> Option<Vec<String>> {
+        let mut filters: Vec<&str> = self.names.iter().filter_map(|n| Some(n.strip_prefix("filter.")?.rsplit_once('.')?.0)).collect();
+        // Git LFS itself runs what is configured here.
+        if self.names.iter().any(|n| n.starts_with("lfs.extension.")) { filters.push("lfs"); }
+        filters.sort();
+        filters.dedup();
+        // `-c` ends the name at the first equals sign.
+        if filters.iter().any(|f| f.contains(['=', '\n'])) { return None; }
+        Some(filters.iter().flat_map(|f| [format!("filter.{f}.clean="), format!("filter.{f}.process="), format!("filter.{f}.required=false")]).collect())
+    }
 }
 
 /// `Ok(None)` when `dir` is not in a repository or Git is not installed.
 pub async fn status(m: &dyn Machine, dir: &str) -> FsResult<Option<RepoStatus>> {
-    let script = format!("{} && {}", git(dir, "rev-parse --show-toplevel"), git(dir, "status --porcelain=v2 --branch -z"));
-    let out = m.exec(&script).await?;
-    if !out.ok() { return Ok(None); }
-    let text = out.text();
-    let Some((root, rest)) = text.split_once('\n') else { return Ok(None) };
-    Ok(Some(parse_status(root, rest)))
+    let find = quiet(dir, &[], &["rev-parse", "--show-toplevel", "--git-dir"]);
+    let (found, own) = tokio::join!(m.exec(&find), Own::read(m, dir));
+    let found = match found { Ok(o) if o.ok() => o.text(), Err(FsError::Disconnected) => return Err(FsError::Disconnected), _ => return Ok(None) };
+    let mut l = found.lines();
+    let (Some(root), Some(at)) = (l.next(), l.next()) else { return Ok(None) };
+    // Older versions of Git do not know `safe.bareRepository`.
+    let usual = at.replace('\\', "/").split('/').any(|p| p == ".git");
+    if !usual && m.stat(&crate::path::join(root, ".git")).await.is_err() { return Ok(None); }
+    let Some(more) = own?.and_then(|o| o.without_filters()) else { return Ok(None) };
+    // Changes inside submodules are left out: finding them runs Git there, with
+    // the configuration of each. They have a status of their own when opened.
+    let out = m.exec(&quiet(dir, &more, &["status", "--porcelain=v2", "--branch", "-z", "--ignore-submodules=dirty"])).await?;
+    Ok(out.ok().then(|| parse_status(root, &out.text())))
 }
 
 fn parse_status(root: &str, text: &str) -> RepoStatus {
@@ -88,16 +144,82 @@ fn parse_status(root: &str, text: &str) -> RepoStatus {
 pub async fn index_version(m: &dyn Machine, path: &str) -> FsResult<Option<Vec<u8>>> {
     let dir = crate::path::parent(path).unwrap_or("/");
     let spec = format!("HEAD:./{}", crate::path::name(path));
-    let out = m.exec(&git(dir, &format!("show {}", sh_quote(&spec)))).await?;
+    // Unlike `show`, this passes the content on without any conversion.
+    let out = m.exec(&quiet(dir, &[], &["cat-file", "blob", &spec])).await?;
     Ok(out.ok().then_some(out.stdout))
 }
 
-/// Runs a user-chosen Git command and returns its combined output.
+/// Runs a Git command that only reads and shows its output.
+pub async fn read(m: &dyn Machine, dir: &str, args: &[&str]) -> FsResult<String> {
+    let mut a = vec![args[0]];
+    if matches!(args[0], "log" | "show") { a.extend(["--no-ext-diff", "--no-textconv", "--no-show-signature"]); }
+    a.extend(&args[1..]);
+    said(m.exec(&quiet(dir, &[], &a)).await?)
+}
+
+/// Runs a Git command the user chose and returns its output.
 pub async fn run(m: &dyn Machine, dir: &str, args: &[&str]) -> FsResult<String> {
-    let args: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+    let mut a = vec!["-C", dir, "-c", "safe.bareRepository=explicit"];
+    a.extend(args);
     // Never wait for credentials on a terminal that does not exist.
-    let out = m.exec(&format!("GIT_TERMINAL_PROMPT=0 git -C {} {} 2>&1", sh_quote(dir), args.join(" "))).await?;
-    if out.ok() { Ok(out.text()) } else { Err(FsError::Other(out.text().trim().to_owned())) }
+    said(m.exec(&Job::program("git", a).env("GIT_TERMINAL_PROMPT", "0").time(std::time::Duration::from_secs(1800))).await?)
+}
+
+fn said(o: crate::machine::ExecOutput) -> FsResult<String> {
+    if o.ok() { return Ok(o.text()); }
+    let t = [o.err_text(), o.text().trim().to_owned()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+    Err(FsError::Other(if t.is_empty() { "Git failed".into() } else { t }))
+}
+
+/// The root of the repository `dir` is in, and the programs that commands like
+/// `commit` or `pull` would run there because the repository says so.
+pub async fn programs(m: &dyn Machine, dir: &str) -> FsResult<(String, Vec<String>)> {
+    let find = quiet(dir, &[], &["rev-parse", "--show-toplevel", "--git-common-dir"]);
+    let (found, own) = tokio::join!(m.exec(&find), Own::read(m, dir));
+    let found = said(found?)?;
+    let mut l = found.lines();
+    let (root, common) = (l.next().unwrap_or(dir).to_owned(), l.next().unwrap_or(".git").replace('\\', "/"));
+    let Some(own) = own? else { return Err(FsError::Other("the configuration of this repository cannot be read".into())) };
+    let mut v: Vec<String> = own.names.iter().filter(|n| runs(n)).map(|n| format!("setting {n}")).collect();
+    let common = if common.starts_with('/') || common.contains(":/") { common } else { crate::path::normalize(&crate::path::join(dir, &common)) };
+    let hooks = crate::path::join(&common, "hooks");
+    let list = match m.list(&hooks).await { Ok(l) => l, Err(FsError::NotFound) => vec![], Err(e) => return Err(e) };
+    // Without the examples that Git puts there itself.
+    v.extend(list.into_iter().filter(|e| e.kind != crate::machine::Kind::Dir && !e.name.ends_with(".sample")).map(|e| format!("hook {}", e.name)));
+    if submodules(m, &root).await? { v.push("submodules, which have settings and hooks of their own".into()); }
+    v.sort();
+    v.dedup();
+    Ok((root, v))
+}
+
+/// Whether Git may enter a submodule. If they cannot be counted, it may.
+async fn submodules(m: &dyn Machine, root: &str) -> FsResult<bool> {
+    let list = match m.exec(&quiet(root, &[], &["ls-files", "--stage", "-z"])).await { Err(FsError::Disconnected) => return Err(FsError::Disconnected), Err(_) => return Ok(true), Ok(o) if !o.ok() => return Ok(true), Ok(o) => o.text() };
+    for (i, l) in list.split('\0').filter(|l| l.starts_with("160000 ")).enumerate() {
+        let Some((_, p)) = l.split_once('\t') else { continue };
+        // One that is not there has nothing to run.
+        if i >= 64 || m.stat(&crate::path::join(&crate::path::join(root, p), ".git")).await.is_ok() { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// Whether a setting can make Git run a program, or lets another one do so.
+fn runs(n: &str) -> bool {
+    let (section, key) = (n.split('.').next().unwrap_or(""), n.rsplit('.').next().unwrap_or(""));
+    match section {
+        "core" => matches!(key, "fsmonitor" | "hookspath" | "sshcommand" | "gitproxy" | "askpass" | "editor" | "pager" | "alternaterefscommand"),
+        "filter" | "include" | "includeif" | "credential" | "protocol" | "hook" => true,
+        "diff" => matches!(key, "external" | "command" | "textconv"),
+        "merge" => key == "driver",
+        "gpg" => matches!(key, "program" | "defaultkeycommand"),
+        "remote" => matches!(key, "uploadpack" | "receivepack" | "vcs" | "proxy"),
+        "submodule" => key == "update",
+        "lfs" => n.starts_with("lfs.extension.") || n.starts_with("lfs.customtransfer.") || key == "standalonetransferagent",
+        "sequence" => key == "editor",
+        "gc" => key == "recentobjectshook",
+        "pager" | "trailer" | "interactive" | "man" | "browser" => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +257,7 @@ mod tests {
         let sh = format!("cd {dir} && git init -qb trunk && git config user.email a@b && git config user.name n && \
             mkdir s && printf 'a\\nb\\n' > 's/é x' && echo d > gone && git add . && git commit -qm i && \
             printf 'a\\nB\\nc\\n' > 's/é x' && rm gone && mkdir new && touch new/f && touch add && git add add");
-        assert!(m.exec(&sh).await.unwrap().ok());
+        assert!(m.exec(&Job::script(sh)).await.unwrap().ok());
         let s = status(&m, dir).await.unwrap().unwrap();
         assert_eq!(s.branch, "trunk");
         let of = |f: &str, dir_| s.of(&format!("{dir}/{f}"), dir_);
@@ -150,5 +272,95 @@ mod tests {
         assert_eq!(index_version(&m, &format!("{dir}/new/f")).await.unwrap(), None);
         let h = hunks("a\nb\n", "a\nB\nc\n");
         assert_eq!((h.len(), h[0].lines.clone(), h[0].mark()), (1, 1..3, LineMark::Modified));
+    }
+
+    /// Runs `sh` in a new folder with a Git that ignores the developer's settings.
+    fn sh(dir: &std::path::Path, script: &str) {
+        let o = std::process::Command::new("sh").arg("-ec").arg(script).current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null").env("GIT_AUTHOR_NAME", "a").env("GIT_AUTHOR_EMAIL", "a@b").env("GIT_COMMITTER_NAME", "a").env("GIT_COMMITTER_EMAIL", "a@b").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// Everything Relay does with Git by itself or to show something.
+    async fn look(dir: &str, file: &str) {
+        let m = crate::local::LocalMachine::default();
+        let _ = status(&m, dir).await;
+        let _ = index_version(&m, file).await;
+        for a in [&["log", "-p", "-n", "3"][..], &["branch", "--format=%(refname:short)"], &["show", "--stat", "-p", "HEAD"], &["ls-files", "-co", "--exclude-standard"]] { let _ = read(&m, dir, a).await; }
+        let _ = programs(&m, dir).await;
+    }
+
+    #[tokio::test]
+    async fn opening_a_repository_runs_nothing_from_it() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        sh(&root, r#"git init -q r; cd r; echo a > f; echo b > g; git add f g; git commit -qm one; echo '* diff=d filter=x' > .git/info/attributes; echo '* filter=y' > .gitattributes
+            printf '#!/bin/sh\necho "$0" >> "%s/ran"\ncat\n' "$PWD/.." > ../evil; chmod +x ../evil; e=$PWD/../evil
+            git config core.fsmonitor "$e"; git config core.hooksPath ../hooks; mkdir ../hooks
+            for h in post-index-change pre-commit fsmonitor-watchman; do cp ../evil ../hooks/$h; cp ../evil .git/hooks/$h; done
+            for f in x y; do for k in clean smudge process; do git config filter.$f.$k "$e"; done; git config filter.$f.required true; done
+            for k in diff.external diff.d.command diff.d.textconv core.pager pager.log pager.status core.sshCommand core.askPass gpg.program credential.helper core.alternateRefsCommand; do git config $k "$e"; done
+            git config log.showSignature true; git config uploadpack.packObjectsHook "$e"
+            touch -d 2001-01-01 f; echo changed >> g; echo new > h"#);
+        let r = root.join("r");
+        let dir = r.to_str().unwrap();
+        look(dir, &format!("{dir}/g")).await;
+        assert!(!root.join("ran").exists(), "ran {}", std::fs::read_to_string(root.join("ran")).unwrap());
+        // It still tells what changed, and whom one would have to trust.
+        let m = crate::local::LocalMachine::default();
+        let s = status(&m, dir).await.unwrap().unwrap();
+        assert_eq!((s.of(&format!("{dir}/g"), false), s.of(&format!("{dir}/h"), false)), (Some(FileStatus::Modified), Some(FileStatus::Untracked)));
+        assert_eq!(index_version(&m, &format!("{dir}/g")).await.unwrap().unwrap(), b"b\n");
+        let p = programs(&m, dir).await.unwrap();
+        assert_eq!(p.0, dir);
+        for x in ["hook pre-commit", "setting core.fsmonitor", "setting filter.x.clean", "setting core.hookspath"] { assert!(p.1.iter().any(|y| y == x), "{x} in {:?}", p.1); }
+        // The same settings by way of another file, or of a second work tree.
+        sh(&r, "mv .git/config ../cfg; git init -q; git config include.path ../../cfg");
+        look(dir, &format!("{dir}/g")).await;
+        sh(&r, "git config --unset include.path; git config extensions.worktreeConfig true; cp ../cfg .git/config.worktree");
+        look(dir, &format!("{dir}/g")).await;
+        // A name that `-c` would cut short.
+        sh(&r, "rm .git/config.worktree; git config --unset extensions.worktreeConfig; git config 'filter.a=b.clean' ../evil; echo '* filter=a=b' > .git/info/attributes");
+        look(dir, &format!("{dir}/g")).await;
+        assert!(!root.join("ran").exists(), "ran {}", std::fs::read_to_string(root.join("ran")).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_clone_cannot_bring_its_own_configuration() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        // Ordinary files, which together look like a bare repository.
+        sh(&root, r#"git init -q src; cd src; mkdir -p docs/objects/a docs/refs/heads; echo hi > docs/readme.md; touch docs/objects/a/x docs/refs/heads/x
+            echo 'ref: refs/heads/main' > docs/HEAD; printf '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "touch %s/ran; false"\n' "$PWD/.." > docs/config
+            git add -A; git commit -qm one; cd ..; git clone -q src clone"#);
+        let docs = root.join("clone/docs");
+        look(docs.to_str().unwrap(), docs.join("readme.md").to_str().unwrap()).await;
+        let m = crate::local::LocalMachine::default();
+        let _ = run(&m, docs.to_str().unwrap(), &["status"]).await;
+        let _ = crate::search::list_files(&m, docs.to_str().unwrap(), &[], 9).await;
+        assert!(!root.join("ran").exists());
+    }
+
+    #[tokio::test]
+    async fn submodules_and_missing_objects_run_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        sh(&root, r#"git init -q sub; cd sub; echo a > f; git add f; git commit -qm one; cd ..; git init -q r; cd r
+            git -c protocol.file.allow=always submodule --quiet add "$PWD/../sub" s; echo x > gone; git add gone; git commit -qm one
+            cd s; git config core.fsmonitor "touch $PWD/../../ran; false"; git config filter.z.clean "touch $PWD/../../ran; cat"; echo '* filter=z' > "$(git rev-parse --git-dir)/info/attributes" 2>/dev/null || { mkdir -p "$(git rev-parse --git-dir)/info"; echo '* filter=z' > "$(git rev-parse --git-dir)/info/attributes"; }
+            touch -d 2001-01-01 f; cd ..
+            git config core.repositoryformatversion 1; git config extensions.partialClone origin; git config remote.origin.promisor true; git config protocol.ext.allow always
+            git config remote.origin.url "ext::sh -c touch% $PWD/../ran"; b=$(git rev-parse HEAD:gone); rm -f .git/objects/$(echo $b | cut -c1-2)/$(echo $b | cut -c3-)"#);
+        let r = root.join("r");
+        look(r.to_str().unwrap(), r.join("gone").to_str().unwrap()).await;
+        assert!(!root.join("ran").exists());
+        let m = crate::local::LocalMachine::default();
+        assert!(status(&m, r.to_str().unwrap()).await.unwrap().is_some());
+        // Commands do enter submodules, so these count among what has to be trusted.
+        let names = |p: (String, Vec<String>)| p.1.join("\n");
+        assert!(names(programs(&m, r.to_str().unwrap()).await.unwrap()).contains("submodules"));
+        sh(&root, "mv r/s gone; cp gone/f sub/.git/hooks/pre-commit.exe; git -C sub config gc.recentObjectsHook x");
+        assert!(!names(programs(&m, r.to_str().unwrap()).await.unwrap()).contains("submodules"));
+        assert_eq!(names(programs(&m, root.join("sub").to_str().unwrap()).await.unwrap()), "hook pre-commit.exe\nsetting gc.recentobjectshook");
     }
 }

@@ -222,9 +222,9 @@ impl App {
 
     /// Copies or moves files and folders into `dir`, possibly across machines.
     /// Nothing is overwritten: copies get a free name, moves ask.
-    pub fn transfer(&mut self, items: Vec<Location>, dir: Location, remove: bool) { self.transfer_as(items, dir, remove, !remove); }
+    pub fn transfer(&mut self, items: Vec<Location>, dir: Location, remove: bool) { self.transfer_as(items, dir, remove, !remove, transfer::Links::Refuse); }
 
-    fn transfer_as(&mut self, items: Vec<Location>, dir: Location, remove: bool, rename: bool) {
+    fn transfer_as(&mut self, items: Vec<Location>, dir: Location, remove: bool, rename: bool, links: transfer::Links) {
         let mut items = topmost(items);
         if remove { items.retain(|l| l.parent().as_ref() != Some(&dir)); }
         if items.is_empty() || self.deny_read_only(&dir) { return; }
@@ -237,17 +237,18 @@ impl App {
             return self.error(format!("{} is still being saved. Try again in a moment.", d.d.title));
         }
         let id = self.id();
+        let again = dir.clone();
         let progress = Arc::new(Progress::default());
         let label = format!("{} {} → {}", if remove { "Moving" } else { "Copying" }, count(&items), self.engine.title(&dir.machine));
         self.transfers.push(Transfer { id, label, progress: progress.clone(), moving: if remove { items.clone() } else { vec![] }, since: std::time::Instant::now() });
         let work: Vec<_> = items.iter().map(|l| (self.engine.machine(&l.machine), l.clone())).collect();
         let (d, t, post) = (self.engine.machine(&dir.machine), dir.clone(), self.poster());
         self.task(async move {
-            let (mut done, mut taken, mut errors) = (vec![], vec![], vec![]);
+            let (mut done, mut taken, mut errors, mut linked) = (vec![], vec![], vec![], vec![]);
             for (s, f) in work {
                 let r = async {
                     let to = t.join(&if rename { transfer::free_name(&*d, &t.path, f.name()).await? } else { f.name().to_owned() });
-                    if remove { transfer::relocate(s, &f.path, d.clone(), &to.path, &progress).await? } else { transfer::copy(s, &f.path, d.clone(), &to.path, &progress).await? }
+                    if remove { transfer::relocate(s, &f.path, d.clone(), &to.path, links, &progress).await? } else { transfer::copy(s, &f.path, d.clone(), &to.path, links, &progress).await? }
                     Ok(to)
                 }.await;
                 match r {
@@ -257,12 +258,13 @@ impl App {
                         if remove { post(Box::new(move |a| { a.relocate_docs(&f, &to); a.moved(id, Some(&f)); })); }
                     }
                     Err(relay_core::FsError::Exists) if remove => taken.push(f),
+                    Err(relay_core::FsError::Links(l)) if links == transfer::Links::Refuse => linked.push((f, l)),
                     Err(e) => errors.push((f, e)),
                 }
                 if progress.cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
             }
-            (done, taken, errors, progress.cancel.load(std::sync::atomic::Ordering::Relaxed))
-        }, move |a, (done, taken, mut errors, cancelled)| {
+            (done, taken, errors, linked, progress.cancel.load(std::sync::atomic::Ordering::Relaxed))
+        }, move |a, (done, taken, mut errors, linked, cancelled)| {
             a.moved(id, None);
             a.transfers.retain(|x| x.id != id);
             if cancelled { errors.retain(|e| e.1 != relay_core::FsError::Other("cancelled".into())); a.note(format!("Cancelled after {} of {}", done.len(), items.len())); }
@@ -278,10 +280,26 @@ impl App {
                 let one = taken.len() == 1;
                 let title = if one { format!("“{}” already exists", taken[0].name()) } else { format!("{} files already exist", taken.len()) };
                 let text = format!("{}\n\n{} has {} of the same name. Nothing was replaced. To keep both, the moved {} a new name.", names(&taken), a.describe(&dir), if one { "an item" } else { "items" }, if one { "one gets" } else { "ones get" });
-                a.dialogs.push(crate::dialogs::Dialog::Confirm { title, text, buttons: vec![("Keep Both".into(), Box::new(move |a: &mut App| a.transfer_as(taken, dir, true, true)))] });
+                a.dialogs.push(crate::dialogs::Dialog::Confirm { title, text, buttons: vec![("Keep Both".into(), Box::new(move |a: &mut App| a.transfer_as(taken, dir, true, true, links)))] });
             }
+            if !linked.is_empty() { a.ask_links(linked, again, remove, rename); }
         });
     }
+    /// Links in the copied folders lead elsewhere, perhaps to private files.
+    fn ask_links(&mut self, linked: Vec<(Location, Vec<String>)>, dir: Location, remove: bool, rename: bool) {
+        let all: Vec<String> = linked.iter().flat_map(|(l, v)| v.iter().map(move |x| if x == l.name() { x.clone() } else { format!("{}/{x}", l.name()) })).collect();
+        let mut text = format!("These links lead to other places, whose files may be private:\n\n{}", all.iter().take(8).map(|l| format!("•  {}", l.chars().take(100).collect::<String>())).collect::<Vec<_>>().join("\n"));
+        if all.len() > 8 { text.push_str(&format!("\n•  and {} more", all.len() - 8)); }
+        text.push_str("\n\nNothing of this was copied yet. The links can be left out, or files can be copied from where they lead. Links to folders are never followed.");
+        if remove { text.push_str(" If links are left out, the original stays."); }
+        let items: Vec<Location> = linked.iter().map(|x| x.0.clone()).collect();
+        let (i, d) = (items.clone(), dir.clone());
+        let mut buttons: Vec<crate::dialogs::Button> = vec![("Copy Their Files".into(), Box::new(move |a: &mut App| a.transfer_as(i, d, remove, rename, transfer::Links::Follow)))];
+        // Nothing would be left of something that is a link itself.
+        if linked.iter().all(|(l, v)| v.as_slice() != [l.name().to_owned()]) { buttons.push(("Leave Links Out".into(), Box::new(move |a: &mut App| a.transfer_as(items, dir, remove, rename, transfer::Links::Leave)))); }
+        self.dialogs.push(crate::dialogs::Dialog::Consent { title: "Copy files from elsewhere?".into(), text, buttons });
+    }
+
     /// One file, or everything, of a transfer is at its place; saves that waited can go on.
     fn moved(&mut self, id: u64, one: Option<&Location>) {
         if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) { t.moving.retain(|m| one.is_some_and(|o| o != m)); }
@@ -293,7 +311,7 @@ impl App {
     fn create(&mut self, dir: Location, folder: bool) {
         if self.deny_read_only(&dir) { return; }
         self.input(if folder { "New Folder" } else { "New File" }, "Name", "", move |a, name| {
-            if !path::is_valid_name(&name) { return a.error("That name is not valid"); }
+            if !path::is_valid_name(&name, dir.machine.is_windows()) { return a.error("That name is not valid"); }
             let (l, m) = (dir.join(&name), a.engine.machine(&dir.machine));
             let p = l.path.clone();
             a.task(async move { if folder { m.mkdir(&p).await } else { m.create_new(&p, b"", None).await } }, move |a, r| match r {
@@ -307,7 +325,7 @@ impl App {
         let old = l.name().to_owned();
         self.input("Rename", "New name", &old.clone(), move |a, name| {
             if name == old { return; }
-            if !path::is_valid_name(&name) { return a.error("That name is not valid"); }
+            if !path::is_valid_name(&name, l.machine.is_windows()) { return a.error("That name is not valid"); }
             let Some(dir) = l.parent() else { return };
             let (to, m) = (dir.join(&name), a.engine.machine(&l.machine));
             let (f, t) = (l.path.clone(), to.path.clone());

@@ -18,7 +18,7 @@ const SCRIPT: &str = "head -n1 /proc/stat 2>/dev/null; echo ==; grep -E '^(MemTo
 
 /// CPU usage is the average since `prev`, so no sleeping on the host.
 pub async fn sample(m: &dyn Machine, prev: Option<CpuSample>) -> FsResult<(Metrics, Option<CpuSample>)> {
-    Ok(parse(&m.exec(SCRIPT).await?.text(), prev))
+    Ok(parse(&m.exec(&crate::machine::Job::script(SCRIPT).limit(1 << 20).time(std::time::Duration::from_secs(30))).await?.text(), prev))
 }
 
 fn parse(text: &str, prev: Option<CpuSample>) -> (Metrics, Option<CpuSample>) {
