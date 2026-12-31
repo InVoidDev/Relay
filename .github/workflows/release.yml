@@ -154,6 +154,8 @@ jobs:
           "$(cygpath "$(powershell -NoProfile -Command '& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | select -last 1' | tr -d '\r')")" -nologo -dependents relay.exe | grep -i '\.dll' | tee ../../dlls.txt
           ! grep -iE 'vcruntime|msvcp|api-ms-win-crt' ../../dlls.txt
           cp ../../mesa/x64/{opengl32,libgallium_wgl}.dll .
+          # The other ways of this driver to draw need more than these two files.
+          export GALLIUM_DRIVER=llvmpipe
           SCREENSHOT='powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \$b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; \$i = New-Object Drawing.Bitmap \$b.Width, \$b.Height; [Drawing.Graphics]::FromImage(\$i).CopyFromScreen(0, 0, 0, 0, \$i.Size); \$i.Save((Join-Path \$env:GITHUB_WORKSPACE shot.png))"' ../../packaging/smoke.sh ./relay.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
