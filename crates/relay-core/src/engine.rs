@@ -32,6 +32,8 @@ pub struct Engine {
     pub vault: Arc<Mutex<Vault>>,
     local: Arc<LocalMachine>,
     hosts: Arc<RwLock<Vec<HostProfile>>>,
+    /// Passwords typed for the next connection only.
+    once: Arc<Mutex<HashMap<String, Secret>>>,
     links: Mutex<HashMap<String, Link>>,
     notify: Notify,
     /// Seconds between metric samples; 0 turns monitoring off.
@@ -52,6 +54,8 @@ impl Prompter for Ask {
 struct Routes {
     hosts: Arc<RwLock<Vec<HostProfile>>>,
     vault: Arc<Mutex<Vault>>,
+    once: Arc<Mutex<HashMap<String, Secret>>>,
+    file: std::path::PathBuf,
 }
 
 #[async_trait]
@@ -76,10 +80,18 @@ impl RouteSource for Routes {
                     c.password = i.password.clone();
                     c.key = i.private_key.clone().map(|k| (k, i.passphrase.clone()));
                 }
+                Auth::AskPassword => c.password = self.once.lock().unwrap().remove(&p.id),
                 _ => {}
             }
             Ok((p, c))
         }).collect()
+    }
+    fn learned(&self, id: &str, auth: Auth) {
+        let mut hosts = self.hosts.write().unwrap();
+        // The user may have chosen in the meantime.
+        let Some(h) = hosts.iter_mut().find(|h| h.id == id && h.auth == Auth::Default) else { return };
+        h.auth = auth;
+        if let Err(e) = crate::persist::save_json(&self.file, &*hosts) { log::warn!("cannot save the servers: {e}"); }
     }
 }
 
@@ -105,7 +117,7 @@ impl Engine {
             rt: tokio::runtime::Builder::new_multi_thread().worker_threads(3).enable_all().thread_name("relay-io").build()?,
             known: KnownHosts::new(dirs.config.join("known_hosts")),
             vault: Arc::new(Mutex::new(Vault::at(&dirs.config))),
-            dirs, local: Arc::default(), hosts: Arc::new(RwLock::new(hosts)), links: Mutex::default(), notify,
+            dirs, local: Arc::default(), hosts: Arc::new(RwLock::new(hosts)), once: Arc::default(), links: Mutex::default(), notify,
             monitor: watch::channel(5).0,
         }))
     }
@@ -121,10 +133,16 @@ impl Engine {
     }
     pub fn remove_host(&self, id: &str) -> std::io::Result<()> {
         self.links.lock().unwrap().remove(id);
+        self.once.lock().unwrap().remove(id);
         let mut h = self.hosts.write().unwrap();
         h.retain(|x| x.id != id);
         h.iter_mut().for_each(|x| x.jump.retain(|j| j != id));
         crate::persist::save_json(&self.dirs.config.join("hosts.json"), &*h)
+    }
+    /// Uses this password for the next connection and then forgets it.
+    pub fn password_once(&self, id: &str, p: Option<Secret>) {
+        let mut o = self.once.lock().unwrap();
+        match p { Some(p) => drop(o.insert(id.into(), p)), None => drop(o.remove(id)) }
     }
     /// The user-visible name of a machine.
     pub fn title(&self, m: &MachineId) -> String {
@@ -144,7 +162,7 @@ impl Engine {
         if let Some(l) = links.get(&id.0) { return l.machine.clone(); }
         let machine = Arc::new(SshMachine::new(id.clone()));
         let (want, rx) = watch::channel(false);
-        let routes = Arc::new(Routes { hosts: self.hosts.clone(), vault: self.vault.clone() });
+        let routes = Arc::new(Routes { hosts: self.hosts.clone(), vault: self.vault.clone(), once: self.once.clone(), file: self.dirs.config.join("hosts.json") });
         self.rt.spawn(supervise(machine.clone(), routes, self.known.clone(), Arc::new(Ask(self.notify.clone())), rx));
         self.rt.spawn(watch_state(machine.clone(), self.notify.clone(), self.monitor.subscribe()));
         links.insert(id.0.clone(), Link { machine: machine.clone(), want });

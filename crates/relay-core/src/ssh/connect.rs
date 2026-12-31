@@ -84,6 +84,8 @@ pub struct Conn {
     closed: watch::Receiver<()>,
     dead: watch::Sender<bool>,
     _jumps: Vec<Handle<Client>>,
+    /// How profiles without a chosen method were signed in to.
+    pub(super) learned: Vec<(String, Auth)>,
 }
 
 impl Conn {
@@ -117,6 +119,7 @@ pub async fn connect(
 ) -> Result<Conn, SshError> {
     let mut jumps: Vec<Handle<Client>> = Vec::new();
     let mut last = None;
+    let mut learned = Vec::new();
     for (i, (p, creds)) in route.iter().enumerate() {
         let (alive, closed) = watch::channel(());
         let prompting = Arc::new(AtomicBool::new(false));
@@ -159,7 +162,8 @@ pub async fn connect(
             // The handler knows precisely why it refused the server.
             Err(e) => return Err(failure.lock().unwrap().take().unwrap_or(e)),
         };
-        authenticate(&mut handle, p, creds, prompter).await?;
+        let how = authenticate(&mut handle, p, creds, prompter).await?;
+        if let (Auth::Default, Some(how)) = (&p.auth, how) { learned.push((p.id.clone(), how)); }
         if i + 1 < route.len() {
             jumps.push(handle);
         } else {
@@ -178,7 +182,7 @@ pub async fn connect(
         Ok::<_, SshError>((sftp, home))
     };
     let (sftp, home) = tokio::time::timeout(STEP_TIMEOUT, open).await.map_err(|_| SshError::Timeout)??;
-    Ok(Conn { handle, sftp, home, closed, dead: watch::channel(false).0, _jumps: jumps })
+    Ok(Conn { handle, sftp, home, closed, dead: watch::channel(false).0, _jumps: jumps, learned })
 }
 
 fn same_type(a: &russh::keys::Algorithm, b: &russh::keys::Algorithm) -> bool {
@@ -229,19 +233,25 @@ struct Session<'a> {
     prompter: &'a Arc<dyn Prompter>,
 }
 
+/// Signs in and tells which method did it, or `None` if none was needed. With
+/// several factors it is the first, as the others are asked for in any case.
 async fn authenticate(
     h: &mut Handle<Client>,
     p: &HostProfile,
     c: &Credentials,
     prompter: &Arc<dyn Prompter>,
-) -> Result<(), SshError> {
+) -> Result<Option<Auth>, SshError> {
     let user = c.username.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| p.effective_user());
     let mut s = Session { h, user, p, prompter };
     // Also reveals which methods the server supports.
     let mut remaining = match Step::from(s.h.authenticate_none(s.user.clone()).await?) {
-        Step::Done => return Ok(()),
+        Step::Done => return Ok(None),
         Step::Next { remaining, .. } => remaining,
     };
+    let mut first = None;
+    // Without a choice, keys are only worth trying where they are accepted.
+    let guess = p.auth == Auth::Default && remaining.contains(&MethodKind::PublicKey);
+    let mut guess_keys = guess;
     let mut tried = Vec::new();
     let mut partial = false;
 
@@ -252,27 +262,36 @@ async fn authenticate(
     };
     for (k, pass, label) in keys {
         match s.key(&k, pass, &label).await? {
-            Step::Done => return Ok(()),
+            Step::Done => return Ok(Some(p.auth.clone())),
             Step::Next { remaining: r, partial: pa } => { remaining = r; partial |= pa; tried.push(label); }
         }
     }
-    if matches!(p.auth, Auth::Agent | Auth::Default) && !partial {
+    if p.auth == Auth::Agent || guess {
         match s.agent().await {
-            Ok(Some(Step::Done)) => return Ok(()),
-            Ok(Some(Step::Next { remaining: r, partial: pa })) => { remaining = r; partial |= pa; tried.push("SSH agent".into()); }
-            Ok(None) => tried.push("SSH agent (no keys)".into()),
-            Err(e) if p.auth == Auth::Agent => return Err(SshError::Auth(format!("cannot use the SSH agent: {e}"))),
-            Err(_) => {}
+            Ok(Some(Step::Done)) => return Ok(Some(Auth::Agent)),
+            Ok(Some(Step::Next { remaining: r, partial: pa })) => {
+                remaining = r;
+                tried.push("SSH agent".into());
+                if pa { partial = true; first = Some(Auth::Agent); }
+            }
+            // Like `ssh`, fall back to the usual keys while the agent has none.
+            Ok(None) => { guess_keys = true; tried.push("SSH agent (no keys)".into()); }
+            Err(e) => { guess_keys = true; if p.auth == Auth::Agent { tried.push(format!("SSH agent ({e})")); } }
         }
     }
-    if p.auth == Auth::Default && !partial {
+    if guess_keys && !partial {
         for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
             let Some(path) = dirs::home_dir().map(|h| h.join(".ssh").join(name)).filter(|f| f.is_file()) else { continue };
             let label = path.display().to_string();
             let Ok(k) = read_key(&label) else { continue };
+            let this = Auth::KeyFile { path: format!("~/.ssh/{name}") };
             match s.key(&k, None, &label).await? {
-                Step::Done => return Ok(()),
-                Step::Next { remaining: r, partial: pa } => { remaining = r; partial |= pa; tried.push(label); }
+                Step::Done => return Ok(Some(this)),
+                Step::Next { remaining: r, partial: pa } => {
+                    remaining = r;
+                    tried.push(label);
+                    if pa { partial = true; first = Some(this); }
+                }
             }
             if partial { break; }
         }
@@ -282,7 +301,6 @@ async fn authenticate(
     if wants_password {
         let mut saved = c.password.clone();
         for attempt in 0..3 {
-            let had_saved = saved.is_some();
             let r = if remaining.contains(&MethodKind::Password) && !partial {
                 let pw = match saved.take() {
                     Some(p) => p,
@@ -295,10 +313,10 @@ async fn authenticate(
                 break;
             };
             match r {
-                Step::Done => return Ok(()),
+                Step::Done => return Ok(first.or(Some(Auth::AskPassword))),
                 Step::Next { remaining: r, partial: pa } => { remaining = r; partial |= pa; }
             }
-            if attempt == 0 { tried.push(if had_saved { "saved password".into() } else { "password".into() }); }
+            if attempt == 0 { tried.push("password".into()); }
         }
     }
     let list = |v: Vec<String>| if v.is_empty() { "nothing".into() } else { v.join(", ") };

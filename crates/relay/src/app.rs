@@ -353,6 +353,7 @@ impl App {
         match &s {
             ConnState::Online => {
                 self.ws.connected.insert(id.clone());
+                if let Some(h) = self.engine.host(&id.0) && let Some(s) = self.servers_ui() { s.learned(&h); }
                 self.show_home_if_empty(&id);
                 self.refresh_tree(Some(&id));
                 crate::terminal_view::reattach(self, &id);
@@ -764,12 +765,13 @@ impl App {
             let Some(d) = a.docs.get_mut(&id) else { return };
             d.checking = false;
             let Some(r) = r else { return };
-            let was_dirty = d.d.dirty();
+            // Content that arrives for the first time is not a change.
+            let (was_dirty, first) = (d.d.dirty(), d.d.base.is_none());
             let name = d.d.title.clone();
             match d.d.reconcile(r) {
                 Reconcile::Unchanged => if was_dirty && !d.d.dirty() { d.recover = true; d.changed_at = Some(Instant::now()); },
                 Reconcile::Save(j) => { a.note(format!("Saving {name}…")); a.run_save(id, *j); }
-                Reconcile::Refreshed => { a.note(format!("{name} changed on disk and was reloaded")); a.sync_doc(id); a.refresh_doc_git(id); a.previews.invalidate(); a.latex.invalidate(); }
+                Reconcile::Refreshed => { if !first { a.note(format!("{name} changed on disk and was reloaded")); } a.sync_doc(id); a.refresh_doc_git(id); a.previews.invalidate(); a.latex.invalidate(); }
                 Reconcile::Conflict => a.open_merge(id),
                 Reconcile::Missing => if let Some(l) = a.docs[&id].d.location.clone() { a.ask_recreate(id, &l) },
             }

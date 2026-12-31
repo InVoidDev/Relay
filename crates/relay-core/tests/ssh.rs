@@ -81,6 +81,21 @@ fn files_commands_and_terminals() {
         }
         let s = t.screen().replace('\n', "");
         assert!(s.contains(&format!("<42 {}>", p("dir"))) && s.contains("21 101"), "{}", t.screen());
+
+        // tmux must not take a server without a locale for one without UTF-8.
+        if !std::process::Command::new("tmux").arg("-V").output().is_ok_and(|o| o.status.success()) { return; }
+        let name = format!("relay-test-{}", std::process::id());
+        let t = terminal::Terminal::remote(&f.engine.ssh(&id), None, Some(&name), size, 100, Arc::new(|| {})).await.unwrap();
+        t.write("echo 'déjà 漢'\n");
+        let mut seen = false;
+        for _ in 0..250 {
+            seen = t.screen().matches("déjà 漢").count() >= 2;
+            if seen { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let s = t.screen();
+        m.exec(&format!("tmux kill-session -t '={name}'")).await.unwrap();
+        assert!(seen, "{s}");
     });
 }
 

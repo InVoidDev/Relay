@@ -111,13 +111,14 @@ pub fn show(a: &mut App) {
     let wide = matches!(d, Dialog::Servers(_) | Dialog::VaultManager(_) | Dialog::Settings(_));
     let t = a.theme.clone();
     let frame = egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(8.0).inner_margin(16.0);
-    let r = egui::Modal::new(egui::Id::unique(("dialog", depth))).frame(frame).backdrop_color(egui::Color32::from_black_alpha(90)).show(&ctx, |ui| {
+    // Escape closes an open list or menu first.
+    let popup = egui::Popup::is_any_open(&ctx);
+    egui::Modal::new(egui::Id::unique(("dialog", depth))).frame(frame).backdrop_color(egui::Color32::from_black_alpha(90)).show(&ctx, |ui| {
         ui.set_width(if wide { 720.0 } else if matches!(d, Dialog::Browse(_)) { 520.0 } else { 400.0 });
         keep = body(a, ui, &mut d);
     });
     let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-    if esc && keep { cancel(&mut d); keep = false; }
-    let _ = r;
+    if esc && keep && !popup { cancel(&mut d); keep = false; }
     // Actions may have opened further dialogs; those belong on top.
     if keep { a.dialogs.insert(depth.min(a.dialogs.len()), d); } else if a.dialogs.is_empty() { crate::commands::focus_editor(a); }
 }

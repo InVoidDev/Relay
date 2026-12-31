@@ -116,7 +116,7 @@ impl SshMachine {
                 }
                 if let Some(t) = tmux {
                     s.push_str(&format!(
-                        "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {}; \
+                        "if command -v tmux >/dev/null 2>&1; then exec tmux -u new-session -A -s {}; \
                          else echo 'tmux is not installed on this server; using a plain shell.'; fi; ",
                         sh_quote(t)
                     ));

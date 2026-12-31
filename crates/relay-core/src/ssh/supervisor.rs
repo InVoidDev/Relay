@@ -10,6 +10,8 @@ use tokio::sync::watch;
 #[async_trait]
 pub trait RouteSource: Send + Sync {
     async fn route(&self, host: &str) -> Result<Vec<(HostProfile, Credentials)>, SshError>;
+    /// A profile without a chosen method was signed in to like this.
+    fn learned(&self, _host: &str, _auth: Auth) {}
 }
 
 /// Runs until `want` is dropped. Each new value means "connect" or "disconnect";
@@ -52,7 +54,8 @@ pub async fn supervise(
             c = want.changed() => { if c.is_err() { return; } continue; }
         };
         let (error, auto) = match result {
-            Ok((c, auto)) => {
+            Ok((mut c, auto)) => {
+                for (host, auth) in std::mem::take(&mut c.learned) { source.learned(&host, auth); }
                 let c = Arc::new(c);
                 m.set_conn(Some(c.clone()));
                 m.state.send_replace(ConnState::Online);

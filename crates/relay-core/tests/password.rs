@@ -143,3 +143,30 @@ fn several_prompts_are_asked_together() {
     assert_eq!(f.connect(), ConnState::Online);
     assert_eq!(*f.questions.lock().unwrap(), ["ada@box|Two steps|2"]);
 }
+
+#[test]
+fn a_typed_password_is_used_once() {
+    let f = fixture(MethodKind::Password, Auth::AskPassword, &[&[PASSWORD]]);
+    f.engine.password_once("h", Some(Secret::new(PASSWORD)));
+    assert_eq!(f.connect(), ConnState::Online);
+    assert!(f.questions.lock().unwrap().is_empty());
+    f.engine.disconnect(&f.id);
+    let t = Instant::now();
+    while f.engine.state(&f.id).online() { assert!(t.elapsed() < Duration::from_secs(5)); std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(f.connect(), ConnState::Online);
+    assert_eq!(f.questions.lock().unwrap().len(), 1);
+    let stored = std::fs::read_to_string(f.engine.dirs.config.join("hosts.json")).unwrap();
+    assert!(!stored.contains(PASSWORD));
+}
+
+#[test]
+fn the_method_that_worked_is_remembered() {
+    // As saved by earlier versions, whose "Automatic" is no longer offered.
+    let f = fixture(MethodKind::Password, Auth::Default, &[&[PASSWORD]]);
+    let file = f.engine.dirs.config.join("hosts.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("\"default\""));
+    assert_eq!(f.connect(), ConnState::Online);
+    assert_eq!(f.engine.host("h").unwrap().auth, Auth::AskPassword);
+    let saved: Vec<HostProfile> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved, f.engine.hosts());
+}

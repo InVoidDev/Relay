@@ -17,7 +17,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Auth {
-    /// The SSH agent, then default key files, then a password prompt.
+    /// Not chosen yet: the SSH agent, then default key files, then a password
+    /// prompt. Replaced by whichever of them worked on the first connection.
     #[default]
     Default,
     /// Ask for the password when connecting.

@@ -3,13 +3,72 @@
 use crate::app::App;
 use crate::dialogs::{Browse, Dialog, Purpose, columns, footer, heading};
 use crate::sidebar::{state_color, state_text};
-use egui::{Button, ComboBox, Grid, RichText, ScrollArea, TextEdit, Ui};
+use egui::{Button, CollapsingHeader, ComboBox, Grid, Label, RichText, ScrollArea, TextEdit, Ui};
 use relay_core::MachineId;
 use relay_core::ssh::{Auth, ConnState, HostProfile, known_hosts};
 use relay_core::vault::{Identity, Secret, generate_ed25519, new_id};
 
 #[derive(Default)]
-pub struct ServersUi { edit: Option<HostProfile>, password: String, port: String, error: String, saved: bool }
+pub struct ServersUi {
+    edit: Option<HostProfile>,
+    password: String,
+    /// Keep the password in the vault.
+    keep: bool,
+    /// The private keys in `~/.ssh`.
+    keys: Vec<String>,
+    port: String,
+    error: String,
+    saved: bool,
+}
+impl ServersUi {
+    fn select(&mut self, h: Option<HostProfile>) {
+        let keep = h.as_ref().is_some_and(|h| h.auth == Auth::SavedPassword);
+        *self = Self { port: h.as_ref().map_or(22, |h| h.port).to_string(), edit: h, keep, keys: std::mem::take(&mut self.keys), ..Default::default() };
+    }
+    fn done(&mut self, r: Result<(), String>) {
+        match r { Ok(()) => { self.saved = true; self.password.clear(); } Err(e) => self.error = e }
+    }
+    /// Shows how the first connection turned out to work.
+    pub fn learned(&mut self, h: &HostProfile) {
+        if let Some(e) = self.edit.as_mut().filter(|e| e.id == h.id && e.auth == Auth::Default) { e.auth = h.auth.clone(); }
+    }
+}
+
+/// Files in `~/.ssh` that hold a private key, written with `~`.
+fn key_files(home: &std::path::Path) -> Vec<String> {
+    use std::io::Read;
+    let private = |p: &std::path::Path| {
+        let mut b = Vec::new();
+        p.is_file() && std::fs::File::open(p).and_then(|f| f.take(64).read_to_end(&mut b)).is_ok()
+            && String::from_utf8_lossy(&b).lines().next().is_some_and(|l| l.starts_with("-----BEGIN ") && l.contains("PRIVATE KEY"))
+    };
+    let mut v: Vec<String> = std::fs::read_dir(home.join(".ssh")).into_iter().flatten().flatten().filter(|e| private(&e.path()))
+        .map(|e| format!("~/.ssh/{}", e.file_name().to_string_lossy())).collect();
+    v.sort();
+    v
+}
+
+/// Saves a server. The password goes to the vault, which must be open then, or
+/// is used for the next connection only.
+pub fn store(a: &mut App, mut h: HostProfile, password: Option<Secret>, keep: bool, connect: bool) -> Result<(), String> {
+    if matches!(h.auth, Auth::AskPassword | Auth::SavedPassword) {
+        let had = a.engine.host(&h.id).is_some_and(|x| x.auth == Auth::SavedPassword);
+        h.auth = if keep { Auth::SavedPassword } else { Auth::AskPassword };
+        let mut v = a.engine.vault.lock().unwrap();
+        if keep {
+            if let Some(p) = password { v.set_password(&h.id, Some(p)).map_err(|e| e.to_string())?; }
+            else if v.unlocked() && v.password(&h.id).is_none() { return Err("Enter the password to save.".into()); }
+        } else {
+            if had { v.set_password(&h.id, None).map_err(|e| e.to_string())?; }
+            a.engine.password_once(&h.id, password);
+        }
+    }
+    let id = MachineId(h.id.clone());
+    a.engine.put_host(h).map_err(|e| e.to_string())?;
+    a.ws.member_mut(&id);
+    if connect { a.join(&id); }
+    Ok(())
+}
 
 #[derive(Default)]
 pub struct VaultUi { edit: Option<Identity>, key: String, password: String, passphrase: String, new_master: String, error: String }
@@ -18,9 +77,24 @@ impl App {
     pub fn show_servers(&mut self, h: Option<HostProfile>) {
         let h = h.or_else(|| self.engine.hosts().into_iter().next());
         self.dialogs.retain(|d| !matches!(d, Dialog::Servers(_)));
-        self.dialogs.push(Dialog::Servers(Box::new(ServersUi { port: h.as_ref().map_or(22, |h| h.port).to_string(), edit: h, ..Default::default() })));
+        let mut s = ServersUi::default();
+        s.select(h);
+        self.dialogs.push(Dialog::Servers(Box::new(s)));
+        self.blocking(|| key_files(&crate::app::dirs_home()), |a, k| if let Some(s) = a.servers_ui() { s.keys = k; });
     }
+    pub fn servers_ui(&mut self) -> Option<&mut ServersUi> { self.dialogs.iter_mut().find_map(|d| if let Dialog::Servers(s) = d { Some(&mut **s) } else { None }) }
     pub fn show_vault(&mut self) { self.with_vault(Box::new(|a| a.dialogs.push(Dialog::VaultManager(Box::default())))); }
+}
+
+/// Lets the user pick a private key anywhere on this computer.
+fn choose_key(a: &mut App) {
+    let at = relay_core::Location::local(relay_core::path::from_native(&crate::app::dirs_home().join(".ssh")));
+    a.dialogs.push(Dialog::Browse(Browse::new(Purpose::File, Some(at), Box::new(|a, l| {
+        if !l.machine.is_local() { return a.error("The key must be a file on this computer"); }
+        if let Some(h) = a.servers_ui().and_then(|s| s.edit.as_mut()) { h.auth = Auth::KeyFile { path: l.path }; }
+    }))));
+    // Hidden files are the point here, whatever the explorer shows.
+    a.blocking(|| (), |a, ()| a.browse_refresh());
 }
 
 pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
@@ -36,12 +110,12 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("●").size(9.0).color(state_color(&t, &st))).on_hover_text(state_text(&st));
                     if ui.selectable_label(s.edit.as_ref().is_some_and(|e| e.id == h.id), h.title()).clicked() {
-                        *s = ServersUi { port: h.port.to_string(), edit: Some(h.clone()), ..Default::default() };
+                        s.select(Some(h.clone()));
                     }
                 });
             });
             ui.horizontal(|ui| {
-                if ui.button("New").clicked() { *s = ServersUi { port: "22".into(), edit: Some(HostProfile::default()), ..Default::default() }; }
+                if ui.button("New").clicked() { s.select(Some(HostProfile { auth: Auth::AskPassword, ..Default::default() })); }
                 if ui.button("Import ~/.ssh/config").clicked() { crate::commands::run(a, crate::keys::Cmd::ImportSshConfig); }
             });
         });
@@ -51,48 +125,63 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
             let Some(h) = &mut s.edit else { ui.label(RichText::new("Add a server, or import your SSH configuration.").color(t.muted)); return };
             let known = hosts.iter().any(|x| x.id == h.id);
             let vault_open = a.engine.vault.lock().unwrap().unlocked();
-            ScrollArea::vertical().id_salt("form").max_height(340.0).show(ui, |ui| Grid::new("host").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("form").max_height(340.0).show(ui, |ui| {
+            Grid::new("host").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
                 let field = |ui: &mut Ui, l: &str, v: &mut String, hint: &str| { ui.label(l); ui.add(TextEdit::singleline(v).hint_text(hint.to_owned()).desired_width(300.0)); ui.end_row(); };
-                field(ui, "Name", &mut h.name, "Display name");
                 field(ui, "Host", &mut h.host, "example.com or 192.0.2.10");
-                field(ui, "Port", &mut s.port, "22");
                 let me = HostProfile::default().effective_user();
                 field(ui, "User", &mut h.user, &me);
+                field(ui, "Port", &mut s.port, "22");
+                let like = if h.host.is_empty() { "Optional" } else { &h.host }.to_owned();
+                field(ui, "Name", &mut h.name, &like);
                 ui.label("Sign in with");
-                let label = match &h.auth { Auth::Default => "Automatic", Auth::AskPassword => "Password, ask every time", Auth::SavedPassword => "Password, saved in vault", Auth::KeyFile { .. } => "Private key file", Auth::Identity { .. } => "Vault identity", Auth::Agent => "SSH agent" };
-                ComboBox::from_id_salt("auth").selected_text(label).width(300.0).show_ui(ui, |ui| {
-                    let d = std::mem::discriminant(&h.auth);
-                    for (l, v) in [("Automatic", Auth::Default), ("Password, ask every time", Auth::AskPassword), ("Password, saved in vault", Auth::SavedPassword), ("Private key file", Auth::KeyFile { path: "~/.ssh/id_ed25519".into() }), ("Vault identity", Auth::Identity { id: String::new() }), ("SSH agent", Auth::Agent)] {
-                        if ui.selectable_label(d == std::mem::discriminant(&v), l).clicked() && d != std::mem::discriminant(&v) { h.auth = v; }
-                    }
+                ui.horizontal(|ui| {
+                    let key = || Auth::KeyFile { path: s.keys.first().cloned().unwrap_or_default() };
+                    let by_password = matches!(h.auth, Auth::AskPassword | Auth::SavedPassword);
+                    if ui.radio(by_password, "Password").clicked() && !by_password { h.auth = Auth::AskPassword; }
+                    let by_key = matches!(h.auth, Auth::KeyFile { .. } | Auth::Identity { .. });
+                    if ui.radio(by_key, "SSH key").clicked() && !by_key { h.auth = key(); }
+                    if ui.radio(h.auth == Auth::Agent, "SSH agent").clicked() { h.auth = Auth::Agent; }
                 });
                 ui.end_row();
+                let note = |ui: &mut Ui, s: &str| { ui.label(""); ui.add(Label::new(RichText::new(s).color(t.muted)).wrap()); ui.end_row(); };
                 match &mut h.auth {
-                    Auth::Default => { ui.label(""); ui.label(RichText::new("Tries the SSH agent, then your default keys, then asks.").color(t.muted)); ui.end_row(); }
-                    Auth::KeyFile { path } => { ui.label("Key file"); ui.add(TextEdit::singleline(path).desired_width(300.0)); ui.end_row(); }
-                    Auth::SavedPassword | Auth::Identity { .. } if !vault_open => {
-                        ui.label("");
-                        if ui.button("Unlock vault…").clicked() { a.with_vault(Box::new(|_| {})); }
-                        ui.end_row();
-                    }
-                    Auth::SavedPassword => {
-                        let has = a.engine.vault.lock().unwrap().password(&h.id).is_some();
+                    Auth::Default => note(ui, "Nothing chosen. Relay tries your SSH agent, your keys and a password, and remembers what worked."),
+                    Auth::Agent => note(ui, "Uses the keys loaded in the agent running on this computer."),
+                    Auth::AskPassword | Auth::SavedPassword => {
+                        let had = hosts.iter().any(|x| x.id == h.id && x.auth == Auth::SavedPassword);
                         ui.label("Password");
-                        ui.add(TextEdit::singleline(&mut s.password).password(true).hint_text(if has { "Saved. Type to replace it." } else { "" }).desired_width(300.0));
-                        ui.end_row();
-                    }
-                    Auth::Identity { id } => {
-                        ui.label("Identity");
-                        let ids: Vec<(String, String)> = a.engine.vault.lock().unwrap().identities().iter().map(|i| (i.id.clone(), i.name.clone())).collect();
-                        let cur = ids.iter().find(|i| i.0 == *id).map_or("Choose…", |i| &i.1).to_owned();
-                        ui.horizontal(|ui| {
-                            ComboBox::from_id_salt("identity").selected_text(cur).width(210.0).show_ui(ui, |ui| for (i, n) in ids { ui.selectable_value(id, i, n); });
-                            if ui.button("Manage…").clicked() { a.show_vault(); }
+                        ui.vertical(|ui| {
+                            ui.add(TextEdit::singleline(&mut s.password).password(true).hint_text(if s.keep && had { "Saved. Type to replace it." } else if s.keep { "" } else { "Asked for when connecting" }).desired_width(300.0));
+                            ui.checkbox(&mut s.keep, "Save password in Vault");
                         });
                         ui.end_row();
                     }
-                    _ => {}
+                    Auth::KeyFile { .. } | Auth::Identity { .. } => {
+                        ui.label("Key");
+                        let ids: Vec<(String, String)> = a.engine.vault.lock().unwrap().identities().iter().filter(|i| i.private_key.is_some() || h.auth == Auth::Identity { id: i.id.clone() }).map(|i| (i.id.clone(), i.name.clone())).collect();
+                        let now = match &h.auth {
+                            Auth::KeyFile { path } if !path.is_empty() => path.clone(),
+                            Auth::Identity { id } if !id.is_empty() => format!("{} (Vault)", ids.iter().find(|i| i.0 == *id).map_or("Key", |i| &i.1)),
+                            _ => "Choose…".into(),
+                        };
+                        ComboBox::from_id_salt("key").selected_text(now).width(300.0).show_ui(ui, |ui| {
+                            for k in &s.keys { ui.selectable_value(&mut h.auth, Auth::KeyFile { path: k.clone() }, k); }
+                            if ui.selectable_label(false, "Choose a file…").clicked() { choose_key(a); }
+                            ui.separator();
+                            for (id, n) in ids { ui.selectable_value(&mut h.auth, Auth::Identity { id }, format!("{n} (Vault)")); }
+                            if vault_open { if ui.selectable_label(false, "Manage keys in the Vault…").clicked() { a.show_vault(); } }
+                            else if ui.selectable_label(false, "Use a key from the Vault…").clicked() { a.with_vault(Box::new(|_| {})); }
+                        });
+                        ui.end_row();
+                        if matches!(h.auth, Auth::KeyFile { .. }) { note(ui, "If the key has a passphrase, Relay asks for it. The Vault can store both."); }
+                    }
                 }
+            });
+            ui.add_space(4.0);
+            // Open where something in it is set.
+            let set = !h.jump.is_empty() || h.read_only || h.tmux || h.connect_at_startup || !h.auto_reconnect;
+            CollapsingHeader::new("Advanced").id_salt(("advanced", &h.id)).default_open(set).show(ui, |ui| Grid::new("more").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
                 ui.label("Connect through");
                 ui.vertical(|ui| {
                     let mut drop = None;
@@ -116,10 +205,12 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                 });
                 ui.end_row();
             }));
+            });
             let id = MachineId(h.id.clone());
             let st = a.engine.state(&id);
             if known { ui.label(RichText::new(state_text(&st)).color(state_color(&t, &st))); }
             if !s.error.is_empty() { ui.label(RichText::new(&s.error).color(t.deleted)); } else if s.saved { ui.label(RichText::new("Saved").color(t.added)); }
+            let mut done = None;
             ui.horizontal(|ui| {
                 let mut save = ui.button("Save").clicked();
                 let on = !matches!(st, ConnState::Offline { .. });
@@ -130,16 +221,19 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                     match s.port.trim().parse::<u16>() { Ok(p) if p > 0 => h.port = p, _ => s.error = "The port must be a number from 1 to 65535.".into() }
                     h.host = h.host.trim().into();
                     if h.host.is_empty() { s.error = "Enter a host name or address.".into(); }
-                    if matches!(&h.auth, Auth::Identity { id } if id.is_empty()) { s.error = "Choose a vault identity.".into(); }
-                    if s.error.is_empty() && h.auth == Auth::SavedPassword && !s.password.is_empty() {
-                        let p = Secret::new(std::mem::take(&mut s.password));
-                        if let Err(e) = a.engine.vault.lock().unwrap().set_password(&h.id, Some(p)) { s.error = e.to_string(); }
-                    }
-                    if s.error.is_empty() && let Err(e) = a.engine.put_host(h.clone()) { s.error = e.to_string(); }
+                    if matches!(&h.auth, Auth::KeyFile { path: x } | Auth::Identity { id: x } if x.is_empty()) { s.error = "Choose an SSH key.".into(); }
                     if s.error.is_empty() {
-                        s.saved = true;
-                        a.ws.member_mut(&id);
-                        if connect { a.join(&id); }
+                        let had = hosts.iter().any(|x| x.id == h.id && x.auth == Auth::SavedPassword);
+                        let password = (!s.password.is_empty()).then(|| Secret::new(s.password.clone()));
+                        let vault = matches!(h.auth, Auth::AskPassword | Auth::SavedPassword) && if s.keep { password.is_some() || !had } else { had };
+                        if s.keep && !had && password.is_none() { s.error = "Enter the password to save.".into(); }
+                        else if vault && !vault_open {
+                            let (h, keep) = (h.clone(), s.keep);
+                            a.with_vault(Box::new(move |a| {
+                                let r = store(a, h, password, keep, connect);
+                                if let Some(s) = a.servers_ui() { s.done(r); } else if let Err(e) = r { a.error(e); }
+                            }));
+                        } else { done = Some(store(a, h.clone(), password, s.keep, connect)); }
                     }
                 }
                 if known && ui.add_enabled(!on, Button::new("Forget Host Key")).on_hover_text("Ask to verify the server's identity again").clicked() {
@@ -157,6 +251,7 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                     });
                 }
             });
+            if let Some(r) = done { s.done(r); }
         });
     });
     footer(ui, |ui| { if ui.button("Close").clicked() { keep = false; }
@@ -274,4 +369,19 @@ pub fn show_vault(a: &mut App, ui: &mut Ui, s: &mut VaultUi) -> bool {
         if ui.button("Lock Vault").clicked() { a.engine.vault.lock().unwrap().lock(); keep = false; }
     });
     keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn finds_private_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let ssh = d.path().join(".ssh");
+        std::fs::create_dir_all(ssh.join("folder")).unwrap();
+        let head = |what: &str| format!("-----BEGIN {what} KEY-----\n");
+        for (n, t) in [("id_ed25519", head("OPENSSH PRIVATE")), ("old", head("RSA PRIVATE")), ("id_ed25519.pub", "ssh-ed25519 AAAA".into()), ("config", "Host x".into()), ("empty", String::new()), ("other.pem", head("PUBLIC"))] { std::fs::write(ssh.join(n), t).unwrap(); }
+        assert_eq!(key_files(d.path()), ["~/.ssh/id_ed25519", "~/.ssh/old"]);
+        assert!(key_files(&ssh).is_empty());
+    }
 }

@@ -43,6 +43,16 @@ fn until(a: &mut App, what: &str, f: impl Fn(&App) -> bool) {
 }
 fn shows(a: &App, l: &str) -> bool { sidebar::outline(a).iter().any(|r| r.trim() == l) }
 
+/// Every piece of text in the window.
+fn painted(a: &mut App) -> Vec<String> {
+    fn collect(s: &egui::Shape, v: &mut Vec<String>) {
+        match s { egui::Shape::Text(t) => v.push(t.galley.text().to_owned()), egui::Shape::Vec(s) => s.iter().for_each(|s| collect(s, v)), _ => {} }
+    }
+    let mut v = Vec::new();
+    for s in output(a, vec![]).shapes { collect(&s.shape, &mut v); }
+    v
+}
+
 /// Opens the app on settings in `dir`, trusting host keys and with an open vault.
 fn start(dir: &Path) -> App {
     let dirs = Dirs::at(&dir.join("relay"));
@@ -728,4 +738,44 @@ fn terminals_copy_and_paste() {
     pointer(&mut a, to, Some(false));
     input(&mut a, vec![Event::Key { key: Key::C, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
     until(&mut a, "the end of the program", |a| a.terms[0].term.as_ref().unwrap().exited());
+}
+
+#[test]
+fn servers_offer_three_ways_to_sign_in() {
+    use relay_core::vault::Secret;
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let password = |a: &App| a.engine.vault.lock().unwrap().password("s").map(|p| p.expose().to_owned());
+    // A profile of an earlier version, in which nothing in particular was chosen.
+    let h = HostProfile { id: "s".into(), name: "box".into(), host: "127.0.0.1".into(), port: 9, ..Default::default() };
+    assert_eq!(h.auth, Auth::Default);
+    a.engine.put_host(h.clone()).unwrap();
+    a.show_servers(Some(h.clone()));
+    for _ in 0..3 { frame(&mut a); }
+    let text = painted(&mut a);
+    for s in ["Password", "SSH key", "SSH agent", "Advanced"] { assert!(text.contains(&s.to_owned()), "{s}"); }
+    for s in ["Automatic", "Vault identity", "Connect through"] { assert!(!text.contains(&s.to_owned()), "{s}"); }
+
+    // Without the vault, the password is not kept anywhere.
+    let p = || Some(Secret::new("hunter2"));
+    crate::servers::store(&mut a, HostProfile { auth: Auth::AskPassword, ..h.clone() }, p(), false, false).unwrap();
+    assert_eq!(a.engine.host("s").unwrap().auth, Auth::AskPassword);
+    a.engine.vault.lock().unwrap().lock();
+    // In a locked vault nothing can be saved, and the profile stays as it was.
+    assert!(crate::servers::store(&mut a, HostProfile { auth: Auth::AskPassword, ..h.clone() }, p(), true, false).is_err());
+    assert_eq!(a.engine.host("s").unwrap().auth, Auth::AskPassword);
+    a.engine.vault.lock().unwrap().unlock("m").unwrap();
+    assert!(crate::servers::store(&mut a, HostProfile { auth: Auth::AskPassword, ..h.clone() }, None, true, false).is_err());
+    crate::servers::store(&mut a, HostProfile { auth: Auth::AskPassword, ..h.clone() }, p(), true, false).unwrap();
+    assert_eq!((a.engine.host("s").unwrap().auth, password(&a).as_deref()), (Auth::SavedPassword, Some("hunter2")));
+    // Saving the rest of the profile keeps it, clearing the checkbox removes it.
+    crate::servers::store(&mut a, HostProfile { auth: Auth::SavedPassword, ..h.clone() }, None, true, false).unwrap();
+    assert!(password(&a).is_some());
+    crate::servers::store(&mut a, HostProfile { auth: Auth::SavedPassword, ..h }, None, false, false).unwrap();
+    assert_eq!((a.engine.host("s").unwrap().auth, password(&a)), (Auth::AskPassword, None));
+    for f in walk(d.path()) { assert!(!String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("hunter2"), "{f:?}"); }
+}
+
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(d).unwrap().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
 }
