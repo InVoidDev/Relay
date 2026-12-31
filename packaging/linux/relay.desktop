@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Relay
+GenericName=Text Editor
+Comment=Edit files on this computer and on SSH servers
+Exec=relay %F
+Icon=relay
+Terminal=false
+StartupNotify=true
+StartupWMClass=relay
+Categories=Development;TextEditor;Utility;
+Keywords=editor;code;ssh;remote;
+MimeType=text/plain;text/markdown;text/x-python;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/x-java;text/x-tex;text/css;text/html;text/csv;text/x-log;application/json;application/toml;application/yaml;application/xml;application/javascript;application/x-shellscript;

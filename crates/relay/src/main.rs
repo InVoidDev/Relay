@@ -25,7 +25,7 @@ mod servers;
 mod settings_ui;
 mod sidebar;
 mod terminal_view;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 mod theme;
 mod ui;
@@ -67,6 +67,16 @@ impl eframe::App for Window {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { self.app.shutdown(); }
 }
 
+/// What is started from the Finder knows only the programs of the system.
+/// Those of Homebrew and TeX come last, so they take nobody's place.
+#[cfg(target_os = "macos")]
+fn extend_path() {
+    let mut p: Vec<_> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/Library/TeX/texbin"] { if !p.iter().any(|x| x == std::path::Path::new(d)) { p.push(d.into()); } }
+    // SAFETY: no other thread runs yet.
+    if let Ok(p) = std::env::join_paths(p) { unsafe { std::env::set_var("PATH", p); } }
+}
+
 fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     // Relay starts itself for this; see `preview.rs`.
@@ -87,6 +97,8 @@ fn main() -> anyhow::Result<()> {
             _ => open.push(std::path::absolute(&a).map(|p| p.to_string_lossy().into_owned()).unwrap_or(a)),
         }
     }
+    #[cfg(target_os = "macos")]
+    extend_path();
     let dirs = Dirs::discover();
     dirs.create()?;
     if instance::forward(&dirs, &open) { return Ok(()); }

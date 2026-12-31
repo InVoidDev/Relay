@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/relay-core", "crates/relay-preview", "crates/relay"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.96"
 description = "A fast, native, remote-first text editor."

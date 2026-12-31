@@ -5197,7 +5197,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5216,11 +5216,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "winresource",
 ]
 
 [[package]]
 name = "relay-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5261,7 +5262,7 @@ dependencies = [
 
 [[package]]
 name = "relay-preview"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyrender",
  "anyrender_svg",
@@ -7874,6 +7875,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d"
 dependencies = [
  "winapi",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]
