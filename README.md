@@ -2,7 +2,12 @@
   <img src="assets/relay-icon.svg" alt="Relay" width="100">
 </p>
 
-<h1 align="center">Relay</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/relay-name-dark.svg">
+    <img src="assets/relay-name-light.svg" alt="Relay" height="40">
+  </picture>
+</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Linux-414141?logo=linux&logoColor=white" alt="Linux">
@@ -17,8 +22,6 @@
 <p align="center">
   A fast, native, remote-first text editor.
 </p>
-
----
 
 ## About
 
