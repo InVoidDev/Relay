@@ -5273,6 +5273,7 @@ dependencies = [
  "fontique 0.14.0",
  "hayro",
  "image",
+ "libc",
  "log",
  "pulldown-cmark",
  "serde_json",

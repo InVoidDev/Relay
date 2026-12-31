@@ -22,3 +22,10 @@ base64 = "0.22"
 tempfile = "3"
 log = "0.4"
 hayro = { version = "0.10", default-features = false, features = ["embed-fonts"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[test]]
+name = "helper"
+harness = false

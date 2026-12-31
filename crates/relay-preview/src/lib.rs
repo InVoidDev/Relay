@@ -1,9 +1,10 @@
-//! Renders Markdown and HTML to images, on a thread of its own.
+//! Renders Markdown and HTML to images, in a process of its own.
 //!
 //! Pages with scripts are shown by an installed browser, see `web`. The engine
 //! here runs no scripts and has no network or file access: every resource
 //! goes through the `Fetch` callback, which only ever sees plain paths.
 
+mod helper;
 pub mod pdf;
 pub mod picture;
 pub mod web;
@@ -17,6 +18,7 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 
+pub use helper::serve;
 pub type Reply = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 /// Loads the file at an absolute path of the document's machine.
 pub type Fetch = Arc<dyn Fn(String, Reply) + Send + Sync>;
@@ -28,7 +30,7 @@ pub struct Size { pub width: u32, pub height: u32, pub scale: f32 }
 #[derive(Clone, PartialEq)]
 pub struct Style { pub background: String, pub text: String, pub muted: String, pub accent: String, pub raised: String, pub border: String, pub dark: bool }
 
-enum Msg { Load { html: String, path: String }, Size(Size), Scroll(f32, f32), Click(f32, f32), Wake }
+enum Msg { Load { text: String, path: String, style: Option<Style> }, Size(Size), Scroll(f32, f32), Click(f32, f32), Wake, /** Answered when everything before it is done. */ Ping(u64) }
 
 #[derive(Debug)]
 pub enum Event {
@@ -39,18 +41,30 @@ pub enum Event {
     Failed(String),
 }
 
-/// A live preview. Dropping it ends its thread.
+/// Where the engine runs.
+pub enum Place {
+    /// In this process. An extreme document can end all of it: for tests only.
+    Thread,
+    /// In a process of its own, which is this program started with these
+    /// arguments. It must call `serve` then.
+    Process(std::path::PathBuf, Vec<String>),
+}
+
+/// A live preview. Dropping it ends its thread or process.
 pub struct Preview { tx: mpsc::Sender<Msg> }
 
 impl Preview {
-    pub fn new(fetch: Fetch, emit: impl Fn(Event) + Send + 'static) -> Self {
+    pub fn new(place: Place, fetch: Fetch, emit: impl Fn(Event) + Send + Sync + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let wake = tx.clone();
-        std::thread::Builder::new().name("preview".into()).stack_size(16 << 20).spawn(move || run(rx, wake, fetch, emit)).expect("cannot start a thread");
+        match place {
+            Place::Thread => std::thread::Builder::new().name("preview".into()).stack_size(16 << 20).spawn(move || run(rx, wake, fetch, emit, |_| {})),
+            Place::Process(program, args) => std::thread::Builder::new().name("preview".into()).spawn(move || helper::Host::new(program, args, fetch, Arc::new(emit)).run(rx)),
+        }.expect("cannot start a thread");
         Self { tx }
     }
-    pub fn load_html(&self, html: String, path: &str) { let _ = self.tx.send(Msg::Load { html, path: path.into() }); }
-    pub fn load_markdown(&self, text: &str, path: &str, style: &Style) { self.load_html(markdown(text, style), path); }
+    pub fn load_html(&self, text: String, path: &str) { let _ = self.tx.send(Msg::Load { text, path: path.into(), style: None }); }
+    pub fn load_markdown(&self, text: String, path: &str, style: &Style) { let _ = self.tx.send(Msg::Load { text, path: path.into(), style: Some(style.clone()) }); }
     pub fn resize(&self, s: Size) { let _ = self.tx.send(Msg::Size(s)); }
     pub fn scroll_to(&self, x: f32, y: f32) { let _ = self.tx.send(Msg::Scroll(x, y)); }
     pub fn click(&self, x: f32, y: f32) { let _ = self.tx.send(Msg::Click(x, y)); }
@@ -106,7 +120,7 @@ fn percent_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: impl Fn(Event)) {
+fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: impl Fn(Event), done: impl Fn(u64)) {
     let net: Arc<dyn NetProvider> = Arc::new(Net { fetch, wake: wake.clone(), data: DataUriNetProvider::default() });
     let mut doc: Option<HtmlDocument> = None;
     let mut size = Size { width: 0, height: 0, scale: 1.0 };
@@ -114,22 +128,24 @@ fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: imp
     let mut scroll = (0f32, 0f32);
     while let Ok(first) = rx.recv() {
         // Only the newest of queued loads, sizes and positions matters.
-        let (mut load, mut clicks) = (None, Vec::new());
+        let (mut load, mut clicks, mut pings) = (None, Vec::new(), Vec::new());
         for m in std::iter::once(first).chain(rx.try_iter()) {
             match m {
-                Msg::Load { html, path } => load = Some((html, path)),
+                Msg::Load { text, path, style } => load = Some((text, path, style)),
                 Msg::Size(s) => { if s != size { renderer = None; } size = s; }
                 Msg::Scroll(x, y) => scroll = (x, y),
                 Msg::Click(x, y) => clicks.push((x, y)),
                 Msg::Wake => {}
+                Msg::Ping(n) => pings.push(n),
             }
         }
         // The engine is young; a failure must stay inside this preview.
         let r = catch_unwind(AssertUnwindSafe(|| {
             let viewport = || Viewport::new(size.width.clamp(1, 8192), size.height.clamp(1, 8192), size.scale, ColorScheme::Light);
-            if let Some((html, path)) = load {
+            if let Some((text, path, style)) = load {
+                let html = match &style { Some(s) => markdown(&text, s), None => text };
                 doc = Some(HtmlDocument::from_html(&html, DocumentConfig {
-                    viewport: Some(viewport()), base_url: Some(format!("relay://doc{}", percent_encode(&path))), net_provider: Some(net.clone()), ..Default::default()
+                    viewport: Some(viewport()), base_url: Some(format!("relay://doc/{}", percent_encode(path.trim_start_matches('/')))), net_provider: Some(net.clone()), ..Default::default()
                 }));
             }
             let Some(d) = &mut doc else { return };
@@ -162,6 +178,7 @@ fn run(rx: mpsc::Receiver<Msg>, wake: mpsc::Sender<Msg>, fetch: Fetch, emit: imp
             emit(Event::Frame { width: w, height: h, rgba, scroll, content });
         }));
         if r.is_err() { (doc, renderer) = (None, None); emit(Event::Failed("This document could not be displayed.".into())); }
+        for n in pings { done(n); }
     }
 }
 
@@ -178,7 +195,7 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let a = asked.clone();
         let (tx, rx) = mpsc::channel();
-        let p = Preview::new(Arc::new(move |path, reply| {
+        let p = Preview::new(Place::Thread, Arc::new(move |path, reply| {
             a.lock().unwrap().push(path.clone());
             reply((path == "/srv/my site/css/a b.css").then(|| b"body{background:#ff0000;margin:0;height:3000px}".to_vec()));
         }), move |e| { let _ = tx.send(e); });
@@ -210,7 +227,7 @@ mod tests {
         const PAGE: &str = "<style>body{margin:0;background:#fff}.c{width:100px;height:50px;margin:0 auto;background:#f00}.r{position:absolute;right:0;top:60px;width:20px;height:20px;background:#00f}\
             .w{width:50vw;height:20px;margin-top:60px;background:#0f0}@media(max-width:300px){.c{background:#ff0}}</style><div class=c></div><div class=r></div><div class=w></div>";
         let (tx, rx) = mpsc::channel();
-        let p = Preview::new(Arc::new(|_, r| r(None)), move |e| { let _ = tx.send(e); });
+        let p = Preview::new(Place::Thread, Arc::new(|_, r| r(None)), move |e| { let _ = tx.send(e); });
         p.load_html(PAGE.into(), "/a.html");
         // The same panel on displays of different density, then narrower and wider ones.
         for (w, scale) in [(400u32, 1.0f32), (400, 2.0), (400, 1.25), (250, 2.0), (900, 1.5)] {

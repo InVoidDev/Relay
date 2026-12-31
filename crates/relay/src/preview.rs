@@ -47,6 +47,15 @@ impl Previews {
     pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.web.retain(|k, w| { w.pace(); tabs.contains(k) }); self.svg.retain(|k, _| tabs.contains(k)); }
 }
 
+/// The engine for Markdown runs in a process of its own, which is this program.
+pub const ENGINE: &str = "--preview-engine";
+fn engine() -> relay_preview::Place {
+    if cfg!(test) { return relay_preview::Place::Thread; }
+    // Works even after an update has replaced the file.
+    let program = if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { std::env::current_exe().unwrap_or_else(|_| "relay".into()) };
+    relay_preview::Place::Process(program, vec![ENGINE.into()])
+}
+
 /// Reads files of the document's own machine, inside its folder only.
 pub fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fetch {
     Arc::new(move |p, reply| {
@@ -89,7 +98,7 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
         let root = a.ws.root_of(&l).or_else(|| l.parent()).unwrap_or_else(|| l.clone());
         let post = a.poster();
         let fetch = if at.is_some() { fetcher(a.engine.machine(&l.machine), root.path, a.engine.rt.handle().clone()) } else { Arc::new(|_: String, r: relay_preview::Reply| r(None)) as Fetch };
-        let engine = Preview::new(fetch, move |e| post(Box::new(move |a| on_event(a, tab, e))));
+        let engine = Preview::new(engine(), fetch, move |e| post(Box::new(move |a| on_event(a, tab, e))));
         a.previews.live.insert(tab, Live { engine, doc, loaded: None, size: None, frame: None, scroll: Vec2::ZERO, target: Vec2::ZERO, content: Vec2::ZERO, error: None });
     }
     let (md, p) = (is_markdown(&a.docs[&doc].d), at.as_ref().map_or("/nowhere/file".to_owned(), |l| l.path.clone()));
@@ -98,7 +107,7 @@ pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
     ui.painter().rect_filled(full, 0.0, if md { t.editor } else { Color32::WHITE });
     let l = a.previews.live.get_mut(&tab).unwrap();
     if l.loaded.as_ref() != Some(&(version, style.clone())) {
-        if md { l.engine.load_markdown(&text(), &p, &style) } else { l.engine.load_html(text(), &p) }
+        if md { l.engine.load_markdown(text(), &p, &style) } else { l.engine.load_html(text(), &p) }
         l.loaded = Some((version, style));
         l.error = None;
     }
