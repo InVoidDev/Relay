@@ -199,11 +199,12 @@ fn start(a: &mut App, tab: u64) {
         if n == 0 { s.message = "Add a folder to the workspace to search in it".into(); }
         if !skipped.is_empty() { s.message = format!("Not searched because offline: {}", skipped.join(", ")); }
     }
+    let budget = search::Budget::new(MAX_HITS);
     for r in up {
         let post = a.poster();
         let (m, q, ex, stop2) = (a.engine.machine(&r.machine), q.clone(), ex.clone(), stop.clone());
         let title = a.engine.title(&r.machine);
-        let f = search::grep(m, r.path, q, ex, stop2, move |h| post(Box::new(move |a| if let Some(s) = tab_of(a, tab).filter(|s| s.run == run) {
+        let f = search::grep(m, r.path, q, ex, stop2, budget.clone(), move |h| post(Box::new(move |a| if let Some(s) = tab_of(a, tab).filter(|s| s.run == run) {
             for h in h { if s.hits.last().is_none_or(|l| l.location != h.location) { s.files += 1; } s.hits.push(h); }
             if s.hits.len() > MAX_HITS && !s.stop.swap(true, Ordering::Relaxed) { s.message = format!("Stopped after {MAX_HITS} results"); }
         })));

@@ -160,7 +160,7 @@ fn nothing_grows_without_end() {
         assert!(m.exec(&Job::script("true").limit(1 << 20)).await.unwrap_err().to_string().contains("more than 1 MB"));
         assert!(monitor::sample(&*m, None).await.is_err());
         // A search result without line ends.
-        let r = search::grep(m.clone(), "/p".into(), search::Query { text: "x".into(), ..Default::default() }, vec![], Default::default(), |_| {}).await;
+        let r = search::grep(m.clone(), "/p".into(), search::Query { text: "x".into(), ..Default::default() }, vec![], Default::default(), search::Budget::new(100_000), |_| {}).await;
         assert!(r.is_err() || f.received.load(Ordering::Relaxed) < 1 << 30);
     });
 }

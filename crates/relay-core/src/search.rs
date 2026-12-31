@@ -4,7 +4,7 @@ use crate::machine::*;
 use crate::path::{join, sh_quote};
 use regex::{Regex, RegexBuilder};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -44,6 +44,7 @@ pub struct Hit {
 
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_LINE: usize = 400;
+const MAX_PER_FILE: usize = 50_000;
 
 /// Files below `root`, for Quick Open. Respects ignore files where possible.
 pub async fn list_files(m: &dyn Machine, root: &str, exclude: &[String], limit: usize) -> FsResult<Vec<String>> {
@@ -80,9 +81,22 @@ fn walk(root: &str, exclude: Vec<String>) -> impl Iterator<Item = ignore::DirEnt
         .build().flatten()
 }
 
-/// Searches one root, reporting hits in batches.
+/// How many results a search may still report, over all of its machines.
+#[derive(Clone)]
+pub struct Budget(Arc<AtomicUsize>);
+impl Budget {
+    pub fn new(n: usize) -> Self { Self(Arc::new(AtomicUsize::new(n))) }
+    pub fn spent(&self) -> bool { self.0.load(Ordering::Relaxed) == 0 }
+    /// Cuts `v` to what is left, and counts it.
+    fn take<T>(&self, v: &mut Vec<T>) {
+        let had = self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(v.len()))).unwrap_or(0);
+        v.truncate(had);
+    }
+}
+
+/// Searches one root, reporting hits in batches until `budget` is spent.
 pub async fn grep(
-    m: Arc<dyn Machine>, root: String, q: Query, exclude: Vec<String>, stop: Arc<AtomicBool>,
+    m: Arc<dyn Machine>, root: String, q: Query, exclude: Vec<String>, stop: Arc<AtomicBool>, budget: Budget,
     mut found: impl FnMut(Vec<Hit>) + Send + 'static,
 ) -> Result<(), String> {
     let re = q.compile()?;
@@ -90,12 +104,13 @@ pub async fn grep(
     if id.is_local() {
         return tokio::task::spawn_blocking(move || {
             for e in walk(&root, exclude) {
-                if stop.load(Ordering::Relaxed) { break; }
+                if stop.load(Ordering::Relaxed) || budget.spent() { break; }
                 if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().map_or(true, |m| m.len() > MAX_FILE) { continue; }
                 let Ok(b) = std::fs::read(e.path()) else { continue };
                 if b[..b.len().min(4096)].contains(&0) { continue; }
                 let l = Location::local(crate::path::from_native(e.path()));
-                let hits = scan(&re, &l, &String::from_utf8_lossy(&b));
+                let mut hits = scan(&re, &l, &String::from_utf8_lossy(&b));
+                budget.take(&mut hits);
                 if !hits.is_empty() { found(hits); }
             }
         }).await.map_err(|e| e.to_string());
@@ -107,37 +122,62 @@ pub async fn grep(
     let flags = if q.case { "" } else { "i" };
     let ex: String = exclude.iter().map(|e| format!(" --exclude-dir={}", sh_quote(e))).collect();
     let p = sh_quote(&pat);
-    // BusyBox grep lacks -I and --exclude-dir.
+    // A zero ends the name of the file, so that no name can pass for a line.
+    // BusyBox knows neither that nor -I and --exclude-dir. There, files whose
+    // names would be ambiguous are left out.
     let script = format!(
-        "if grep -I --exclude-dir=x x /dev/null >/dev/null 2>&1; [ $? -le 1 ]; then \
-         grep -rnIF{flags}{ex} -e {p} . 2>/dev/null; else grep -rnF{flags} -e {p} . 2>/dev/null; fi | cut -c1-2000 | head -n 200000"
+        "nl='\n'; if grep -I --null --exclude-dir=x x /dev/null >/dev/null 2>&1; [ $? -le 1 ]; then \
+         grep -rnIF{flags} --null{ex} -e {p} . 2>/dev/null; else \
+         find . {} -type f ! -path '*:*' ! -path \"*$nl*\" -exec grep -nHF{flags} -e {p} {{}} + 2>/dev/null; fi | cut -c1-2000 | head -n 200000", prune(&exclude)
     );
     let root2 = root.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     let (cancel, cancelled) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move { m.spawn(&Job::script(script).dir(root2), tx, cancelled).await });
-    let (mut rest, mut count) = (Vec::new(), 0);
+    let mut lines = Records::default();
     while let Some(ev) = rx.recv().await {
         // The script limits both, but only an honest server keeps to that.
-        if stop.load(Ordering::Relaxed) || count > 400_000 || rest.len() > 1 << 20 { let _ = cancel.send(true); break; }
+        if stop.load(Ordering::Relaxed) || budget.spent() || lines.seen > 400_000 || lines.rest.len() > 1 << 20 { let _ = cancel.send(true); break; }
         let ProcEvent::Output(b) = ev else { continue };
-        rest.extend(b);
-        let Some(n) = rest.iter().rposition(|b| *b == b'\n') else { continue };
-        let tail = rest.split_off(n + 1);
-        let block = std::mem::replace(&mut rest, tail);
-        let hits: Vec<Hit> = String::from_utf8_lossy(&block).lines().filter_map(|l| {
-            let mut f = l.splitn(3, ':');
-            let (path, line, text) = (f.next()?, f.next()?.parse::<usize>().ok()?, f.next()?);
-            re.is_match(text).then(|| Hit {
-                location: Location::new(id.clone(), join(&root, path.strip_prefix("./").unwrap_or(path))),
-                line: line - 1, text: clip(text),
-            })
-        }).collect();
-        count += hits.len();
+        let mut hits: Vec<Hit> = lines.push(&b).into_iter().filter(|(_, _, text)| re.is_match(text))
+            .map(|(path, line, text)| Hit { location: Location::new(id.clone(), join(&root, &path)), line, text: clip(&text) }).collect();
+        budget.take(&mut hits);
         if !hits.is_empty() { found(hits); }
     }
     drop(rx);
-    task.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+    let r = task.await.map_err(|e| e.to_string())?;
+    // An end that was asked for is none too soon.
+    if stop.load(Ordering::Relaxed) || budget.spent() { return Ok(()); }
+    r.map_err(|e| e.to_string())
+}
+
+/// What `grep` writes, taken apart: `./name`, a zero or a colon, the number of
+/// the line, a colon, and the line. All of it may be made up by the server.
+#[derive(Default)]
+struct Records { rest: Vec<u8>, seen: usize, /** The last line was the first part of a name. */ torn: bool, zero: bool }
+
+impl Records {
+    /// Paths relative to the searched folder, zero-based line numbers, and text.
+    fn push(&mut self, b: &[u8]) -> Vec<(String, usize, String)> {
+        self.rest.extend_from_slice(b);
+        let Some(n) = self.rest.iter().rposition(|b| *b == b'\n') else { return vec![] };
+        let tail = self.rest.split_off(n + 1);
+        let block = std::mem::replace(&mut self.rest, tail);
+        block.split(|b| *b == b'\n').filter(|l| !l.is_empty()).filter_map(|l| {
+            self.seen += 1;
+            let zero = l.iter().position(|b| *b == 0);
+            self.zero |= zero.is_some();
+            if self.zero && zero.is_none() { self.torn = true; return None; }
+            if std::mem::take(&mut self.torn) { return None; }
+            let at = zero.or_else(|| l.iter().position(|b| *b == b':'))?;
+            let path = std::str::from_utf8(&l[..at]).ok()?.strip_prefix("./")?;
+            if !path.split('/').all(crate::path::is_component) { return None; }
+            let rest = &l[at + 1..];
+            let colon = rest.iter().position(|b| *b == b':')?;
+            let line = std::str::from_utf8(&rest[..colon]).ok()?.parse::<usize>().ok()?.checked_sub(1)?;
+            Some((path.to_owned(), line, String::from_utf8_lossy(&rest[colon + 1..]).into_owned()))
+        }).collect()
+    }
 }
 
 fn clip(s: &str) -> String {
@@ -145,7 +185,7 @@ fn clip(s: &str) -> String {
 }
 
 fn scan(re: &Regex, l: &Location, text: &str) -> Vec<Hit> {
-    text.lines().enumerate().filter(|(_, t)| re.is_match(t))
+    text.lines().enumerate().filter(|(_, t)| re.is_match(t)).take(MAX_PER_FILE)
         .map(|(line, t)| Hit { location: l.clone(), line, text: clip(t) }).collect()
 }
 
@@ -167,7 +207,7 @@ pub fn fuzzy<T: AsRef<str>>(query: &str, items: &[T], limit: usize, paths: bool)
     v.into_iter().take(limit).map(|x| x.2).collect()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -199,15 +239,86 @@ mod tests {
         std::fs::write(d.path().join("target/x"), "needle").unwrap();
         std::fs::write(d.path().join("a"), "x\nNeedle here\n").unwrap();
         std::fs::write(d.path().join("bin"), "needle\0").unwrap();
-        let root = d.path().to_str().unwrap().to_owned();
+        let root = crate::path::from_native(d.path());
         let ex = vec!["target".to_owned()];
         let m: Arc<dyn Machine> = Arc::new(crate::local::LocalMachine::default());
         assert_eq!(list_files(&*m, &root, &ex, 99).await.unwrap().len(), 2);
         let out = Arc::new(std::sync::Mutex::new(vec![]));
         let o = out.clone();
         let q = Query { text: "needle".into(), ..Default::default() };
-        grep(m, root, q, ex, Default::default(), move |h| o.lock().unwrap().extend(h)).await.unwrap();
+        grep(m, root, q, ex, Default::default(), Budget::new(99), move |h| o.lock().unwrap().extend(h)).await.unwrap();
         let out = out.lock().unwrap();
         assert_eq!((out.len(), out[0].line, out[0].text.as_str()), (1, 1, "Needle here"));
+    }
+
+    /// The script for servers, run here.
+    #[cfg(unix)]
+    struct Remote(crate::local::LocalMachine, MachineId, &'static str);
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Machine for Remote {
+        fn id(&self) -> &MachineId { &self.1 }
+        async fn spawn(&self, j: &Job, out: tokio::sync::mpsc::Sender<ProcEvent>, c: tokio::sync::watch::Receiver<bool>) -> FsResult<()> { self.0.spawn(&j.clone().before(self.2), out, c).await }
+        async fn stat(&self, _: &str) -> FsResult<Stat> { unimplemented!() }
+        async fn list(&self, _: &str) -> FsResult<Vec<Entry>> { unimplemented!() }
+        async fn read(&self, _: &str, _: u64) -> FsResult<Vec<u8>> { unimplemented!() }
+        async fn canonicalize(&self, _: &str) -> FsResult<String> { unimplemented!() }
+        async fn home(&self) -> FsResult<String> { unimplemented!() }
+        async fn create_new(&self, _: &str, _: &[u8], _: Option<u32>) -> FsResult<()> { unimplemented!() }
+        async fn write_in_place(&self, _: &str, _: &[u8]) -> FsResult<()> { unimplemented!() }
+        async fn rename(&self, _: &str, _: &str) -> FsResult<()> { unimplemented!() }
+        async fn replace(&self, _: &str, _: &str) -> FsResult<bool> { unimplemented!() }
+        async fn mkdir(&self, _: &str) -> FsResult<()> { unimplemented!() }
+        async fn remove_file(&self, _: &str) -> FsResult<()> { unimplemented!() }
+        async fn remove_dir(&self, _: &str) -> FsResult<()> { unimplemented!() }
+        async fn remove_tree(&self, _: &str) -> FsResult<()> { unimplemented!() }
+        async fn open_read(&self, _: &str) -> FsResult<Reader> { unimplemented!() }
+        async fn open_write_new(&self, _: &str, _: Option<u32>) -> FsResult<Writer> { unimplemented!() }
+        async fn exec(&self, _: &Job) -> FsResult<ExecOutput> { unimplemented!() }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unusual_names_are_found_or_left_out_but_never_mistaken() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["plain", "with:7:colon", "a b", "new\nline", "x\n./plain", "é", "sub"] { let _ = std::fs::write(d.path().join(n), if n == "sub" { "" } else { "one\nneedle\n" }); }
+        std::fs::create_dir_all(d.path().join("skip")).unwrap();
+        std::fs::write(d.path().join("skip/f"), "needle").unwrap();
+        let root = d.path().to_str().unwrap().to_owned();
+        let go = |before: &'static str| { let root = root.clone(); async move {
+            let out = Arc::new(std::sync::Mutex::new(vec![]));
+            let o = out.clone();
+            grep(Arc::new(Remote(Default::default(), MachineId("r".into()), before)), root.clone(), Query { text: "needle".into(), ..Default::default() }, vec!["skip".into()], Default::default(), Budget::new(99), move |h| o.lock().unwrap().extend(h)).await.unwrap();
+            let mut v: Vec<(String, usize)> = out.lock().unwrap().iter().map(|h| (crate::path::relative(&h.location.path, &root).to_owned(), h.line)).collect();
+            v.sort();
+            v
+        } };
+        let want = |n: &[&str]| n.iter().map(|n| (n.to_string(), 1)).collect::<Vec<_>>();
+        assert_eq!(go("").await, want(&["a b", "plain", "with:7:colon", "é"]));
+        // As with BusyBox, whose `grep` refuses such options.
+        assert_eq!(go("grep() { case \"$*\" in *--null*) return 2;; esac; command grep \"$@\"; }; ").await, want(&["a b", "plain", "é"]));
+    }
+
+    #[test]
+    fn records_of_a_hostile_server() {
+        let mut r = Records::default();
+        assert_eq!(r.push(b"./a\x000:zero\n./a\x001:first\n./a\x0099999999999999999999999:x\n./../up\x001:x\n/etc/passwd\x001:x\n./b//c\x001:x\n./\x001:x\nno\n"), [("a".into(), 0, "first".into())]);
+        // The rest of a name with a line break is no name.
+        assert_eq!(r.push(b"./etc/x\x003:x\n./ok\x002:y\n./cut"), [("ok".into(), 1, "y".into())]);
+        assert_eq!(r.push(b"\x001:z\n"), [("cut".into(), 0, "z".into())]);
+        let mut r = Records::default();
+        assert_eq!(r.push(b"./a:0:x\n./a:2:b:c\n:::\n::\n./a\n"), [("a".into(), 1, "b:c".into())]);
+    }
+
+    #[tokio::test]
+    async fn results_are_limited_at_their_source() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..5 { std::fs::write(d.path().join(format!("f{i}")), "x\n".repeat(1000)).unwrap(); }
+        let (m, budget, n): (Arc<dyn Machine>, _, _) = (Arc::new(crate::local::LocalMachine::default()), Budget::new(2500), Arc::new(AtomicUsize::new(0)));
+        // Several searches share it.
+        let one = || { let n = n.clone(); grep(m.clone(), crate::path::from_native(d.path()), Query { text: "x".into(), ..Default::default() }, vec![], Default::default(), budget.clone(), move |h| { n.fetch_add(h.len(), Ordering::Relaxed); }) };
+        let (a, b) = tokio::join!(one(), one());
+        a.unwrap(); b.unwrap();
+        assert_eq!((n.load(Ordering::Relaxed), budget.spent()), (2500, true));
     }
 }

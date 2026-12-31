@@ -52,7 +52,7 @@ fn files_commands_and_terminals() {
         let hits = Arc::new(Mutex::new(vec![]));
         let h = hits.clone();
         let q = search::Query { text: "TW".into(), ..Default::default() };
-        search::grep(m.clone(), d.clone(), q, vec![], Default::default(), move |v| h.lock().unwrap().extend(v)).await.unwrap();
+        search::grep(m.clone(), d.clone(), q, vec![], Default::default(), search::Budget::new(100_000), move |v| h.lock().unwrap().extend(v)).await.unwrap();
         assert_eq!(hits.lock().unwrap()[0].location, Location::new(id.clone(), p("dir/é 'q'.sh")));
 
         // Cancelling ends the whole process tree, not only the shell.
