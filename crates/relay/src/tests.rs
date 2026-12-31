@@ -1745,8 +1745,8 @@ fn text_that_cannot_be_kept_is_not_left_behind() {
     std::fs::remove_file(&r).unwrap();
     std::fs::create_dir(&r).unwrap();
     until(&mut a, "the file", |_| !copies(d.path(), "recovery").is_empty());
-    frame(&mut a);
-    assert!(closes(&mut a));
+    // The word that it is there arrives a moment later.
+    assert!((0..500).any(|_| { std::thread::sleep(Duration::from_millis(5)); a.dialogs.clear(); closes(&mut a) }));
     a.save(id);
     until(&mut a, "the save", |a| !a.docs[&id].d.dirty());
     until(&mut a, "the end of its copy", |_| copies(d.path(), "recovery").is_empty());

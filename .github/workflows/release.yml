@@ -48,6 +48,7 @@ jobs:
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { cache-on-failure: true }
       - name: Known problems of dependencies
         run: |
           # An optional part of `keyring` that nothing here uses, see .cargo/audit.toml.
@@ -75,8 +76,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: package
+        with: { key: package, cache-on-failure: true }
       - run: cargo build --locked --release -p relay
       - name: Pack
         run: |
@@ -131,6 +131,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { cache-on-failure: true }
       - run: cargo test --locked --workspace --no-fail-fast
       - name: Build
         # Without the runtime library of Visual C++, which not everybody has.
@@ -180,6 +181,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { cache-on-failure: true }
       - run: cargo test --locked --workspace --no-fail-fast
       - run: cargo build --locked --release -p relay --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: Pack
