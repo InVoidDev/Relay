@@ -18,6 +18,7 @@ linux)
     install -Dm644 "$assets/relay-icon.svg" "$tree/share/icons/hicolor/scalable/apps/relay.svg"
     install -Dm644 "$assets/relay-256.png" "$tree/share/icons/hicolor/256x256/apps/relay.png"
     install -Dm644 "$notices" "$tree/share/doc/relay/THIRD-PARTY.txt"
+    install -Dm644 "$here/../LICENSE" "$tree/share/doc/relay/LICENSE"
     pack() { tar --owner=0 --group=0 --numeric-owner --sort=name -C "$1" -czf "$2" "${@:3}"; }
     mkdir "$work/tar" && cp -r "$tree" "$work/tar/relay-$version"
     pack "$work/tar" "$out/relay-$version-linux-x86_64.tar.gz" "relay-$version"
@@ -53,6 +54,7 @@ windows)
     mkdir "$folder"
     cp "$program" "$folder/relay.exe"
     cp "$notices" "$folder/THIRD-PARTY.txt"
+    cp "$here/../LICENSE" "$folder/LICENSE.txt"
     rm -f "$out/relay-$version-windows-x86_64.zip"
     (cd "$work" && 7z a -tzip -mx=9 -bso0 "$(cygpath -w "$out")\\relay-$version-windows-x86_64.zip" "relay-$version")
     ;;
@@ -60,7 +62,7 @@ macos)
     app=$work/image/Relay.app
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     install -m755 "$program" "$app/Contents/MacOS/relay"
-    cp "$assets/relay.icns" "$notices" "$app/Contents/Resources/"
+    cp "$assets/relay.icns" "$notices" "$here/../LICENSE" "$app/Contents/Resources/"
     # The numbers may not say that it is an alpha.
     sed -e "s/@NUMBER@/${version%%-*}/" -e "s/@MACOS@/${MACOSX_DEPLOYMENT_TARGET:?}/" "$here/macos/Info.plist" > "$app/Contents/Info.plist"
     plutil -lint "$app/Contents/Info.plist"

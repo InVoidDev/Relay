@@ -89,3 +89,8 @@ On Windows:
 ```powershell
 .\target\release\relay.exe
 ```
+
+## License
+
+Relay is released under the [MIT License](LICENSE). You are free to use, change
+and share it, as long as you keep the copyright notice.
