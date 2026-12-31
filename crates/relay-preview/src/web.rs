@@ -31,6 +31,11 @@ const LATEST: Duration = Duration::from_millis(1500);
 const HANG: Duration = Duration::from_secs(8);
 /// How long a browser may take to say its first word.
 const START: Duration = Duration::from_secs(20);
+/// A page nobody has seen for so long gives its memory back. It starts again
+/// once it is looked at.
+const REST: Duration = Duration::from_secs(600);
+/// How long after a change of its size a page is expected to look as it should.
+const SETTLE: Duration = Duration::from_millis(150);
 /// What a page may store, in bytes.
 const QUOTA: u64 = 50 << 20;
 
@@ -91,7 +96,7 @@ pub enum Event {
 }
 
 enum Msg {
-    Load { html: String, root: String, path: String }, Restart, Home, Size(Size), Visible(bool), Input(Input), Copy { cut: bool },
+    Load { html: String, root: String, path: String }, Restart, Home, Size(Size), Visible(bool), Input(Input), Copy { cut: bool }, Rest,
     Answer(Option<String>), Choose(Option<usize>), End(Option<mpsc::Sender<()>>),
     /// From the browser with this serial number.
     Browser(u64, Value), Gone(u64),
@@ -107,8 +112,8 @@ impl Page {
         let (tx, rx) = mpsc::channel();
         let state = State {
             tx: tx.clone(), fetch, emit: Box::new(emit), programs: find(&browser), chrome: None, serial: 0, html: String::new(), root: String::new(), path: String::new(),
-            size: None, visible: true, session: None, frame: String::new(), context: None, due: None, since: None, place: None, blocked: BTreeSet::new(),
-            asking: false, asked: 0, gesture: false, setup: HashSet::new(), ping: None, again: None, typed: None, copy: None, last_ping: Instant::now(), clicks: (0, None, 0.0, 0.0), held: 0, started: Instant::now(), spoke: false, wanted: false, copies: HashSet::new(), loading: None, refused: 0, lost: 0, frames: HashSet::new(), picking: None,
+            size: None, visible: true, hidden: None, resting: false, session: None, frame: String::new(), context: None, due: None, since: None, place: None, blocked: BTreeSet::new(),
+            asking: false, asked: 0, gesture: false, setup: HashSet::new(), ping: None, again: None, typed: None, copy: None, last_ping: Instant::now(), clicks: (0, None, 0.0, 0.0), held: 0, started: Instant::now(), spoke: false, wanted: false, copies: HashSet::new(), loading: None, refused: 0, lost: 0, frames: HashSet::new(), picking: None, settle: None,
         };
         std::thread::Builder::new().name("web preview".into()).spawn(move || state.run(rx)).expect("cannot start a thread");
         Self { tx }
@@ -123,6 +128,8 @@ impl Page {
     pub fn resize(&self, s: Size) { self.send(Msg::Size(s)); }
     /// Hidden pages stand still.
     pub fn show(&self, on: bool) { self.send(Msg::Visible(on)); }
+    /// Ends the browser of a hidden page, until the page is shown again.
+    pub fn rest(&self) { self.send(Msg::Rest); }
     pub fn input(&self, i: Input) { self.send(Msg::Input(i)); }
     pub fn copy(&self, cut: bool) { self.send(Msg::Copy { cut }); }
     /// Closes the list of `Event::Choose`, with or without a choice.
@@ -158,15 +165,20 @@ pub fn find(chosen: &str) -> Vec<PathBuf> {
     v
 }
 
-struct Chrome { child: Child, input: Option<Box<dyn Write + Send>>, profile: Option<tempfile::TempDir>, next: u64, scale: f32, stuck: bool }
+/// `_lock` tells other instances that the profile is in use.
+struct Chrome { child: Child, input: Option<Box<dyn Write + Send>>, _lock: std::fs::File, profile: Option<tempfile::TempDir>, next: u64, scale: f32, stuck: bool }
 
 impl Chrome {
     fn start(program: &Path, scale: f32, serial: u64, tx: &mpsc::Sender<Msg>) -> std::io::Result<Self> {
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| sweep(&std::env::temp_dir()));
         let mut b = tempfile::Builder::new();
         #[cfg(unix)]
         b.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let profile = b.prefix("relay-web-").tempdir()?;
         let dir = profile.path();
+        let lock = std::fs::File::create(dir.join(LOCK))?;
+        lock.lock()?;
         let mut args: Vec<String> = [
             "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-component-extensions-with-background-pages",
             "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-default-apps", "--disable-domain-reliability", "--disable-breakpad",
@@ -203,7 +215,7 @@ impl Chrome {
             }
             let _ = tx.send(Msg::Gone(serial));
         })?;
-        Ok(Self { child, input: Some(input), profile: Some(profile), next: 0, stuck: false, scale })
+        Ok(Self { child, input: Some(input), _lock: lock, profile: Some(profile), next: 0, stuck: false, scale })
     }
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> u64 {
         self.next += 1;
@@ -214,6 +226,20 @@ impl Chrome {
         // A closed pipe is noticed by its reader.
         if let Some(i) = &mut self.input { let _ = i.write_all(&b).and_then(|_| i.flush()); }
         self.next
+    }
+}
+
+const LOCK: &str = "relay.lock";
+
+/// Removes profiles that a crash of Relay or the computer has left behind.
+fn sweep(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !e.file_name().to_string_lossy().starts_with("relay-web-") || !e.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        // Those in use are locked; others' cannot be opened.
+        let Ok(f) = std::fs::File::options().write(true).open(e.path().join(LOCK)) else { continue };
+        if f.try_lock().is_err() { continue; }
+        drop(f);
+        let _ = std::fs::remove_dir_all(e.path());
     }
 }
 
@@ -232,6 +258,8 @@ impl Drop for Chrome {
         // Its helpers may still write for an instant.
         if let Some(p) = self.profile.take() {
             let p = p.keep();
+            // An open file could not be removed on every system.
+            let _ = self._lock.unlock();
             for _ in 0..20 { if std::fs::remove_dir_all(&p).is_ok() || !p.exists() { return; } std::thread::sleep(Duration::from_millis(50)); }
             log::warn!("cannot remove {}", p.display());
         }
@@ -342,6 +370,8 @@ struct State {
     programs: Vec<PathBuf>, chrome: Option<Chrome>, serial: u64,
     html: String, root: String, path: String,
     size: Option<Size>, visible: bool,
+    /// Since when nobody sees it, and whether it has no browser because of that.
+    hidden: Option<Instant>, resting: bool,
     /// The page itself: its session, its main frame and the helper's context.
     session: Option<String>, frame: String, context: Option<i64>,
     /// What the page was told first and has not confirmed. Nothing is loaded before
@@ -371,13 +401,16 @@ struct State {
     frames: HashSet<String>,
     /// Session and context of an open list.
     picking: Option<(String, i64)>,
+    /// When to ask for a picture once more, and how often at most: the browser drops
+    /// the one it is making when the size changes.
+    settle: Option<(Instant, u8)>,
 }
 
 impl State {
     fn run(mut self, rx: mpsc::Receiver<Msg>) {
         loop {
             let now = Instant::now();
-            let wait = if self.chrome.is_none() { Duration::from_secs(3600) } else { self.due.map_or(Duration::from_secs(1), |d| d.saturating_duration_since(now)).min(Duration::from_secs(1)) };
+            let wait = if self.chrome.is_none() { Duration::from_secs(3600) } else { [self.due, self.settle.map(|s| s.0)].into_iter().flatten().map(|d| d.saturating_duration_since(now)).min().unwrap_or(Duration::MAX).min(Duration::from_secs(1)) };
             match rx.recv_timeout(wait) {
                 Ok(Msg::End(done)) => { self.stop(); if let Some(d) = done { let _ = d.send(()); } return; }
                 Ok(m) => self.on(m),
@@ -393,6 +426,7 @@ impl State {
             Msg::Load { html, root, path } => {
                 let same = root == self.root && path == self.path;
                 (self.html, self.root, self.path, self.wanted, self.lost) = (html, root, path, true, 0);
+                if self.resting { return; }
                 if self.chrome.is_none() { return self.start(); }
                 if !self.setup.is_empty() { return; }
                 if same && self.session.is_some() { let n = Instant::now(); let s = *self.since.get_or_insert(n); self.due = Some((n + PAUSE).min(s + LATEST)); } else { self.navigate(); }
@@ -404,15 +438,18 @@ impl State {
                 self.size = Some(s);
                 match &self.chrome {
                     None if self.wanted && self.serial == 0 => self.start(),
+                    None if self.resting => {}
                     Some(c) if c.scale != s.scale => { self.stop(); self.start(); }
                     _ => self.metrics(),
                 }
             }
             Msg::Visible(on) => if on != self.visible {
-                self.visible = on;
+                (self.visible, self.hidden) = (on, (!on).then(Instant::now));
+                if on && std::mem::take(&mut self.resting) && self.wanted { return self.start(); }
                 if !on && self.asking { self.asking = false; self.page("Page.handleJavaScriptDialog", json!({ "accept": false })); }
                 self.watch();
             }
+            Msg::Rest => if !self.visible && self.chrome.is_some() { self.stop(); self.resting = true; },
             Msg::Input(i) => self.input(i),
             // Keys pressed before must have had their effect.
             Msg::Copy { cut } if self.typed.is_some() => self.copy = Some(cut),
@@ -438,11 +475,17 @@ impl State {
     fn tick(&mut self) {
         let now = Instant::now();
         if self.chrome.is_none() { return; }
+        if self.hidden.is_some_and(|h| now - h > REST) { return self.on(Msg::Rest); }
         if !self.spoke && now - self.started > START { self.stop(); return self.next_program(); }
         if self.due.is_some_and(|d| d <= now) {
             // A page that is stuck would not make room for the next one either.
             if self.ping.is_some_and(|p| now - p.1 > Duration::from_secs(1)) { self.give_up(); return self.start(); }
             self.reload();
+        }
+        if let Some((at, n)) = self.settle && at <= now {
+            self.settle = (n > 1).then(|| (now + SETTLE * 2, n - 1));
+            // Only a new start makes a picture of what is there already.
+            if self.visible { self.page("Page.stopScreencast", json!({})); self.page("Page.startScreencast", json!({ "format": "png" })); }
         }
         if self.session.is_none() || self.asking { return; }
         match self.ping {
@@ -502,6 +545,7 @@ impl State {
         let Some(s) = self.size else { return };
         let css = |v: u32| ((v as f32 / s.scale).round() as u32).max(1);
         self.page("Emulation.setDeviceMetricsOverride", json!({ "width": css(s.width), "height": css(s.height), "deviceScaleFactor": s.scale, "mobile": false }));
+        self.settle = Some((Instant::now() + SETTLE, 8));
     }
     /// Pictures are only made, and time only passes, while the page is visible.
     fn watch(&mut self) {
@@ -576,7 +620,12 @@ impl State {
             "Page.screencastFrame" if main => {
                 let n = p["sessionId"].clone();
                 let picture = p["data"].as_str().and_then(|d| B64.decode(d).ok()).and_then(|b| image::load_from_memory_with_format(&b, image::ImageFormat::Png).ok());
-                if let Some(i) = picture { let i = i.into_rgba8(); (self.emit)(Event::Frame { width: i.width(), height: i.height(), rgba: i.into_raw() }); }
+                if let Some(i) = picture {
+                    let i = i.into_rgba8();
+                    // One of the right size: a last one in case something is still changing.
+                    if let (Some(s), Some((at, _))) = (self.size, self.settle) && i.width().abs_diff(s.width) <= 2 && i.height().abs_diff(s.height) <= 2 { self.settle = Some((at, 1)); }
+                    (self.emit)(Event::Frame { width: i.width(), height: i.height(), rgba: i.into_raw() });
+                }
                 // Only now may the next one come, so a slow display is never flooded.
                 self.page("Page.screencastFrameAck", json!({ "sessionId": n }));
             }
@@ -594,6 +643,7 @@ impl State {
                 let place = at.filter(|p| *p != relative(&self.path, &self.root));
                 if place != self.place { self.place = place.clone(); (self.emit)(Event::Place(place)); }
             }
+            "Page.loadEventFired" if main => self.settle = Some((Instant::now() + SETTLE, self.settle.map_or(1, |s| s.1))),
             "Page.windowOpen" => { let u = text(&p["url"]); self.leave(&u, true); }
             "Page.frameRequestedNavigation" if main => { let u = text(&p["url"]); if u.starts_with("mailto:") { self.leave(&u, true); } }
             "Page.javascriptDialogOpening" => {
@@ -717,5 +767,26 @@ fn mime(path: &str) -> &'static str {
         Some("woff") => "font/woff", Some("woff2") => "font/woff2", Some("ttf") => "font/ttf", Some("otf") => "font/otf",
         Some("mp3") => "audio/mpeg", Some("wav") => "audio/wav", Some("ogg") => "audio/ogg", Some("mp4") => "video/mp4", Some("webm") => "video/webm", Some("pdf") => "application/pdf",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_abandoned_profiles_are_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let make = |n: &str, lock: bool| { let p = d.path().join(n); std::fs::create_dir_all(p.join("Default")).unwrap(); lock.then(|| std::fs::File::create(p.join(LOCK)).unwrap()) };
+        let used = make("relay-web-used", true).unwrap();
+        used.lock().unwrap();
+        make("relay-web-left", true);
+        // Just made, or not made by Relay.
+        make("relay-web-new", false);
+        make("other", true);
+        sweep(d.path());
+        let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["other", "relay-web-new", "relay-web-used"]);
     }
 }

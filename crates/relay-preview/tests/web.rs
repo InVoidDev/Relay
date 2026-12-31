@@ -161,6 +161,52 @@ const sandboxed = new Promise(r => addEventListener('message', e => r(e.data)));
 }
 
 #[test]
+fn hidden_pages_can_give_their_memory_back() {
+    let Some(mut w) = open(&[("/srv/site/pages/a.css", "body{margin:0;background:#00f}button{width:100px;height:50px;border:0;background:#f00}")], "<link rel=stylesheet href=a.css><button onclick=\"this.style.background='#0f0'\"></button>", 1.0) else { return };
+    w.colour(50.0, 25.0, RED);
+    // Not while someone looks at it.
+    w.page.rest();
+    w.click(50.0, 25.0);
+    w.colour(50.0, 25.0, GREEN);
+    w.page.show(false);
+    w.page.rest();
+    std::thread::sleep(Duration::from_millis(1500));
+    // What is edited meanwhile starts nothing, but is there afterwards.
+    w.page.load("<link rel=stylesheet href=a.css><button></button><p>".into(), "/srv/site", "/srv/site/pages/index.html");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(w.asked.lock().unwrap().iter().filter(|a| a.ends_with("a.css")).count(), 1);
+    w.frame = None;
+    w.page.show(true);
+    w.colour(50.0, 25.0, RED);
+    assert_eq!(w.asked.lock().unwrap().iter().filter(|a| a.ends_with("a.css")).count(), 2);
+}
+
+/// The display may change its size at any moment, as when a notice appears above
+/// a page that has just asked for a file.
+#[test]
+fn the_last_picture_is_never_missing() {
+    if find("").is_empty() { return; }
+    let lost: Vec<u64> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..4).map(|n| s.spawn(move || (0..5).filter_map(|i| {
+            let wait = (n * 5 + i) * 6;
+            let mut w = open(&[], "<!DOCTYPE html><link rel=stylesheet href=missing.css><body style='margin:0'><div style='background:#f00;height:200px'></div>", 1.0)?;
+            let end = Instant::now() + Duration::from_secs(20);
+            while w.asked.lock().unwrap().is_empty() && Instant::now() < end { std::thread::sleep(Duration::from_millis(1)); }
+            std::thread::sleep(Duration::from_millis(wait));
+            w.page.resize(Size { width: 400, height: 276, scale: 1.0 });
+            // Nothing else happens on the page, so what is shown now stays.
+            let end = Instant::now() + Duration::from_secs(4);
+            while let Ok(e) = w.rx.recv_timeout(end.saturating_duration_since(Instant::now())) { if let Event::Frame { width, height, rgba } = e { w.frame = Some((width, height, rgba)); if w.frame.as_ref().is_some_and(|f| f.1 == 276 && f.2[..3] == RED) { break; } } }
+            let ok = w.frame.as_ref().is_some_and(|f| f.1 == 276 && f.2[..3] == RED);
+            if !ok { eprintln!("after {wait} ms: {:?}", w.frame.as_ref().map(|f| (f.0, f.1, f.2[..3].to_vec()))); }
+            (!ok).then_some(wait)
+        }).collect::<Vec<_>>())).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(lost, [0; 0]);
+}
+
+#[test]
 fn links_need_the_user() {
     let Some(mut w) = open(&[("/srv/site/pages/two.html", "<body style='margin:0;background:#0f0'>")],
         "<body style='margin:0;background:#00f'><a href='https://example.com/x' style='display:block;height:50px'>x</a><a href='two.html' style='display:block;height:50px'>x</a><a href='https://example.com/new' target=_blank style='display:block;height:50px'>x</a>", 1.0) else { return };
