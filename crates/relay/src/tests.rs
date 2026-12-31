@@ -38,10 +38,11 @@ fn press(a: &mut App, key: egui::Key) {
     input(a, vec![e(true), e(false)]);
 }
 #[track_caller]
-fn until(a: &mut App, what: &str, f: impl Fn(&App) -> bool) {
+fn until(a: &mut App, what: &str, f: impl Fn(&App) -> bool) { until_within(a, 15, what, f) }
+fn until_within(a: &mut App, seconds: u64, what: &str, f: impl Fn(&App) -> bool) {
     let t = Instant::now();
     while !f(a) {
-        assert!(t.elapsed() < Duration::from_secs(15), "waiting for {what}; messages {:?}; the explorer shows {:#?}", a.toasts.iter().map(|t| &t.text).collect::<Vec<_>>(), sidebar::outline(a));
+        assert!(t.elapsed() < Duration::from_secs(seconds), "waiting for {what}; messages {:?}; the explorer shows {:#?}", a.toasts.iter().map(|t| &t.text).collect::<Vec<_>>(), sidebar::outline(a));
         frame(a);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1248,7 +1249,7 @@ fn html_previews_are_interactive() {
         until(&mut a, "the source", |a| a.doc().is_some_and(|d| d.d.location.as_ref() == Some(&l) && !d.d.buffer.is_empty()));
         commands::run(&mut a, Cmd::TogglePreview);
         let tab = a.tab().unwrap().id;
-        until(&mut a, "the page", |a| coloured(a, tab, [255; 3]));
+        until_within(&mut a, 60, "the page", |a| coloured(a, tab, [255; 3]));
         let at = page_rect(&a, tab).min;
         // A browser takes no input for a page it has only just painted.
         std::thread::sleep(Duration::from_millis(300));
@@ -1530,7 +1531,8 @@ fn a_page_may_read_the_workspace_once_that_is_allowed() {
     until(&mut a, "the source", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
     commands::run(&mut a, Cmd::TogglePreview);
     let tab = a.tab().unwrap().id;
-    until(&mut a, "the page", |a| coloured(a, tab, [255; 3]));
+    // The first start of a browser on a computer can take long.
+    until_within(&mut a, 60, "the page", |a| coloured(a, tab, [255; 3]));
     let t = Instant::now();
     while !says(&mut a, "outside of the page's folder: css/a.css") { assert!(t.elapsed() < Duration::from_secs(10)); std::thread::sleep(Duration::from_millis(20)); }
     push(&mut a, "Allow");
@@ -1550,7 +1552,8 @@ fn opened(a: &mut App, p: &Path) -> (u64, u64) {
     (a.doc_id().unwrap(), a.tab().unwrap().id)
 }
 fn read(p: &Path) -> String { std::fs::read_to_string(p).unwrap() }
-fn copies(d: &Path, of: &str) -> Vec<String> { walk(&d.join("relay")).into_iter().filter(|f| f.components().any(|c| c.as_os_str() == of)).map(|f| read(&f)).collect() }
+/// What is kept in a folder. Others may remove files from it meanwhile.
+fn copies(d: &Path, of: &str) -> Vec<String> { walk(&d.join("relay")).into_iter().filter(|f| f.components().any(|c| c.as_os_str() == of)).filter_map(|f| std::fs::read_to_string(f).ok()).collect() }
 
 #[test]
 fn what_follows_a_save_waits_for_later_edits() {

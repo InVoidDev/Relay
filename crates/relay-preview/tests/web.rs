@@ -97,12 +97,12 @@ fn scripts_run_and_answer_the_user() {
 #[test]
 fn typing_lists_and_scrolling() {
     let html = |n: u32| format!("<!DOCTYPE html><style>body{{margin:0;height:3000px}}*{{box-sizing:border-box}}input,select{{display:block;width:200px;height:50px;margin:0}}</style>\
-        <input id=i><select id=s><option>one<option disabled>two<option value=3>three</select><div style='position:absolute;top:1000px;width:100px;height:400px;background:#f00'></div>\
+        <input id=i style='background:#0f0'><select id=s><option>one<option disabled>two<option value=3>three</select><div style='position:absolute;top:1000px;width:100px;height:400px;background:#f00'></div>\
         <script>i.onkeydown = e => {{ if (e.key === 'Enter') alert(i.value + {n}); }}; s.onchange = () => alert('chose ' + s.value);</script>");
     let Some(mut w) = open(&[], &html(1), 1.0) else { return };
-    w.next("a picture", |e| matches!(e, Event::Frame { .. }).then_some(()));
-    w.colour(50.0, 200.0, WHITE);
-    std::thread::sleep(Duration::from_millis(300));
+    // White is what an empty page is, too.
+    w.colour(150.0, 25.0, GREEN);
+    settle();
     w.click(50.0, 25.0);
     for c in "hey".chars() { w.typed(c); }
     w.page.input(Input::Text(" déjà".into()));
