@@ -72,6 +72,32 @@ pub struct Terminal {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Parses output that arrives in arbitrary pieces. The parser drops text that
+/// follows a character split between two of them (vte 0.15), so the beginning
+/// of such a character waits here for its end.
+#[derive(Default)]
+struct Feed { parser: Processor, rest: Vec<u8> }
+
+impl Feed {
+    fn advance<L: EventListener>(&mut self, term: &Mutex<Term<L>>, data: &[u8]) {
+        let joined;
+        let data = if self.rest.is_empty() { data } else { self.rest.extend_from_slice(data); joined = std::mem::take(&mut self.rest); &joined };
+        let (now, later) = data.split_at(data.len() - unfinished(data));
+        self.rest = later.to_vec();
+        self.parser.advance(&mut *term.lock(), now);
+    }
+}
+
+/// The length of an incomplete UTF-8 character at the end of `b`.
+fn unfinished(b: &[u8]) -> usize {
+    for n in 1..=b.len().min(3) {
+        let c = b[b.len() - n];
+        let len = match c { 0x80..=0xbf => continue, 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 1 };
+        return if len > n { n } else { 0 };
+    }
+    0
+}
+
 impl Terminal {
     fn new(machine: MachineId, size: Size, scrollback: usize) -> (Self, UnboundedReceiver<Input>) {
         let (input, rx) = unbounded_channel();
@@ -113,11 +139,11 @@ impl Terminal {
         });
         let (term, exited) = (t.term.clone(), t.exited.clone());
         std::thread::spawn(move || {
-            let mut p: Processor = Processor::new();
+            let mut p = Feed::default();
             let mut buf = vec![0; 64 * 1024];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 { break; }
-                p.advance(&mut *term.lock(), &buf[..n]);
+                p.advance(&term, &buf[..n]);
                 wake();
             }
             let _ = child.wait();
@@ -146,12 +172,12 @@ impl Terminal {
         });
         tokio::spawn(async move {
             use russh::ChannelMsg::*;
-            let mut p: Processor = Processor::new();
+            let mut p = Feed::default();
             loop {
                 // The server always closes the channel when the shell ends.
                 let Some(m) = read.wait().await else { lost.store(true, Ordering::Release); break };
                 match m {
-                    Data { data } | ExtendedData { data, .. } => { p.advance(&mut *term.lock(), &data); wake(); }
+                    Data { data } | ExtendedData { data, .. } => { p.advance(&term, &data); wake(); }
                     Close => break,
                     _ => {}
                 }
@@ -200,6 +226,25 @@ fn pty_size(s: Size) -> PtySize {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn characters_survive_any_split() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::index::{Column, Line, Point};
+        let text = "déjà vu — éé \x1b[1m漢字\x1b[0m 🦀!".as_bytes();
+        let shown = |cuts: &[usize]| {
+            let t = Mutex::new(Term::new(Config::default(), &Size { cols: 80, rows: 2 }, VoidListener));
+            let (mut f, mut from) = (Feed::default(), 0);
+            for &c in cuts.iter().chain([&text.len()]) { f.advance(&t, &text[from..c]); from = c; }
+            let t = t.lock();
+            t.bounds_to_string(Point::new(Line(0), Column(0)), Point::new(Line(0), t.last_column()))
+        };
+        let whole = shown(&[]);
+        assert_eq!(whole.trim_end(), "déjà vu — éé 漢字 🦀!");
+        for a in 0..=text.len() { for b in a..=text.len() { assert_eq!(shown(&[a, b]), whole, "split at {a} and {b}"); } }
+        // Bytes that are no UTF-8 are passed on.
+        assert_eq!([unfinished(b"\xff\xfe"), unfinished(b"a\x80\x80\x80\x80"), unfinished(b"")], [0, 0, 0]);
+    }
+
     #[test]
     fn local_shell_runs_and_exits() {
         let mut t = Terminal::local(Some("/"), "sh", Size { cols: 80, rows: 10 }, 100, Arc::new(|| {})).unwrap();
