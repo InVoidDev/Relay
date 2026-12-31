@@ -33,6 +33,14 @@ impl Dirs {
     }
 }
 
+/// Shows knowledge of `key` to someone who chose `challenge`, without telling it.
+pub fn proof(key: &str, role: &str, challenge: &str) -> String {
+    use hmac::Mac;
+    let mut m = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key.as_bytes()).expect("any length will do");
+    m.update(format!("{role}\0{challenge}").as_bytes());
+    m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Creates a directory only the current user can enter.
 pub fn private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(p)?;
