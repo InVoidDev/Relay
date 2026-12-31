@@ -51,6 +51,8 @@ pub struct Doc {
     checked: Instant,
     /// Caret position for a restored tab that is still being fetched.
     restore_cursor: usize,
+    /// The content has not been fetched yet; otherwise an empty document is new.
+    waiting: bool,
     checking: bool,
     resave: bool,
     after_save: Option<Action>,
@@ -379,12 +381,11 @@ impl App {
     }
 
     fn open_any(&mut self, l: Location, line: Option<usize>, stat: relay_core::FsResult<relay_core::machine::Stat>) {
+        let dir = matches!(&stat, Ok(s) if s.kind == relay_core::machine::Kind::Dir);
+        if !dir && !l.machine.is_local() { self.join(&l.machine); }
         match stat {
-            Ok(s) if s.kind == relay_core::machine::Kind::Dir => self.add_root(l),
-            Ok(_) => {
-                if !l.machine.is_local() { self.join(&l.machine); }
-                self.open_at(l, line);
-            }
+            Ok(_) if dir => self.add_root(l),
+            Ok(_) => self.open_at(l, line),
             Err(FsError::NotFound) => { let id = self.add_doc(Document::for_new_file(l)); self.show_doc(id); }
             Err(e) => { let d = self.describe(&l); self.error(format!("{d}: {e}")); }
         }
@@ -457,7 +458,7 @@ impl App {
         let old = Instant::now() - Duration::from_secs(1);
         self.docs.insert(id, Doc {
             d, spans: vec![Arc::from([]); n], spans_gen: 0, git_base: None, hunks: vec![], changed_at: None, hunks_stale: false,
-            recover: false, has_recovery: false, checked: old, restore_cursor: 0, checking: false, resave: false, after_save: None, merge: None, postponed: None,
+            recover: false, has_recovery: false, checked: old, waiting: false, restore_cursor: 0, checking: false, resave: false, after_save: None, merge: None, postponed: None,
         });
         self.highlight(id, 0);
         self.refresh_doc_git(id);
@@ -833,7 +834,9 @@ impl App {
     fn placeholder(&mut self, l: Location) -> DocId {
         let mut d = Document::for_new_file(l);
         d.buffer.mark_saved(d.buffer.revision());
-        self.add_doc(d)
+        let id = self.add_doc(d);
+        self.docs.get_mut(&id).unwrap().waiting = true;
+        id
     }
     fn fill_placeholder(&mut self, id: DocId) {
         let cursor = self.docs[&id].restore_cursor;
@@ -863,7 +866,7 @@ impl App {
     }
     /// A restored tab whose content has not been fetched yet.
     pub fn is_placeholder(&self, id: DocId) -> bool {
-        self.docs.get(&id).is_some_and(|d| d.d.base.is_none() && d.d.location.as_ref().is_some_and(|l| !l.machine.is_local()) && d.d.buffer.is_empty() && !d.d.dirty())
+        self.docs.get(&id).is_some_and(|d| d.waiting && d.d.base.is_none() && d.d.location.as_ref().is_some_and(|l| !l.machine.is_local()) && d.d.buffer.is_empty() && !d.d.dirty())
     }
 
     pub fn switch_workspace(&mut self, w: Workspace) {

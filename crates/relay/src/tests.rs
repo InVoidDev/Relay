@@ -132,6 +132,23 @@ fn unreadable_folders_and_failed_connections_explain_themselves() {
 }
 
 #[test]
+fn a_new_file_on_a_server_is_editable_and_saved_there() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    a.open_arg(&format!("ssh://alpha{}/new.txt", home.display()));
+    until(&mut a, "the new document", |a| a.doc_id().is_some() && shows(a, "home"));
+    let doc = a.doc_id().unwrap();
+    assert!(!a.is_placeholder(doc), "it does not wait for content that will never come");
+    a.edit(|b| b.insert("hello\n", relay_core::buffer::Group::Single));
+    commands::run(&mut a, Cmd::Save);
+    until(&mut a, "the file", |a| !a.docs[&doc].d.dirty() && shows(a, "new.txt"));
+    assert_eq!(std::fs::read_to_string(home.join("new.txt")).unwrap(), "hello\n");
+    assert_eq!(a.ws.members.iter().map(|m| &m.machine).collect::<Vec<_>>(), [&id]);
+}
+
+#[test]
 fn panes_nest_close_and_come_back() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
@@ -244,6 +261,7 @@ fn remote_latex_previews_survive_a_lost_connection() {
     a.edit(|b| b.insert("% note\n", relay_core::buffer::Group::Single));
     a.join(&id);
     until(&mut a, "the preview after reconnecting", |a| a.engine.state(&id).online() && a.latex.result(tab).is_some_and(|r| r.0 == 2 && r.2.is_none()));
+    a.shutdown();
 }
 
 impl App {
