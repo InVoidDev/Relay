@@ -182,6 +182,9 @@ impl Terminal {
             }
         });
         let (term, exited) = (t.term.clone(), t.exited.clone());
+        // On Windows the output does not end with the program, only with the terminal.
+        #[cfg(windows)]
+        { let (exited, wake) = (exited.clone(), wake.clone()); std::thread::spawn(move || { let _ = child.wait(); std::thread::sleep(std::time::Duration::from_millis(200)); exited.store(true, Ordering::Release); wake(); }); }
         // One of its own, as the other is closed with the thread that writes.
         #[cfg(unix)]
         // SAFETY: `fd` stays open at least until the terminal is returned.
@@ -198,6 +201,7 @@ impl Terminal {
                     _ => break,
                 }
             }
+            #[cfg(unix)]
             let _ = child.wait();
             exited.store(true, Ordering::Release);
             wake();

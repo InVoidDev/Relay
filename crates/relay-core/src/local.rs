@@ -127,6 +127,26 @@ fn open_below(root: &str, path: &str) -> std::io::Result<std::fs::File> {
     Ok(at.into())
 }
 
+/// Whether a link leads to a computer in the network, by itself or by way of
+/// others. Windows would sign in there as soon as the link is followed.
+#[cfg(any(windows, test))]
+pub fn calls_out(p: &std::path::Path) -> bool {
+    let mut p = p.to_path_buf();
+    for _ in 0..32 {
+        let Ok(to) = std::fs::read_link(&p) else { return false };
+        if crate::path::is_network(&to.to_string_lossy()) { return true; }
+        p = p.parent().map(|d| d.join(&to)).unwrap_or(to);
+    }
+    true
+}
+
+/// The same for every folder between `root`, which the user has opened, and `path`.
+#[cfg(any(windows, test))]
+fn calls_out_below(root: &str, path: &str) -> bool {
+    let mut at = std::path::PathBuf::from(root);
+    crate::path::is_within(path, root) && crate::path::relative(path, root).split('/').filter(|p| !p.is_empty()).any(|p| { at.push(p); calls_out(&at) })
+}
+
 /// Opens `path` and refuses if the file turns out to be outside of `root`.
 #[cfg(windows)]
 fn open_below(root: &str, path: &str) -> std::io::Result<std::fs::File> {
@@ -305,6 +325,11 @@ impl Machine for LocalMachine {
                 let e = e?;
                 let t = e.file_type()?;
                 let symlink = t.is_symlink();
+                #[cfg(windows)]
+                if symlink && calls_out(&e.path()) {
+                    out.push(Entry { name: e.file_name().to_string_lossy().into_owned(), kind: Kind::Other, symlink, size: 0 });
+                    continue;
+                }
                 // Dangling links are still listed, as plain "other" entries.
                 let meta = if symlink { std::fs::metadata(e.path()) } else { e.metadata() };
                 let (kind, size) = meta.map_or((Kind::Other, 0), |m| (kind_of(m.file_type()), m.len()));
@@ -322,6 +347,8 @@ impl Machine for LocalMachine {
     }
 
     async fn read_below(&self, root: &str, path: &str, limit: u64) -> FsResult<(String, Vec<u8>)> {
+        #[cfg(windows)]
+        if calls_out_below(root, path) { return Err(FsError::PermissionDenied); }
         let (root, at) = (self.canonicalize(root).await?, self.canonicalize(path).await?);
         if !crate::path::is_within(&at, &root) { return Err(FsError::PermissionDenied); }
         let to = at.clone();
@@ -526,6 +553,20 @@ mod tests {
         let done = futures::future::join_all((0..32).map(|i| { let (f, t) = (at(&format!("r{i}")), at("one")); async move { LocalMachine::default().rename(&f, &t).await.is_ok() } })).await;
         assert_eq!(done.iter().filter(|d| **d).count(), 1);
         assert_eq!(std::fs::read_dir(d.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('r')).count(), 31);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_into_the_network_are_recognised() {
+        let d = tempfile::tempdir().unwrap();
+        let link = |to: &str, n: &str| std::os::unix::fs::symlink(to, d.path().join(n)).unwrap();
+        std::fs::create_dir(d.path().join("dir")).unwrap();
+        for (to, n) in [("//host/x", "away"), ("away", "twice"), ("dir", "near"), ("round", "round"), ("none", "gone")] { link(to, n); }
+        let out = |n: &str| calls_out(&d.path().join(n));
+        assert!(out("away") && out("twice") && out("round"));
+        assert!(!out("near") && !out("dir") && !out("gone") && !out("missing"));
+        let root = d.path().to_str().unwrap();
+        assert!(calls_out_below(root, &format!("{root}/away/a.png")) && !calls_out_below(root, &format!("{root}/near/a.png")));
     }
 
     #[cfg(unix)]

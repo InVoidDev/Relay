@@ -174,8 +174,9 @@ fn copies_and_listings_end() {
     let start = Instant::now();
     let copying = std::thread::spawn(move || f.engine.rt.block_on(async {
         let l = f.dir.path().join("copy");
-        let r = transfer::copy(m.clone(), "/endless-file", f.engine.machine(&MachineId::local()), l.to_str().unwrap(), transfer::Links::Refuse, &Default::default()).await;
-        assert!(r.unwrap_err().to_string().contains("larger") && !l.exists());
+        let r = transfer::copy(m.clone(), "/endless-file", f.engine.machine(&MachineId::local()), &relay_core::path::from_native(&l), transfer::Links::Refuse, &Default::default()).await;
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("larger") && !l.exists(), "{e}");
     }));
     // Ends the connection, as nothing else stops the listing.
     let r = g.engine.rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), n.list("/huge")).await.expect("still listing") });

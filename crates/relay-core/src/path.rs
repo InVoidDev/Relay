@@ -9,10 +9,15 @@ pub fn from_native(p: &std::path::Path) -> String {
     let s = p.to_string_lossy();
     if cfg!(windows) {
         let s = s.replace('\\', "/");
-        s.strip_prefix("//?/").map(str::to_owned).unwrap_or(s)
+        plain(s)
     } else {
         s.into_owned()
     }
+}
+
+/// Without the prefix that Windows gives to paths it has looked up.
+fn plain(s: String) -> String {
+    match s.strip_prefix("//?/") { Some(r) => r.strip_prefix("UNC/").map_or_else(|| r.to_owned(), |r| format!("//{r}")), None => s }
 }
 
 pub fn join(base: &str, name: &str) -> String {
@@ -117,6 +122,16 @@ pub fn from_address(p: &str, windows: bool) -> Option<String> {
     (letter && rest.split('/').all(|c| is_valid_name(c, true))).then(|| p.to_owned())
 }
 
+/// Whether Windows would take this for a computer in the network, and sign in
+/// there even if it is only looked at.
+pub fn is_network(p: &str) -> bool {
+    let p = p.trim_start().replace('\\', "/");
+    let Some(r) = p.strip_prefix("//").or_else(|| p.strip_prefix("/??/").map(|_| &p[2..])) else { return false };
+    // `\\?\C:\x` is a path of this computer.
+    let r = r.trim_start_matches("?/");
+    !(r.len() < p.len() - 2 && r.as_bytes().get(1) == Some(&b':'))
+}
+
 /// Quotes `s` as one word for POSIX shells and fish.
 ///
 /// fish treats backslashes specially inside single quotes, so they are emitted
@@ -141,6 +156,13 @@ pub fn sh_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_paths() {
+        for (from, to) in [("//?/C:/x", "C:/x"), ("//?/UNC/host/share/x", "//host/share/x"), ("//host/x", "//host/x"), ("C:/x", "C:/x")] { assert_eq!(plain(from.into()), to); }
+        for p in [r"\\host\x", "//host/x", r"\/host\x", r"\\?\UNC\host\x", r"\??\UNC\host\x", r"\\.\UNC\host\x", " //host"] { assert!(is_network(p), "{p}"); }
+        for p in [r"C:\x", "/a//b", r"\\?\C:\x", r"\??\C:\x", r"\x", "x//y", ""] { assert!(!is_network(p), "{p}"); }
+    }
 
     #[test]
     fn addresses_stay_on_this_computer() {

@@ -94,8 +94,57 @@ impl Own {
     }
 }
 
+/// Whether Git would look for a part of the repository around `dir` on another
+/// computer. On Windows that alone signs in there, so Relay does not ask Git
+/// about such a repository by itself. Folders in the network are the user's choice.
+async fn calls_out(m: &dyn Machine, dir: &str) -> bool {
+    if !m.id().is_windows() || crate::path::is_network(dir) { return false; }
+    let dir = std::path::PathBuf::from(dir);
+    tokio::task::spawn_blocking(move || dir.ancestors().map(|d| d.join(".git")).find(|g| g.symlink_metadata().is_ok()).is_some_and(|g| elsewhere(&g))).await.unwrap_or(true)
+}
+#[cfg(not(any(windows, test)))]
+fn elsewhere(_: &std::path::Path) -> bool { false }
+/// The same for a `.git`, which is a folder or a file with the place of one.
+#[cfg(any(windows, test))]
+fn elsewhere(git: &std::path::Path) -> bool {
+    use crate::{local::calls_out, path::is_network};
+    let text = |p: &std::path::Path| std::fs::metadata(p).ok().filter(|m| m.len() < 1 << 20).and_then(|_| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
+    // `None` if it leads away, or to a drive only in Git's own way of writing.
+    let lead = |from: &std::path::Path, to: &str| (!is_network(to)).then(|| from.join(to.trim())).filter(|p| !calls_out(p));
+    if calls_out(git) { return true; }
+    let mut at = git.to_path_buf();
+    if git.is_file() {
+        let Some(t) = text(git) else { return true };
+        let Some(to) = lead(git.parent().unwrap_or(git), t.trim_start().strip_prefix("gitdir:").unwrap_or("")) else { return true };
+        at = to;
+    }
+    let mut dirs = vec![at.clone()];
+    if at.join("commondir").symlink_metadata().is_ok() {
+        if calls_out(&at.join("commondir")) { return true; }
+        let Some(to) = text(&at.join("commondir")).and_then(|t| lead(&at, &t)) else { return true };
+        dirs.push(to);
+    }
+    dirs.iter().any(|d| {
+        let links = |d: &std::path::Path| std::fs::read_dir(d).is_ok_and(|mut l| l.any(|e| e.is_ok_and(|e| calls_out(&e.path()))));
+        if links(d) || links(&d.join("objects")) || links(&d.join("objects/info")) || links(&d.join("info")) { return true; }
+        text(&d.join("objects/info/alternates")).is_some_and(|t| t.lines().any(|l| is_network(l.trim_matches('"'))))
+            || ["config", "config.worktree"].iter().any(|c| text(&d.join(c)).is_some_and(|t| config_leads_away(&t)))
+    })
+}
+/// Whether settings name a place on another computer that Git looks at even for
+/// a status, which the address of a remote is not. Included files count as one.
+#[cfg(any(windows, test))]
+fn config_leads_away(t: &str) -> bool {
+    let t = t.replace("\\\r\n", "").replace("\\\n", "").replace('"', "").to_lowercase();
+    t.contains("[include") || t.lines().any(|l| l.match_indices('=').any(|(i, _)| {
+        let key = l[..i].trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next().unwrap_or("");
+        crate::path::is_network(&l[i + 1..]) && !matches!(key, "url" | "pushurl")
+    }))
+}
+
 /// `Ok(None)` when `dir` is not in a repository or Git is not installed.
 pub async fn status(m: &dyn Machine, dir: &str) -> FsResult<Option<RepoStatus>> {
+    if calls_out(m, dir).await { return Ok(None); }
     let find = quiet(dir, &[], &["rev-parse", "--show-toplevel", "--git-dir"]);
     let (found, own) = tokio::join!(m.exec(&find), Own::read(m, dir));
     let found = match found { Ok(o) if o.ok() => o.text(), Err(FsError::Disconnected) => return Err(FsError::Disconnected), _ => return Ok(None) };
@@ -144,6 +193,7 @@ fn parse_status(root: &str, text: &str) -> RepoStatus {
 /// `None` when it is not tracked.
 pub async fn index_version(m: &dyn Machine, path: &str) -> FsResult<Option<Vec<u8>>> {
     let dir = crate::path::parent(path).unwrap_or("/");
+    if calls_out(m, dir).await { return Ok(None); }
     let spec = format!("HEAD:./{}", crate::path::name(path));
     // Unlike `show`, this passes the content on without any conversion.
     let out = m.exec(&quiet(dir, &[], &["cat-file", "blob", &spec])).await?;
@@ -313,6 +363,24 @@ pub fn hunks(original: &str, current: &str) -> Vec<GutterHunk> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repositories_that_lead_to_another_computer() {
+        let d = tempfile::tempdir().unwrap();
+        let git = d.path().join(".git");
+        std::fs::create_dir_all(git.join("objects/info")).unwrap();
+        let with = |file: &str, text: &str| { std::fs::write(git.join(file), text).unwrap(); let r = elsewhere(&git); std::fs::remove_file(git.join(file)).unwrap(); r };
+        for c in ["[core]\n\tworktree = //host/x\n", "[core] worktree=\\\\\\\\host\\\\x", "[core]\nexcludesFile = \"//host/x\"", "[core]\nattributesFile = \"\"//host/x", "[core]\nworktree = \\\n//host/x",
+            "[core]\nworktree = /\\\n/host/x", "[include]\npath = more", "[includeIf \"gitdir:x\"]\npath = more"] { assert!(with("config", c), "{c}"); }
+        assert!(!with("config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = //host/share/x.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"b\"]\nurl = https://example.org/x.git\n"));
+        assert!(with("commondir", "//host/x\n") && !with("commondir", "../other\n"));
+        assert!(with("objects/info/alternates", "/srv/objects\n//host/objects\n") && !with("objects/info/alternates", "/srv/objects\n"));
+        let at = d.path().join("w/.git");
+        std::fs::create_dir(d.path().join("w")).unwrap();
+        for (t, away) in [("gitdir: //host/x\n", true), ("gitdir: ../.git\n", false)] { std::fs::write(&at, t).unwrap(); assert_eq!(elsewhere(&at), away, "{t}"); }
+        #[cfg(unix)]
+        { std::os::unix::fs::symlink("//host/index", git.join("index")).unwrap(); assert!(elsewhere(&git)); }
+    }
 
     #[tokio::test]
     async fn real_repository() {
