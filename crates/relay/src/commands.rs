@@ -17,7 +17,7 @@ pub fn run(a: &mut App, c: Cmd) {
     match c {
         NewFile => a.new_file(),
         OpenFile => { let d = here(a); a.dialogs.push(Dialog::Browse(Browse::new(Purpose::File, d, Box::new(|a, l| a.open(l))))); a.browse_refresh(); }
-        OpenFolder | AddFolder => { let d = here(a); a.browse_folder(d); }
+        AddFolder => { let d = here(a); a.browse_folder(d); }
         Save => if let Some(d) = a.doc_id() { a.save(d) },
         SaveAs => if let Some(d) = a.doc_id() { a.save_as(d) },
         SaveAll => for id in a.docs.iter().filter(|d| d.1.d.dirty() && d.1.d.location.is_some()).map(|d| *d.0).collect::<Vec<_>>() { a.save(id) },
@@ -203,6 +203,33 @@ pub fn run(a: &mut App, c: Cmd) {
             a.palette = Some(Palette::themes(e, at));
         }
         About => a.dialogs.push(Dialog::About),
+    }
+}
+
+/// Whether a command can do anything now. Menus show the others greyed out.
+pub fn possible(a: &App, c: Cmd) -> bool {
+    use Cmd::*;
+    let doc = a.doc();
+    let git = || doc.is_some_and(|d| d.git_base.is_some());
+    match c {
+        Save | SaveAs | Undo | Redo | Indent | Unindent | ToggleComment | DuplicateLine | DeleteLine | JoinLines | MoveLineUp | MoveLineDown | UpperCase | LowerCase
+        | SortLines | Autocomplete | FoldToggle | FoldAll | UnfoldAll | SelectAll | SelectWord | SelectAllOccurrences | SelectLine | SelectBrackets | SplitLines
+        | AddCaretUp | AddCaretDown | Find | Replace | FindNext | FindPrev | GotoSymbol | GotoLine | MatchBracket | SetSyntax => doc.is_some(),
+        RevertFile => doc.is_some_and(|d| d.d.dirty()),
+        LocalHistory | RevealInSidebar | Build | BuildSelect => doc.is_some_and(|d| d.d.location.is_some()),
+        TogglePreview => doc.is_some_and(|d| crate::preview::supported(&d.d)),
+        CloseTab | MoveToNextPane => a.tab().is_some(),
+        NextTab | PrevTab => a.panes[a.pane].tabs.len() > 1,
+        ClosePane | SplitClose | FocusNextPane | FocusPrevPane => a.panes.len() > 1,
+        NextChange | PrevChange => doc.is_some_and(|d| !d.hunks.is_empty()),
+        ResolveConflict => doc.is_some_and(|d| d.d.conflict.is_some()),
+        BuildCancel => a.build.as_ref().is_some_and(|b| b.running),
+        ToggleBuildOutput => a.build.is_some(),
+        GitDiff | GitRevertFile => git(),
+        GitStage | GitUnstage => doc.is_some() && repo(a).is_some(),
+        GitCommit | GitPull | GitPush | GitCheckout | GitLog => repo(a).is_some(),
+        LockVault => a.engine.vault.try_lock().is_ok_and(|v| v.unlocked()),
+        _ => true,
     }
 }
 

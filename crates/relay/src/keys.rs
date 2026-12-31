@@ -11,6 +11,8 @@ macro_rules! commands {
             pub const ALL: &'static [Cmd] = &[$(Cmd::$id),*];
             pub fn name(self) -> &'static str { match self { $(Cmd::$id => stringify!($id)),* } }
             pub fn title(self) -> &'static str { match self { $(Cmd::$id => $title),* } }
+            /// The title without its category.
+            pub fn short(self) -> &'static str { self.title().split_once(": ").map_or(self.title(), |t| t.1) }
             /// `Mod` is Ctrl, or Cmd on macOS. Alternatives are separated by spaces.
             fn default_keys(self) -> &'static str { match self { $(Cmd::$id => $key),* } }
         }
@@ -20,7 +22,6 @@ macro_rules! commands {
 commands! {
     NewFile "Mod+N" "File: New File",
     OpenFile "Mod+O" "File: Open File…",
-    OpenFolder "" "File: Open Folder…",
     Save "Mod+S" "File: Save",
     SaveAs "Mod+Shift+S" "File: Save As…",
     SaveAll "" "File: Save All",
@@ -54,11 +55,11 @@ commands! {
     SplitLines "Mod+Shift+L" "Selection: Split into Lines",
     AddCaretUp "Alt+Shift+ArrowUp" "Selection: Add Caret Above",
     AddCaretDown "Alt+Shift+ArrowDown" "Selection: Add Caret Below",
-    Find "Mod+F" "Find: Find…",
-    Replace "Mod+H" "Find: Replace…",
-    FindNext "F3" "Find: Next",
-    FindPrev "Shift+F3" "Find: Previous",
-    FindInFiles "Mod+Shift+F" "Find: Find in Files…",
+    Find "Mod+F" "Edit: Find…",
+    Replace "Mod+H" "Edit: Replace…",
+    FindNext "F3" "Edit: Find Next",
+    FindPrev "Shift+F3" "Edit: Find Previous",
+    FindInFiles "Mod+Shift+F" "Edit: Find in Files…",
     ToggleSidebar "Mod+K" "View: Toggle Sidebar",
     ToggleMinimap "" "View: Toggle Minimap",
     ToggleTerminal "Mod+Backtick" "View: Toggle Terminal",
@@ -74,16 +75,16 @@ commands! {
     ZoomReset "Mod+0" "View: Reset Font Size",
     TogglePreview "Mod+Shift+V" "View: Toggle Preview",
     SetSyntax "" "View: Set Syntax…",
-    QuickOpen "Mod+P" "Goto: Quick Open…",
+    QuickOpen "Mod+P" "Go: Quick Open…",
     CommandPalette "Mod+Shift+P" "Tools: Command Palette…",
-    GotoLine "Mod+G" "Goto: Line…",
-    GotoSymbol "Mod+R" "Goto: Symbol…",
-    NextTab "Ctrl+Tab Mod+PageDown" "Goto: Next Tab",
-    PrevTab "Ctrl+Shift+Tab Mod+PageUp" "Goto: Previous Tab",
-    MatchBracket "Mod+M" "Goto: Matching Bracket",
-    NextChange "Alt+F5" "Goto: Next Change",
-    PrevChange "Alt+Shift+F5" "Goto: Previous Change",
-    RevealInSidebar "" "Goto: Reveal in Sidebar",
+    GotoLine "Mod+G" "Go: Line…",
+    GotoSymbol "Mod+R" "Go: Symbol…",
+    NextTab "Ctrl+Tab Mod+PageDown" "Go: Next Tab",
+    PrevTab "Ctrl+Shift+Tab Mod+PageUp" "Go: Previous Tab",
+    MatchBracket "Mod+M" "Go: Matching Bracket",
+    NextChange "Alt+F5" "Go: Next Change",
+    PrevChange "Alt+Shift+F5" "Go: Previous Change",
+    RevealInSidebar "" "Go: Reveal in Sidebar",
     Build "Mod+B" "Tools: Build or Run",
     BuildSelect "Mod+Shift+B" "Tools: Build With…",
     BuildCancel "Mod+Shift+C" "Tools: Cancel Build",
@@ -98,21 +99,21 @@ commands! {
     GitPush "" "Git: Push",
     GitCheckout "" "Git: Switch Branch…",
     GitLog "" "Git: Show Log",
-    ResolveConflict "" "Merge: Resolve Conflict",
-    AddFolder "" "Project: Add Folder to Workspace…",
-    NewWorkspace "" "Project: New Workspace…",
-    SwitchWorkspace "Mod+Alt+P" "Project: Switch Workspace…",
-    RenameWorkspace "" "Project: Rename Workspace…",
-    DeleteWorkspace "" "Project: Delete Workspace…",
-    Servers "" "Preferences: SSH Servers…",
-    Vault "" "Preferences: Vault…",
-    LockVault "" "Preferences: Lock Vault",
-    ConnectServer "" "SSH: Connect to Server…",
-    ImportSshConfig "" "SSH: Import ~/.ssh/config",
-    Settings "Mod+Comma" "Preferences: Settings…",
-    KeyBindings "" "Preferences: Key Bindings…",
-    Theme "" "Preferences: Theme…",
-    About "" "Help: About Relay",
+    ResolveConflict "" "Go: Resolve Conflict",
+    AddFolder "Mod+Shift+O" "File: Add Folder…",
+    ConnectServer "" "File: Connect to Server…",
+    NewWorkspace "" "Workspace: New…",
+    SwitchWorkspace "Mod+Alt+P" "Workspace: Switch…",
+    RenameWorkspace "" "Workspace: Rename…",
+    DeleteWorkspace "" "Workspace: Delete…",
+    Servers "" "Workspace: SSH Servers…",
+    Vault "" "Workspace: Key and Password Vault…",
+    LockVault "" "Workspace: Lock Vault",
+    ImportSshConfig "" "Workspace: Import ~/.ssh/config",
+    Settings "Mod+Comma" "Tools: Settings…",
+    KeyBindings "" "Tools: Key Bindings…",
+    Theme "" "View: Theme…",
+    About "" "Tools: About Relay",
 }
 
 pub type Chord = (Modifiers, Key);
@@ -164,6 +165,8 @@ impl Keymap {
         let mut errors = Vec::new();
         for c in Cmd::ALL { if !user.contains_key(c.name()) { k.bind(*c, c.default_keys(), &mut errors); } }
         for (n, keys) in user {
+            // Merged into one command; both did the same.
+            let n = if n == "OpenFolder" { "AddFolder" } else { n };
             match Cmd::ALL.iter().find(|c| c.name() == n) {
                 Some(c) => k.bind(*c, keys, &mut errors),
                 None => errors.push(format!("unknown command {n}")),

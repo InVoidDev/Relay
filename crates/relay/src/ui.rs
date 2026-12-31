@@ -42,31 +42,62 @@ pub fn show(a: &mut App, ui: &mut Ui) {
     if a.panes.iter().any(|p| p.tabs.get(p.active).is_some_and(|t| t.view.want_focus || t.view.reveal.is_some())) || modal == a.dialogs.is_empty() { a.ctx.request_repaint(); }
 }
 
-fn menu(a: &mut App, ui: &mut Ui) {
+enum Item { Do(Cmd), Line, More(&'static str, &'static [Item]) }
+
+/// Frequent actions come first; families of related ones share a submenu.
+const MENUS: &[(&str, &[Item])] = {
     use Cmd::*;
-    let menus: &[(&str, &[Option<Cmd>])] = &[
-        ("File", &[Some(NewFile), Some(OpenFile), Some(OpenFolder), None, Some(Save), Some(SaveAs), Some(SaveAll), Some(RevertFile), Some(LocalHistory), None, Some(CloseTab), Some(ReopenTab), None, Some(Quit)]),
-        ("Edit", &[Some(Undo), Some(Redo), None, Some(Indent), Some(Unindent), Some(ToggleComment), None, Some(DuplicateLine), Some(DeleteLine), Some(JoinLines), Some(MoveLineUp), Some(MoveLineDown), Some(SortLines), Some(UpperCase), Some(LowerCase), None, Some(Autocomplete), None, Some(FoldToggle), Some(FoldAll), Some(UnfoldAll)]),
-        ("Selection", &[Some(SelectAll), Some(SelectWord), Some(SelectAllOccurrences), Some(SelectLine), Some(SelectBrackets), Some(SplitLines), None, Some(AddCaretUp), Some(AddCaretDown)]),
-        ("Find", &[Some(Find), Some(Replace), Some(FindNext), Some(FindPrev), None, Some(FindInFiles)]),
-        ("View", &[Some(ToggleSidebar), Some(ToggleTerminal), Some(ToggleMinimap), Some(TogglePreview), None, Some(SplitRight), Some(SplitDown), Some(SplitClose), Some(FocusNextPane), Some(MoveToNextPane), None, Some(ZoomIn), Some(ZoomOut), Some(ZoomReset), None, Some(SetSyntax)]),
-        ("Goto", &[Some(QuickOpen), Some(GotoSymbol), Some(GotoLine), None, Some(NextTab), Some(PrevTab), None, Some(MatchBracket), Some(NextChange), Some(PrevChange), Some(RevealInSidebar)]),
-        ("Tools", &[Some(CommandPalette), None, Some(Build), Some(BuildSelect), Some(BuildCancel), Some(ToggleBuildOutput), None, Some(NewTerminal), None, Some(GitDiff), Some(GitStage), Some(GitUnstage), Some(GitCommit), Some(GitPull), Some(GitPush), Some(GitCheckout), Some(GitLog), Some(GitRevertFile)]),
-        ("Project", &[Some(AddFolder), Some(ConnectServer), None, Some(NewWorkspace), Some(SwitchWorkspace), Some(RenameWorkspace), Some(DeleteWorkspace)]),
-        ("Preferences", &[Some(Settings), Some(KeyBindings), Some(Theme), None, Some(Servers), Some(Vault), Some(LockVault), Some(ImportSshConfig)]),
-        ("Help", &[Some(About)]),
-    ];
-    let mut go = None;
-    egui::MenuBar::new().ui(ui, |ui| for (name, items) in menus {
-        ui.menu_button(*name, |ui| {
-            ui.set_min_width(230.0);
-            for i in *items {
-                let Some(c) = i else { ui.separator(); continue };
-                let title = c.title().split_once(": ").map_or(c.title(), |t| t.1);
-                if ui.add(Button::new(title).shortcut_text(a.keymap.label(*c))).clicked() { go = Some(*c); ui.close(); }
+    use Item::{Do, Line, More};
+    &[
+        ("File", &[
+            Do(NewFile), Do(OpenFile), Do(AddFolder), Do(ConnectServer), Line,
+            Do(Save), Do(SaveAs), Do(SaveAll), Do(RevertFile), Do(LocalHistory), Line,
+            Do(CloseTab), Do(ReopenTab), Line, Do(Quit),
+        ]),
+        ("Edit", &[
+            Do(Undo), Do(Redo), Line,
+            Do(Find), Do(FindNext), Do(FindPrev), Do(Replace), Do(FindInFiles), Line,
+            More("Selection", &[Do(SelectAll), Do(SelectWord), Do(SelectAllOccurrences), Line, Do(SelectLine), Do(SelectBrackets), Do(SplitLines), Line, Do(AddCaretUp), Do(AddCaretDown)]),
+            More("Lines and Text", &[Do(DuplicateLine), Do(DeleteLine), Do(JoinLines), Do(MoveLineUp), Do(MoveLineDown), Do(SortLines), Line, Do(Indent), Do(Unindent), Line, Do(UpperCase), Do(LowerCase)]),
+            More("Folding", &[Do(FoldToggle), Do(FoldAll), Do(UnfoldAll)]), Line,
+            Do(ToggleComment), Do(Autocomplete),
+        ]),
+        ("View", &[
+            Do(ToggleSidebar), Do(ToggleTerminal), Do(ToggleMinimap), Do(TogglePreview), Line,
+            More("Panes", &[Do(SplitRight), Do(SplitDown), Line, Do(FocusNextPane), Do(FocusPrevPane), Do(MoveToNextPane), Line, Do(ClosePane), Do(SplitClose)]),
+            More("Font Size", &[Do(ZoomIn), Do(ZoomOut), Do(ZoomReset)]), Line,
+            Do(SetSyntax), Do(Theme),
+        ]),
+        ("Go", &[
+            Do(QuickOpen), Do(GotoSymbol), Do(GotoLine), Do(MatchBracket), Line,
+            Do(NextTab), Do(PrevTab), Line, Do(NextChange), Do(PrevChange), Do(ResolveConflict), Line, Do(RevealInSidebar),
+        ]),
+        ("Workspace", &[
+            Do(SwitchWorkspace), Do(NewWorkspace), Do(RenameWorkspace), Do(DeleteWorkspace), Line,
+            Do(Servers), Do(ImportSshConfig), Line, Do(Vault), Do(LockVault),
+        ]),
+        ("Tools", &[
+            Do(CommandPalette), Do(NewTerminal), Line,
+            Do(Build), Do(BuildSelect), Do(BuildCancel), Do(ToggleBuildOutput), Line,
+            More("Git", &[Do(GitDiff), Do(GitRevertFile), Line, Do(GitStage), Do(GitUnstage), Do(GitCommit), Line, Do(GitPull), Do(GitPush), Do(GitCheckout), Do(GitLog)]), Line,
+            Do(Settings), Do(KeyBindings), Do(About),
+        ]),
+    ]
+};
+
+fn menu(a: &mut App, ui: &mut Ui) {
+    fn items(a: &App, ui: &mut Ui, list: &[Item], go: &mut Option<Cmd>) {
+        ui.set_min_width(210.0);
+        for i in list {
+            match i {
+                Item::Line => { ui.separator(); }
+                Item::More(name, list) => { ui.menu_button(*name, |ui| items(a, ui, list, go)); }
+                Item::Do(c) => if ui.add_enabled(crate::commands::possible(a, *c), Button::new(c.short()).shortcut_text(a.keymap.label(*c))).clicked() { *go = Some(*c); ui.close(); }
             }
-        });
-    });
+        }
+    }
+    let mut go = None;
+    egui::MenuBar::new().ui(ui, |ui| for (name, list) in MENUS { ui.menu_button(*name, |ui| items(a, ui, list, &mut go)); });
     if let Some(c) = go { crate::commands::run(a, c); }
 }
 
@@ -149,7 +180,7 @@ fn empty(a: &mut App, ui: &mut Ui, r: Rect, t: &Theme) {
         let row = Rect::from_center_size(c + vec2(0.0, 20.0 + i as f32 * 24.0), vec2(300.0, 22.0));
         let e = ui.interact(row, ui.scope_id().with(i), Sense::click());
         let col = if e.hovered() { t.text } else { t.muted };
-        let title = k.title().split_once(": ").map_or(k.title(), |t| t.1);
+        let title = k.short();
         ui.painter().text(row.left_center(), Align2::LEFT_CENTER, title, FontId::proportional(13.0), col);
         ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, a.keymap.label(k), FontId::proportional(12.0), t.faint);
         if e.clicked() { crate::commands::run(a, k); }
@@ -191,7 +222,7 @@ fn document(a: &mut App, ui: &mut Ui, tab: u64, id: u64, v: &mut editor::View, t
     if let Some((i, p)) = out.hunk { a.hunk_popup = Some((id, i, p)); }
     let mut go = None;
     out.response.context_menu(|ui| for c in [Cmd::Undo, Cmd::Redo, Cmd::SelectAll, Cmd::ToggleComment, Cmd::Build, Cmd::GitDiff, Cmd::LocalHistory, Cmd::RevealInSidebar] {
-        let title = c.title().split_once(": ").map_or(c.title(), |t| t.1);
+        let title = c.short();
         if ui.add(Button::new(title).shortcut_text(a.keymap.label(c))).clicked() { go = Some(c); ui.close(); }
     });
     if let Some(c) = go { a.deferred.push(c); }
@@ -378,7 +409,7 @@ fn status(a: &mut App, ui: &mut Ui, t: &Theme) {
                 if r.behind > 0 { s += &format!(" ↓{}", r.behind); }
                 let b = ui.add(flat(s)).on_hover_text("Git");
                 egui::Popup::menu(&b).show(|ui| for c in [Cmd::GitDiff, Cmd::GitStage, Cmd::GitCommit, Cmd::GitPull, Cmd::GitPush, Cmd::GitCheckout, Cmd::GitLog] {
-                    if ui.button(&c.title()[5..]).clicked() { act.push(Box::new(move |a| crate::commands::run(a, c))); ui.close(); }
+                    if ui.button(c.short()).clicked() { act.push(Box::new(move |a| crate::commands::run(a, c))); ui.close(); }
                 });
             }
             if ui.add(flat(d.d.syntax.clone())).clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::SetSyntax))); }
@@ -424,4 +455,16 @@ fn reopen(a: &mut App, id: u64, enc: &'static str) {
             Err(e) => a.error(e),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_command_is_in_the_menu_once() {
+        fn walk(l: &[Item], out: &mut Vec<Cmd>) { for i in l { match i { Item::Do(c) => out.push(*c), Item::More(_, l) => walk(l, out), Item::Line => {} } } }
+        let mut found = Vec::new();
+        for (_, l) in MENUS { walk(l, &mut found); }
+        for c in Cmd::ALL { assert_eq!(found.iter().filter(|x| *x == c).count(), 1, "{c:?}"); }
+    }
 }
