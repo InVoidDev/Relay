@@ -123,8 +123,13 @@ fn run() -> anyhow::Result<()> {
     dirs.create()?;
     if instance::forward(&dirs, &open) { return Ok(()); }
     let [w, h] = app::window_size(&dirs);
-    // On macOS, the one of the application itself is to stay.
-    let icon = if cfg!(target_os = "macos") { egui::IconData::default() } else { icons::window_icon() };
+    // On macOS, the one of the application itself is to stay. The taskbar of
+    // Windows is often light, so the logo needs its dark tile there.
+    let icon = match () {
+        _ if cfg!(target_os = "macos") => egui::IconData::default(),
+        _ if cfg!(windows) => eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/relay-256.png")).unwrap_or_else(|_| icons::window_icon()),
+        _ => icons::window_icon(),
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Relay").with_app_id("relay").with_icon(icon).with_inner_size([w, h]).with_min_inner_size([480.0, 320.0]).with_drag_and_drop(true),
         ..Default::default()
