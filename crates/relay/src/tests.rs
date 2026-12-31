@@ -15,6 +15,10 @@ use relay_core::{Location, MachineId};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// A path as Relay writes it on every system.
+fn real(p: impl AsRef<Path>) -> std::path::PathBuf { relay_core::path::from_native(&std::fs::canonicalize(p).unwrap()).into() }
+fn local(p: &Path) -> Location { Location::local(relay_core::path::from_native(p)) }
+
 fn frame(a: &mut App) { input(a, vec![]); }
 /// One frame in which these things happen.
 fn input(a: &mut App, events: Vec<egui::Event>) { output(a, events); }
@@ -81,7 +85,7 @@ fn a_new_server_shows_its_home_folder_and_follows_changes() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
-    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    let home = real(s.dir.join("home"));
     std::fs::create_dir_all(home.join("site/css")).unwrap();
     std::fs::create_dir(home.join("empty")).unwrap();
     std::fs::write(home.join("notes.txt"), "hi").unwrap();
@@ -113,7 +117,7 @@ fn chosen_folders_survive_a_restart_and_several_servers_coexist() {
     std::fs::create_dir_all(s.dir.join("srv/app/src")).unwrap();
     std::fs::write(s.dir.join("srv/app/src/main.rs"), "").unwrap();
     std::fs::write(t.dir.join("home/two.txt"), "").unwrap();
-    let app = Location::new(one.clone(), std::fs::canonicalize(s.dir.join("srv/app")).unwrap().to_str().unwrap());
+    let app = Location::new(one.clone(), real(s.dir.join("srv/app")).to_str().unwrap());
     // A folder chosen before the server is up replaces the home folder.
     a.add_root(app.clone());
     a.ws.layout.expanded.insert(app.join("src"));
@@ -134,6 +138,7 @@ fn chosen_folders_survive_a_restart_and_several_servers_coexist() {
     assert_eq!(sidebar::outline(&a), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_folders_and_failed_connections_explain_themselves() {
     use std::os::unix::fs::PermissionsExt;
@@ -141,7 +146,7 @@ fn unreadable_folders_and_failed_connections_explain_themselves() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     let Some((mut s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
-    let secret = std::fs::canonicalize(s.dir.join("home")).unwrap().join("secret");
+    let secret = real(s.dir.join("home")).join("secret");
     std::fs::create_dir(&secret).unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
     a.join(&id);
@@ -163,7 +168,7 @@ fn a_new_file_on_a_server_is_editable_and_saved_there() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
-    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    let home = real(s.dir.join("home"));
     a.open_arg(&format!("ssh://alpha{}/new.txt", home.display()));
     until(&mut a, "the new document", |a| a.doc_id().is_some() && shows(a, "home"));
     let doc = a.doc_id().unwrap();
@@ -194,7 +199,7 @@ fn panes_nest_close_and_come_back() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     for n in ["a", "b", "c"] { std::fs::write(d.path().join(n), n).unwrap(); }
-    let file = |n: &str| Location::local(d.path().join(n).to_str().unwrap());
+    let file = |n: &str| local(&d.path().join(n));
     let open = |a: &mut App, n: &str| { let l = file(n); a.open(l.clone()); until(a, n, |a| a.doc().is_some_and(|d| d.d.location.as_ref() == Some(&l))); };
     let names = |a: &App| -> Vec<Vec<String>> { a.split.panes().iter().map(|p| a.panes[*p].tabs.iter().map(|t| a.docs[&t.doc().unwrap()].d.title.clone()).collect()).collect() };
     frame(&mut a);
@@ -254,7 +259,7 @@ fn latex_previews_follow_the_source() {
     std::fs::write(dir.join("main.tex"), PAPER).unwrap();
     std::fs::write(dir.join("part.tex"), "One\n").unwrap();
     let mut a = start(d.path());
-    let part = Location::local(dir.join("part.tex").to_str().unwrap());
+    let part = local(&dir.join("part.tex"));
     a.open(part.clone());
     until(&mut a, "the source", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
     commands::run(&mut a, Cmd::TogglePreview);
@@ -292,7 +297,7 @@ fn remote_latex_previews_survive_a_lost_connection() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
-    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    let home = real(s.dir.join("home"));
     std::fs::write(home.join("main.tex"), PAPER).unwrap();
     std::fs::write(home.join("part.tex"), "One\n").unwrap();
     a.join(&id);
@@ -316,7 +321,7 @@ fn a_restored_remote_preview_waits_for_its_content() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
-    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    let home = real(s.dir.join("home"));
     std::fs::write(home.join("tall.html"), "<div style='height:3000px'>tall</div>").unwrap();
     a.join(&id);
     until(&mut a, "the server", |a| shows(a, "tall.html"));
@@ -343,7 +348,7 @@ fn lists_open_at_the_top() {
     std::fs::create_dir(&files).unwrap();
     for i in 0..60 { std::fs::write(files.join(format!("file{i:02}.txt")), "").unwrap(); }
     let mut a = start(d.path());
-    let root = Location::local(files.to_str().unwrap());
+    let root = local(&files);
     a.add_root(root.clone());
     for c in [Cmd::QuickOpen, Cmd::CommandPalette] {
         commands::run(&mut a, c);
@@ -381,7 +386,7 @@ fn titles(a: &App, pane: usize) -> Vec<String> {
 }
 fn files(dir: &Path, names: &[&str]) -> Vec<Location> {
     std::fs::create_dir_all(dir).unwrap();
-    names.iter().map(|n| { std::fs::write(dir.join(n), format!("text of {n}\n")).unwrap(); Location::local(dir.join(n).to_str().unwrap()) }).collect()
+    names.iter().map(|n| { std::fs::write(dir.join(n), format!("text of {n}\n")).unwrap(); local(&dir.join(n)) }).collect()
 }
 
 #[test]
@@ -459,7 +464,7 @@ fn several_files_open_in_order_without_duplicates() {
         std::fs::write(s.dir.join("home/remote"), "far away\n").unwrap();
         a.join(&id);
         until(&mut a, "the server", |a| shows(a, "remote"));
-        f.insert(1, Location::new(id, std::fs::canonicalize(s.dir.join("home/remote")).unwrap().to_str().unwrap()));
+        f.insert(1, Location::new(id, real(s.dir.join("home/remote")).to_str().unwrap()));
         a.open_here(f.clone());
         until(&mut a, "all files", |a| a.panes[0].tabs.len() == 4);
         assert_eq!(titles(&a, 0), ["a", "remote", "b", "c"]);
@@ -497,7 +502,7 @@ fn documents_and_pictures_open_in_viewer_tabs_on_every_machine() {
     let mut a = start(d.path());
     let dir = d.path().join("p");
     std::fs::create_dir(&dir).unwrap();
-    let here = |n: &str| Location::local(dir.join(n).to_str().unwrap());
+    let here = |n: &str| local(&dir.join(n));
     let names: Vec<String> = (0..40).map(|i| format!("Page {i} needle")).collect();
     std::fs::write(dir.join("book.pdf"), pdf(&names.iter().map(String::as_str).collect::<Vec<_>>())).unwrap();
     a.open(here("book.pdf"));
@@ -551,7 +556,7 @@ fn documents_and_pictures_open_in_viewer_tabs_on_every_machine() {
     until(&mut a, "the unlocked document", |a| viewed(a) == (Some((1, 0)), None));
 
     let Some((mut s, id)) = add_server(&mut a, d.path(), "one") else { return };
-    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    let home = real(s.dir.join("home"));
     std::fs::write(home.join("far.pdf"), pdf(&["Far", "away"])).unwrap();
     a.join(&id);
     until(&mut a, "the server", |a| shows(a, "far.pdf"));
@@ -579,7 +584,7 @@ fn drawings_are_edited_beside_their_picture() {
     let mut a = start(d.path());
     let f = d.path().join("a.svg");
     std::fs::write(&f, "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='5' height='5'/></svg>").unwrap();
-    a.open(Location::local(f.to_str().unwrap()));
+    a.open(local(&f));
     until(&mut a, "the source", |a| a.doc().is_some());
     commands::run(&mut a, Cmd::TogglePreview);
     let state = |a: &App| { let t = a.tab().unwrap().id; a.previews.svg.get(&t).map(|s| (s.state().0, s.state().1.is_some())) };
@@ -706,6 +711,7 @@ fn long_tab_bars_scroll() {
     assert_eq!(a.panes[0].scroll, 0.0);
 }
 
+#[cfg(unix)]
 #[test]
 fn terminals_copy_and_paste() {
     use egui::{Event, Key, Modifiers, OutputCommand, ViewportCommand};
@@ -859,13 +865,15 @@ fn drag_file(a: &mut App, from: &str, to: &str) {
     pointer(a, to, Some(false));
     frame(a);
 }
+#[cfg(unix)]
 fn chosen(a: &App) -> Vec<&str> { a.tree.selected.iter().map(|l| l.name()).collect() }
 fn root(a: &mut App, dir: &Path) -> Location {
-    let l = Location::local(std::fs::canonicalize(dir).unwrap().to_str().unwrap());
+    let l = local(&real(dir));
     a.add_root(l.clone());
     l
 }
 
+#[cfg(unix)]
 #[test]
 fn dropped_files_move_within_a_machine() {
     let d = tempfile::tempdir().unwrap();
@@ -951,7 +959,7 @@ fn dropped_files_ask_between_machines() {
     let mut a = start(d.path());
     let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
     let (t, two) = add_server(&mut a, d.path(), "beta").unwrap();
-    let (home, other) = (std::fs::canonicalize(s.dir.join("home")).unwrap(), std::fs::canonicalize(t.dir.join("home")).unwrap());
+    let (home, other) = (real(s.dir.join("home")), real(t.dir.join("home")));
     std::fs::create_dir(home.join("inbox")).unwrap();
     std::fs::create_dir(other.join("outbox")).unwrap();
     std::fs::write(home.join("here.txt"), "remote").unwrap();
@@ -985,7 +993,7 @@ fn dropped_files_ask_between_machines() {
     assert!(test.join("a.txt").exists());
 
     // Moved together with a document that has unsaved text.
-    let l = Location::local(std::fs::canonicalize(&test).unwrap().to_str().unwrap());
+    let l = local(&real(&test));
     a.open(l.join("b.txt"));
     until(&mut a, "the file", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
     let doc = a.doc_id().unwrap();
@@ -1012,6 +1020,7 @@ fn dots(a: &mut App) -> Vec<egui::Rect> {
     a.spaces.iter().map(|s| a.ctx.read_response(egui::Id::unique(("workspace", &s.0))).unwrap().rect).collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn workspaces_stay_alive_while_others_are_shown() {
     use relay_core::buffer::Group;
@@ -1175,6 +1184,7 @@ fn opening_the_palette_closes_menus() {
     assert!(a.palette.is_some() && !painted(&mut a).iter().any(|t| t.contains("Save As…")));
 }
 
+#[cfg(unix)]
 #[test]
 fn deleting_a_workspace_names_what_will_end() {
     let d = tempfile::tempdir().unwrap();
@@ -1217,7 +1227,7 @@ fn html_previews_are_interactive() {
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
     let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
-    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    let home = real(s.dir.join("home"));
     let local = d.path().join("site");
     std::fs::create_dir(&local).unwrap();
     a.join(&id);
@@ -1225,7 +1235,7 @@ fn html_previews_are_interactive() {
     let none = egui::Modifiers::NONE;
     let ctrl = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
     // The same on this computer and on a server.
-    for (dir, machine) in [(std::fs::canonicalize(&local).unwrap(), MachineId::local()), (home, id.clone())] {
+    for (dir, machine) in [(real(&local), MachineId::local()), (home, id.clone())] {
         std::fs::write(dir.join("page.html"), PAGE).unwrap();
         std::fs::write(dir.join("app.js"), SCRIPT).unwrap();
         let l = Location::new(machine, dir.join("page.html").to_str().unwrap());
@@ -1314,12 +1324,13 @@ fn servers_ask_in_their_own_name() {
     assert_eq!(rx.try_recv().unwrap().unwrap()[0].expose(), "1234");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_repository_runs_its_programs_only_with_consent() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("repo");
     std::fs::create_dir(&dir).unwrap();
-    let ran = std::fs::canonicalize(d.path()).unwrap().join("ran");
+    let ran = real(d.path()).join("ran");
     let sh = format!("git init -q; echo a > f.txt; git add f.txt; git -c user.name=a -c user.email=a@b commit -qm one; echo b > f.txt; git config filter.x.clean 'touch {}; cat'; echo '* filter=x' > .git/info/attributes", ran.display());
     assert!(std::process::Command::new("sh").args(["-ec", &sh]).current_dir(&dir).status().unwrap().success());
     let mut a = start(d.path());
@@ -1370,6 +1381,7 @@ fn a_repository_runs_its_programs_only_with_consent() {
     assert!(!other.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn links_to_other_places_are_copied_only_on_request() {
     let d = tempfile::tempdir().unwrap();
@@ -1396,6 +1408,7 @@ fn links_to_other_places_are_copied_only_on_request() {
     assert_eq!(std::fs::read(test.join("to/src copy/notes")).unwrap(), b"p");
 }
 
+#[cfg(unix)]
 #[test]
 fn programs_in_a_terminal_ask_for_the_clipboard() {
     let d = tempfile::tempdir().unwrap();
@@ -1475,16 +1488,17 @@ fn documents_ask_for_files_outside_of_their_folder() {
     assert!(a.trusts("latex", &top, &[]) && !a.trusts("latex", &top.parent().unwrap(), &[]) && !a.trusts("page", &top, &[]));
 }
 
+#[cfg(unix)]
 #[test]
 fn pages_read_only_what_belongs_to_them() {
     let d = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(d.path()).unwrap();
+    let base = real(d.path());
     let put = |p: &str| { let p = base.join(p); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "x").unwrap(); };
     for p in ["site/pages/a.js", "site/pages/sub/b.js", "site/pages/.env", "site/pages/.git/config", "site/pages/server.key", "site/pages/id_rsa", "site/css/a.css", "site/.aws/credentials", "outside.txt"] { put(p); }
     for (to, at) in [("../../outside.txt", "site/pages/up.txt"), (".env", "site/pages/plain.txt"), ("../css/a.css", "site/pages/near.css")] { std::os::unix::fs::symlink(to, base.join(at)).unwrap(); }
     let a = start(d.path());
     let m = a.engine.machine(&MachineId::local());
-    let p = |s: &str| base.join(s).to_str().unwrap().to_owned();
+    let p = |s: &str| relay_core::path::from_native(&base.join(s));
     let (tx, asked) = std::sync::mpsc::channel();
     let got = |f: &relay_preview::Fetch, path: &str| { let (tx, rx) = std::sync::mpsc::channel(); f(p(path), Box::new(move |r| tx.send(r.is_some()).unwrap())); rx.recv_timeout(Duration::from_secs(10)).unwrap() };
     let rt = a.engine.rt.handle().clone();
@@ -1525,7 +1539,7 @@ fn a_page_may_read_the_workspace_once_that_is_allowed() {
 fn write(a: &mut App, s: &str) { a.edit(|b| b.insert(s, relay_core::buffer::Group::Single)); }
 /// Opens a file and returns its document and tab.
 fn opened(a: &mut App, p: &Path) -> (u64, u64) {
-    let l = Location::local(std::fs::canonicalize(p).unwrap().to_str().unwrap());
+    let l = local(&real(p));
     a.open(l.clone());
     until(a, "the file", |a| a.location() == Some(&l) && a.doc().is_some_and(|d| d.d.base.is_some()));
     (a.doc_id().unwrap(), a.tab().unwrap().id)
@@ -1571,7 +1585,7 @@ fn what_follows_a_save_is_forgotten_if_there_is_none() {
     press(&mut a, egui::Key::Escape);
     assert!(a.dialogs.is_empty());
     // A later save closes nothing.
-    let to = Location::local(std::fs::canonicalize(d.path()).unwrap().join("n.txt").to_str().unwrap());
+    let to = local(&real(d.path()).join("n.txt"));
     a.save_to(id, to.clone(), vec![]);
     until(&mut a, "the save", |a| a.docs.get(&id).is_some_and(|d| !d.d.dirty()));
     for _ in 0..3 { frame(&mut a); }
@@ -1610,7 +1624,7 @@ fn unsaved_text_goes_only_when_the_user_says_so() {
     opened(&mut a, &d.path().join("gone"));
     a.shutdown();
     drop(a);
-    let gone = std::fs::canonicalize(d.path()).unwrap().join("gone");
+    let gone = real(d.path()).join("gone");
     std::fs::remove_file(&gone).unwrap();
 
     let mut a = start(d.path());
@@ -1627,10 +1641,10 @@ fn unsaved_text_goes_only_when_the_user_says_so() {
 #[test]
 fn replacing_a_file_keeps_it_or_does_nothing() {
     let d = tempfile::tempdir().unwrap();
-    let dir = std::fs::canonicalize(d.path()).unwrap();
+    let dir = real(d.path());
     for (n, t) in [("mine", "mine"), ("other", "other"), ("third", "third")] { std::fs::write(dir.join(n), t).unwrap(); }
     std::fs::write(dir.join("big"), vec![b'x'; (1 << 20) + 1]).unwrap();
-    let at = |n: &str| Location::local(dir.join(n).to_str().unwrap());
+    let at = |n: &str| local(&dir.join(n));
     let mut a = start(d.path());
     let (id, _) = opened(&mut a, &dir.join("mine"));
     write(&mut a, "new ");
@@ -1697,7 +1711,7 @@ fn only_what_was_found_is_replaced() {
     search(&mut a, &|s| s.query.regex = false);
     push(&mut a, "Replace All");
     frame(&mut a);
-    let text = std::fs::canonicalize(&dir).unwrap().join("a").display().to_string();
+    let text = real(&dir).join("a").display().to_string().replace('\\', "/");
     assert!(says(&mut a, &text) && says(&mut a, "in 1 file:"), "{:?}", painted(&mut a));
     // Changed behind the question, too, it is the one that was shown.
     search(&mut a, &|s| { s.query.text = "two".into(); s.with = "Y".into(); });
@@ -1749,7 +1763,7 @@ fn no_copies_are_kept_where_none_are_wanted() {
     a.settings.local_history = true;
     // For one server.
     let Some((s, m)) = add_server(&mut a, d.path(), "alpha") else { return };
-    let f = std::fs::canonicalize(s.dir.join("home")).unwrap().join("s.txt");
+    let f = real(s.dir.join("home")).join("s.txt");
     std::fs::write(&f, "secret").unwrap();
     a.engine.put_host(HostProfile { no_copies: true, ..a.engine.host("alpha").unwrap() }).unwrap();
     a.join(&m);

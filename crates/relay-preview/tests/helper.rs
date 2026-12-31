@@ -11,6 +11,7 @@ fn frame(rx: &mpsc::Receiver<Event>, ok: impl Fn(&[u8]) -> bool) {
     let t = Instant::now();
     loop { match rx.recv_timeout(Duration::from_secs(30).saturating_sub(t.elapsed())).expect("no frame") { Event::Frame { width, rgba, .. } if width == 300 && ok(&rgba) => return, Event::Failed(e) => panic!("{e}"), _ => {} } }
 }
+#[cfg(unix)]
 fn failed(rx: &mpsc::Receiver<Event>) -> String {
     let t = Instant::now();
     loop { if let Event::Failed(e) = rx.recv_timeout(Duration::from_secs(40).saturating_sub(t.elapsed())).expect("no failure") { return e; } }
