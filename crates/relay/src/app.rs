@@ -55,7 +55,7 @@ pub struct Doc {
     /// The content has not been fetched yet; otherwise an empty document is new.
     waiting: bool,
     checking: bool,
-    resave: bool,
+    pub resave: bool,
     after_save: Option<Action>,
     pub merge: Option<MergeUi>,
     /// A merge put aside with its choices.
@@ -107,7 +107,14 @@ pub struct How {
 }
 
 pub struct Toast { pub text: String, pub error: bool, pub until: Instant }
-pub struct Transfer { pub id: u64, pub label: String, pub progress: Arc<Progress> }
+pub struct Transfer {
+    pub id: u64,
+    pub label: String,
+    pub progress: Arc<Progress>,
+    /// Files whose place is about to change.
+    pub moving: Vec<Location>,
+    pub since: Instant,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -635,7 +642,9 @@ impl App {
     pub fn save(&mut self, id: DocId) {
         self.keep_doc(id);
         let Some(d) = self.docs.get_mut(&id) else { return };
-        if d.d.saving { d.resave = true; return; }
+        let moving = d.d.location.clone().is_some_and(|l| self.is_moving(&l));
+        let d = self.docs.get_mut(&id).unwrap();
+        if d.d.saving || moving { d.resave = true; return; }
         if d.merge.is_some() { return self.info("Resolve or postpone the merge first."); }
         if d.d.conflict.is_some() { return self.open_merge(id); }
         let Some(l) = d.d.location.clone() else { return self.save_as(id) };
@@ -753,17 +762,23 @@ impl App {
     pub fn check(&mut self, id: DocId, force: bool) {
         let Some(d) = self.docs.get_mut(&id) else { return };
         let Some(l) = d.d.location.clone() else { return };
+        if self.is_moving(&l) { return; }
+        let d = self.docs.get_mut(&id).unwrap();
         if d.checking || d.d.saving || (!force && d.checked.elapsed() < Duration::from_secs(1)) || !self.engine.state(&l.machine).online() { return; }
         d.checking = true;
         d.checked = Instant::now();
         let known = d.d.base.as_ref().map(|b| (b.stat.mtime, b.stat.size));
         let (m, limit) = (self.engine.machine(&l.machine), self.settings.max_file_mb << 20);
+        let place = l.clone();
         self.task(async move {
             if !force && let Ok(s) = m.stat(&l.path).await && Some((s.mtime, s.size)) == known { return None; }
             Some(sync::load(&*m, &l.path, limit).await)
         }, move |a, r| {
             let Some(d) = a.docs.get_mut(&id) else { return };
             d.checking = false;
+            // The file may have been moved since.
+            if d.d.location.as_ref() != Some(&place) || a.is_moving(&place) { return; }
+            let d = a.docs.get_mut(&id).unwrap();
             let Some(r) = r else { return };
             // Content that arrives for the first time is not a change.
             let (was_dirty, first) = (d.d.dirty(), d.d.base.is_none());

@@ -44,9 +44,11 @@ fn until(a: &mut App, what: &str, f: impl Fn(&App) -> bool) {
 fn shows(a: &App, l: &str) -> bool { sidebar::outline(a).iter().any(|r| r.trim() == l) }
 
 /// Every piece of text in the window.
-fn painted(a: &mut App) -> Vec<String> {
-    fn collect(s: &egui::Shape, v: &mut Vec<String>) {
-        match s { egui::Shape::Text(t) => v.push(t.galley.text().to_owned()), egui::Shape::Vec(s) => s.iter().for_each(|s| collect(s, v)), _ => {} }
+fn painted(a: &mut App) -> Vec<String> { texts(a).into_iter().map(|t| t.0).collect() }
+/// The same, with places.
+fn texts(a: &mut App) -> Vec<(String, egui::Rect)> {
+    fn collect(s: &egui::Shape, v: &mut Vec<(String, egui::Rect)>) {
+        match s { egui::Shape::Text(t) => v.push((t.galley.text().to_owned(), t.visual_bounding_rect())), egui::Shape::Vec(s) => s.iter().for_each(|s| collect(s, v)), _ => {} }
     }
     let mut v = Vec::new();
     for s in output(a, vec![]).shapes { collect(&s.shape, &mut v); }
@@ -732,7 +734,7 @@ fn terminals_copy_and_paste() {
     assert!(asked(&o) && a.ws.layout.terminal);
     assert_eq!(text(&a), before, "the key itself types nothing");
     // Ctrl+C interrupts, even with a selection.
-    a.ctx.input_mut(|i| i.modifiers = ctrl);
+    input(&mut a, vec![Event::ModifiersChanged(ctrl)]);
     pointer(&mut a, from, Some(true));
     for i in 1..=4 { pointer(&mut a, from + (to - from) * (i as f32 / 4.0), None); }
     pointer(&mut a, to, Some(false));
@@ -778,4 +780,169 @@ fn servers_offer_three_ways_to_sign_in() {
 
 fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(d).unwrap().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
+}
+
+/// The middle of a row of the explorer.
+fn row(a: &mut App, name: &str) -> egui::Pos2 {
+    let t = texts(a);
+    t.iter().find(|t| t.0 == name && t.1.min.x < 200.0).unwrap_or_else(|| panic!("{name} is not in {t:?}")).1.center()
+}
+fn click(a: &mut App, p: egui::Pos2, modifiers: egui::Modifiers) {
+    for pressed in [true, false] { input(a, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(p), egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers }]); }
+    input(a, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+}
+fn drag_file(a: &mut App, from: &str, to: &str) {
+    let (from, to) = (row(a, from), row(a, to));
+    pointer(a, from, None);
+    pointer(a, from, Some(true));
+    for i in 1..=4 { pointer(a, from + (to - from) * (i as f32 / 4.0), None); }
+    pointer(a, to, None);
+    pointer(a, to, Some(false));
+    frame(a);
+}
+fn chosen(a: &App) -> Vec<&str> { a.tree.selected.iter().map(|l| l.name()).collect() }
+fn root(a: &mut App, dir: &Path) -> Location {
+    let l = Location::local(std::fs::canonicalize(dir).unwrap().to_str().unwrap());
+    a.add_root(l.clone());
+    l
+}
+
+#[test]
+fn dropped_files_move_within_a_machine() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let test = d.path().join("test");
+    files(&test, &["test1.txt", "test2.txt", "test3.txt", "twin.txt"]);
+    files(&test.join("ex"), &["twin.txt"]);
+    files(&test.join("dir/deep"), &["inner.txt"]);
+    files(&d.path().join("second"), &["other.txt"]);
+    let l = root(&mut a, &test);
+    let second = root(&mut a, &d.path().join("second"));
+    until(&mut a, "both folders", |a| shows(a, "test3.txt") && shows(a, "other.txt"));
+
+    // An open file with unsaved text moves along.
+    a.open(l.join("test1.txt"));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
+    let doc = a.doc_id().unwrap();
+    a.edit(|b| b.insert("unsaved ", relay_core::buffer::Group::Single));
+    drag_file(&mut a, "test1.txt", "ex");
+    assert!(a.dialogs.is_empty(), "no question within a machine");
+    let to = l.join("ex/test1.txt");
+    until(&mut a, "the move", |a| a.docs[&doc].d.location.as_ref() == Some(&to) && !shows(a, "test1.txt"));
+    assert!(!test.join("test1.txt").exists());
+    assert_eq!(a.docs[&doc].d.buffer.text(), "unsaved text of test1.txt\n");
+    commands::run(&mut a, Cmd::Save);
+    until(&mut a, "saving at the new place", |a| !a.docs[&doc].d.dirty());
+    assert_eq!(std::fs::read_to_string(test.join("ex/test1.txt")).unwrap(), "unsaved text of test1.txt\n");
+    assert!(!test.join("test1.txt").exists());
+
+    // Several at once, selected with Ctrl and Shift, to another root.
+    let none = egui::Modifiers::NONE;
+    let p = row(&mut a, "dir"); click(&mut a, p, none);
+    until(&mut a, "the subfolder", |a| shows(a, "deep"));
+    let p = row(&mut a, "test3.txt"); click(&mut a, p, egui::Modifiers::COMMAND | egui::Modifiers::CTRL);
+    assert_eq!(chosen(&a), ["dir", "test3.txt"]);
+    let p = row(&mut a, "test2.txt"); click(&mut a, p, egui::Modifiers::COMMAND | egui::Modifiers::CTRL);
+    let p = row(&mut a, "test3.txt"); click(&mut a, p, egui::Modifiers::SHIFT);
+    assert_eq!(chosen(&a), ["test2.txt", "test3.txt"]);
+    drag_file(&mut a, "test2.txt", "second");
+    until(&mut a, "both files", |a| ["test2.txt", "test3.txt"].iter().all(|n| second.path.as_str() != "" && d.path().join("second").join(n).exists() && !test.join(n).exists()) && a.transfers.is_empty());
+    assert!(a.dialogs.is_empty());
+
+    // An open folder stays open where it goes.
+    until(&mut a, "the list", |a| shows(a, "test2.txt"));
+    drag_file(&mut a, "dir", "second");
+    until(&mut a, "the folder", |a| !test.join("dir").exists() && a.ws.layout.expanded.contains(&second.join("dir")));
+    until(&mut a, "its content", |a| a.transfers.is_empty() && shows(a, "deep"));
+    // Not into itself.
+    until(&mut a, "rest", |a| a.transfers.is_empty());
+    drag_file(&mut a, "dir", "deep");
+    a.transfer(vec![second.join("dir")], second.join("dir/deep"), true);
+    until(&mut a, "nothing", |a| a.transfers.is_empty());
+    assert!(d.path().join("second/dir/deep/inner.txt").exists());
+
+    // A name that is taken: nothing is replaced, and both can be kept.
+    drag_file(&mut a, "twin.txt", "ex");
+    until(&mut a, "the question", |a| !a.dialogs.is_empty());
+    assert_eq!(std::fs::read_to_string(test.join("ex/twin.txt")).unwrap(), "text of twin.txt\n");
+    assert!(test.join("twin.txt").exists() && painted(&mut a).contains(&"Keep Both".to_owned()));
+    press(&mut a, egui::Key::Enter);
+    until(&mut a, "the second name", |a| test.join("ex/twin copy.txt").exists() && a.transfers.is_empty());
+    assert!(!test.join("twin.txt").exists());
+
+    // Without permission, everything stays and the reason is shown.
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 { return; }
+    let fixed = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(test.join("ex"), fixed).unwrap();
+    a.toasts.clear();
+    a.transfer(vec![second.join("other.txt")], l.join("ex"), true);
+    until(&mut a, "the reason", |a| a.toasts.iter().any(|t| t.text.contains("permission denied")));
+    assert!(d.path().join("second/other.txt").exists());
+    std::fs::set_permissions(test.join("ex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Nor into a folder that is read-only in Relay.
+    a.ws.member_mut(&MachineId::local()).roots[0].read_only = true;
+    a.transfer(vec![second.join("other.txt")], l.join("ex"), true);
+    assert!(a.transfers.is_empty() && d.path().join("second/other.txt").exists());
+}
+
+#[test]
+fn dropped_files_ask_between_machines() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let (t, two) = add_server(&mut a, d.path(), "beta").unwrap();
+    let (home, other) = (std::fs::canonicalize(s.dir.join("home")).unwrap(), std::fs::canonicalize(t.dir.join("home")).unwrap());
+    std::fs::create_dir(home.join("inbox")).unwrap();
+    std::fs::create_dir(other.join("outbox")).unwrap();
+    std::fs::write(home.join("here.txt"), "remote").unwrap();
+    let test = d.path().join("test");
+    files(&test, &["a.txt", "b.txt"]);
+    files(&test.join("pack/sub"), &["c.txt"]);
+    root(&mut a, &test);
+    a.join(&id);
+    a.join(&two);
+    until(&mut a, "both servers", |a| shows(a, "inbox") && shows(a, "outbox") && shows(a, "a.txt"));
+
+    // On one server, files move without a question.
+    drag_file(&mut a, "here.txt", "inbox");
+    assert!(a.dialogs.is_empty());
+    until(&mut a, "the remote move", |_| home.join("inbox/here.txt").exists() && !home.join("here.txt").exists());
+
+    drag_file(&mut a, "a.txt", "inbox");
+    let text = painted(&mut a);
+    for b in ["Copy", "Move", "Cancel"] { assert!(text.contains(&b.to_owned()), "{b}"); }
+    press(&mut a, egui::Key::Escape);
+    assert!(a.dialogs.is_empty() && a.transfers.is_empty() && !home.join("inbox/a.txt").exists());
+
+    let choose = |a: &mut App, what: &str| {
+        for _ in 0..2 { frame(a); }
+        let p = texts(a).into_iter().find(|t| t.0 == what).unwrap().1.center();
+        click(a, p, egui::Modifiers::NONE);
+    };
+    drag_file(&mut a, "a.txt", "inbox");
+    choose(&mut a, "Copy");
+    until(&mut a, "the copy", |a| home.join("inbox/a.txt").exists() && a.transfers.is_empty());
+    assert!(test.join("a.txt").exists());
+
+    // Moved together with a document that has unsaved text.
+    let l = Location::local(std::fs::canonicalize(&test).unwrap().to_str().unwrap());
+    a.open(l.join("b.txt"));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
+    let doc = a.doc_id().unwrap();
+    a.edit(|b| b.insert("unsaved ", relay_core::buffer::Group::Single));
+    a.tree.selected = vec![l.join("b.txt"), l.join("pack")];
+    drag_file(&mut a, "b.txt", "inbox");
+    choose(&mut a, "Move");
+    until(&mut a, "the move", |a| a.transfers.is_empty() && a.docs[&doc].d.location.as_ref().unwrap().machine == id);
+    assert!(home.join("inbox/pack/sub/c.txt").exists() && !test.join("pack").exists() && !test.join("b.txt").exists());
+    assert_eq!(std::fs::read_to_string(home.join("inbox/b.txt")).unwrap(), "text of b.txt\n");
+    commands::run(&mut a, Cmd::Save);
+    until(&mut a, "saving on the server", |a| !a.docs[&doc].d.dirty());
+    assert_eq!(std::fs::read_to_string(home.join("inbox/b.txt")).unwrap(), "unsaved text of b.txt\n");
+
+    // From one server to the other.
+    a.transfer(vec![Location::new(id.clone(), home.join("inbox").to_str().unwrap())], Location::new(two.clone(), other.join("outbox").to_str().unwrap()), true);
+    until(&mut a, "the other server", |a| a.docs[&doc].d.location.as_ref().unwrap().machine == two);
+    assert!(other.join("outbox/inbox/pack/sub/c.txt").exists() && !home.join("inbox").exists());
 }

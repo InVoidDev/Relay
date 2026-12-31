@@ -19,7 +19,49 @@ impl Progress {
     }
 }
 
-enum Item { Dir(String), File { rel: String, size: u64, mode: Option<u32> } }
+/// Something to copy, as it was when it was looked at.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Item { Dir(String), File { rel: String, size: u64, mode: Option<u32>, mtime: u64 } }
+
+fn at(base: &str, rel: &str) -> String { if rel.is_empty() { base.to_owned() } else { crate::path::join(base, rel) } }
+
+/// Everything below `from`, folders before their contents.
+async fn walk(src: &dyn Machine, from: &str, p: &Progress) -> FsResult<Vec<Item>> {
+    let file = |rel: String, s: Stat| Item::File { rel, size: s.size, mode: s.mode, mtime: s.mtime };
+    let top = src.stat(from).await?;
+    if top.kind != Kind::Dir { return Ok(vec![file(String::new(), top)]); }
+    let (mut items, mut stack) = (Vec::new(), vec![String::new()]);
+    while let Some(rel) = stack.pop() {
+        check(p)?;
+        let mut files = Vec::new();
+        for e in src.list(&at(from, &rel)).await? {
+            let r = at(&rel, &e.name);
+            let r = if rel.is_empty() { e.name.clone() } else { r };
+            match e.kind {
+                // Following directory links could loop or escape the tree.
+                Kind::Dir if e.symlink => return Err(FsError::Other(format!("{r} is a link to a folder, which cannot be copied"))),
+                Kind::Dir => stack.push(r),
+                Kind::File => files.push(r),
+                Kind::Other => return Err(FsError::Other(format!("{r} is not a regular file"))),
+            }
+        }
+        items.push(Item::Dir(rel));
+        for part in files.chunks(32) {
+            check(p)?;
+            let stats = futures::future::join_all(part.iter().map(|r| async move { src.stat(&at(from, r)).await })).await;
+            for (r, s) in part.iter().zip(stats) { items.push(file(r.clone(), s?)); }
+        }
+    }
+    Ok(items)
+}
+
+/// Whether `to` would be inside the folder `from`, also by way of links.
+async fn inside(m: &dyn Machine, from: &str, to: &str) -> FsResult<bool> {
+    if crate::path::is_within(to, from) { return Ok(true); }
+    let (Some(a), Some(b)) = (crate::path::parent(from), crate::path::parent(to)) else { return Ok(true) };
+    let (a, b) = (m.canonicalize(a).await?, m.canonicalize(b).await?);
+    Ok(crate::path::is_within(&b, &crate::path::join(&a, crate::path::name(from))))
+}
 
 /// A name that does not exist yet in `dir`: `a.txt`, `a copy.txt`, `a copy 2.txt`.
 pub async fn free_name(m: &dyn Machine, dir: &str, name: &str) -> FsResult<String> {
@@ -32,45 +74,23 @@ pub async fn free_name(m: &dyn Machine, dir: &str, name: &str) -> FsResult<Strin
 /// Copies `from` to the new path `to`. Data written so far is removed when
 /// the copy fails or is cancelled; the source is never touched.
 pub async fn copy(src: Arc<dyn Machine>, from: &str, dst: Arc<dyn Machine>, to: &str, p: &Progress) -> FsResult<()> {
-    if src.id() == dst.id() && crate::path::is_within(to, from) {
-        return Err(FsError::Other("cannot copy a folder into itself".into()));
+    copy_items(&*src, from, &*dst, to, p).await.map(|_| ())
+}
+
+async fn copy_items(src: &dyn Machine, from: &str, dst: &dyn Machine, to: &str, p: &Progress) -> FsResult<Vec<Item>> {
+    if src.id() == dst.id() && inside(src, from, to).await? {
+        return Err(FsError::Other("a folder cannot be put into itself".into()));
     }
     if dst.stat(to).await.is_ok() { return Err(FsError::Exists); }
-    let top = src.stat(from).await?;
-    let mut items = Vec::new();
-    if top.kind == Kind::Dir {
-        let mut stack = vec![String::new()];
-        while let Some(rel) = stack.pop() {
-            check(p)?;
-            let abs = if rel.is_empty() { from.to_owned() } else { crate::path::join(from, &rel) };
-            items.push(Item::Dir(rel.clone()));
-            for e in src.list(&abs).await? {
-                let r = if rel.is_empty() { e.name.clone() } else { crate::path::join(&rel, &e.name) };
-                match e.kind {
-                    // Following directory links could loop or escape the tree.
-                    Kind::Dir if e.symlink => return Err(FsError::Other(format!("{r} is a link to a folder, which cannot be copied"))),
-                    Kind::Dir => stack.push(r),
-                    Kind::File => {
-                        p.total.fetch_add(e.size, Ordering::Relaxed);
-                        let mode = src.stat(&crate::path::join(from, &r)).await?.mode;
-                        items.push(Item::File { rel: r, size: e.size, mode });
-                    }
-                    Kind::Other => return Err(FsError::Other(format!("{r} is not a regular file"))),
-                }
-            }
-        }
-    } else {
-        p.total.fetch_add(top.size, Ordering::Relaxed);
-        items.push(Item::File { rel: String::new(), size: top.size, mode: top.mode });
-    }
+    let items = walk(src, from, p).await?;
+    p.total.fetch_add(items.iter().map(|i| if let Item::File { size, .. } = i { *size } else { 0 }).sum(), Ordering::Relaxed);
     let mut created = false;
     let r = async {
         for i in &items {
             check(p)?;
-            let at = |base: &str, rel: &str| if rel.is_empty() { base.to_owned() } else { crate::path::join(base, rel) };
             match i {
                 Item::Dir(rel) => { dst.mkdir(&at(to, rel)).await?; created = true; }
-                Item::File { rel, size, mode } => {
+                Item::File { rel, size, mode, .. } => {
                     let mut r = src.open_read(&at(from, rel)).await?;
                     let target = at(to, rel);
                     let mut w = dst.open_write_new(&target, *mode).await?;
@@ -98,19 +118,34 @@ pub async fn copy(src: Arc<dyn Machine>, from: &str, dst: Arc<dyn Machine>, to: 
         Ok(())
     }.await;
     if r.is_err() && created { let _ = dst.remove_tree(to).await; }
-    r
+    r.map(|()| items)
 }
 
-/// Moves by renaming when possible, or else copies, then deletes the source.
+/// Moves by renaming when possible. Otherwise copies, and deletes the source
+/// only if it still is what was copied.
 pub async fn relocate(src: Arc<dyn Machine>, from: &str, dst: Arc<dyn Machine>, to: &str, p: &Progress) -> FsResult<()> {
     if src.id() == dst.id() {
+        if inside(&*src, from, to).await? { return Err(FsError::Other("a folder cannot be put into itself".into())); }
         match src.rename(from, to).await {
             Err(FsError::Other(_)) => {} // for example across filesystems
             r => return r,
         }
     }
-    copy(src.clone(), from, dst, to, p).await?;
-    src.remove_tree(from).await
+    let copied = copy_items(&*src, from, &*dst, to, p).await?;
+    remove_copied(&*src, from, copied, &*dst, to, p).await
+}
+
+async fn remove_copied(src: &dyn Machine, from: &str, mut copied: Vec<Item>, dst: &dyn Machine, to: &str, p: &Progress) -> FsResult<()> {
+    let kept = |why: &str| FsError::Other(format!("copied to {to}, but the original was kept: {why}"));
+    let mut now = match walk(src, from, p).await {
+        Ok(v) => v,
+        Err(e) if p.cancel.load(Ordering::Relaxed) => { let _ = dst.remove_tree(to).await; return Err(e); }
+        Err(e) => return Err(kept(&e.to_string())),
+    };
+    copied.sort();
+    now.sort();
+    if now != copied { return Err(kept("it changed in the meantime")); }
+    src.remove_tree(from).await.map_err(|e| FsError::Other(format!("copied to {to}, but the original could not be deleted: {e}")))
 }
 
 fn check(p: &Progress) -> FsResult<()> {
@@ -136,6 +171,22 @@ mod tests {
         assert_eq!(free_name(&*m, &p("a/b"), "f.txt").await.unwrap(), "f copy.txt");
         relocate(m.clone(), &p("a"), m.clone(), &p("moved"), &pr).await.unwrap();
         assert!(!d.path().join("a").exists());
+        // By way of a link, a folder must not end up in itself either.
+        std::fs::create_dir(p("moved/in")).unwrap();
+        std::os::unix::fs::symlink(p("moved/in"), p("way")).unwrap();
+        assert!(relocate(m.clone(), &p("moved"), m.clone(), &p("way/x"), &pr).await.is_err());
+        assert!(copy(m.clone(), &p("moved"), m.clone(), &p("way/x"), &pr).await.is_err());
+        assert!(d.path().join("moved/b/f.txt").exists());
+        // The original is only deleted as long as it is what was copied.
+        let items = copy_items(&*m, &p("moved"), &*m, &p("other"), &pr).await.unwrap();
+        std::fs::write(p("moved/late"), "x").unwrap();
+        let e = remove_copied(&*m, &p("moved"), items, &*m, &p("other"), &pr).await.unwrap_err();
+        assert!(e.to_string().contains("changed"), "{e}");
+        assert!(d.path().join("moved/late").exists() && d.path().join("moved/b/f.txt").exists());
+        let items = copy_items(&*m, &p("moved"), &*m, &p("again"), &pr).await.unwrap();
+        remove_copied(&*m, &p("moved"), items, &*m, &p("again"), &pr).await.unwrap();
+        assert!(!d.path().join("moved").exists());
+        std::fs::rename(p("again"), p("moved")).unwrap();
         pr.cancel.store(true, Ordering::Relaxed);
         assert!(copy(m.clone(), &p("moved"), m, &p("d"), &pr).await.is_err());
         assert!(!d.path().join("d").exists());

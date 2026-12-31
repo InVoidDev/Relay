@@ -11,7 +11,7 @@ use relay_core::vault::Secret;
 use relay_core::{Location, MachineId, path};
 use tokio::sync::oneshot;
 
-type Button = (String, Box<dyn FnOnce(&mut App) + Send>);
+pub type Button = (String, Box<dyn FnOnce(&mut App) + Send>);
 
 pub enum Dialog {
     Confirm { title: String, text: String, buttons: Vec<Button> },
@@ -362,7 +362,8 @@ pub fn toasts(a: &mut App) {
     egui::Area::new(egui::Id::unique("toasts")).order(egui::Order::Foreground).anchor(Align2::RIGHT_BOTTOM, vec2(-12.0, -34.0)).show(&ctx, |ui| {
         ui.set_max_width(380.0);
         let frame = |c| egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.0, c)).corner_radius(5.0).inner_margin(9.0);
-        for x in &a.transfers {
+        // Most are over before anybody could read this.
+        for x in a.transfers.iter().filter(|x| x.since.elapsed().as_millis() > 300) {
             frame(t.border).show(ui, |ui| {
                 ui.set_width(340.0);
                 ui.horizontal(|ui| { ui.label(&x.label); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.small_button("Cancel").clicked() { cancel = Some(x.id); }); });
