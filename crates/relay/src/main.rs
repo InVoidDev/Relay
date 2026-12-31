@@ -6,6 +6,7 @@
 mod app;
 mod commands;
 mod dialogs;
+mod drag;
 mod editor;
 mod find;
 mod fonts;

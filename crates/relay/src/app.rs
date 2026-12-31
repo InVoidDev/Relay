@@ -78,12 +78,19 @@ impl Tab {
 }
 
 /// Indices of panes change when others close; `id` does not.
-pub struct Pane { pub id: u64, pub tabs: Vec<Tab>, pub active: usize }
+pub struct Pane {
+    pub id: u64,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    /// How far the tab bar is scrolled, and the tab last brought into view.
+    pub scroll: f32,
+    pub shown: u64,
+}
 
 impl Default for Pane {
     fn default() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), tabs: vec![], active: 0 }
+        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), tabs: vec![], active: 0, scroll: 0.0, shown: 0 }
     }
 }
 
@@ -162,6 +169,7 @@ pub struct App {
     pub split: Split,
     pub pane_area: Area,
     pub hunk_popup: Option<(DocId, usize, egui::Pos2)>,
+    pub drag: Option<crate::drag::Drag>,
     /// Commands chosen while the interface was being drawn.
     pub deferred: Vec<Cmd>,
     pub frame_start: Instant,
@@ -196,7 +204,7 @@ impl App {
             terms: vec![], term_active: 0, term_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), latex: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
-            last_activity: now, quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, deferred: vec![], frame_start: now,
+            last_activity: now, quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
             #[cfg(test)]
             on_ask: None,
         };

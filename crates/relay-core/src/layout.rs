@@ -52,11 +52,14 @@ impl Split {
 
     /// Divides one pane in two; all others keep their place. The new pane gets
     /// index `new` and follows the old one.
-    pub fn split(&mut self, pane: usize, rows: bool, new: usize) {
+    pub fn split(&mut self, pane: usize, rows: bool, new: usize) { self.insert(pane, rows, new, false); }
+    /// Like `split`; with `before` the new pane is above or left of the old one.
+    pub fn insert(&mut self, pane: usize, rows: bool, new: usize, before: bool) {
         let same = matches!((&*self, rows), (Split::Columns(_), false) | (Split::Rows(_), true));
         match self {
             Split::Pane(i) if *i == pane => {
-                let c = vec![(0.5, Split::Pane(pane)), (0.5, Split::Pane(new))];
+                let mut c = vec![(0.5, Split::Pane(pane)), (0.5, Split::Pane(new))];
+                if before { c.reverse(); }
                 *self = if rows { Split::Rows(c) } else { Split::Columns(c) };
             }
             Split::Pane(_) => {}
@@ -65,8 +68,8 @@ impl Split {
                 let at = c.iter().position(|c| c.1 == Split::Pane(pane)).filter(|_| same);
                 if let Some(i) = at {
                     c[i].0 /= 2.0;
-                    c.insert(i + 1, (c[i].0, Split::Pane(new)));
-                } else { for x in c { x.1.split(pane, rows, new); } }
+                    c.insert(if before { i } else { i + 1 }, (c[i].0, Split::Pane(new)));
+                } else { for x in c { x.1.insert(pane, rows, new, before); } }
             }
         }
     }
@@ -182,6 +185,18 @@ mod tests {
         s.split(0, false, 2);
         assert_eq!(s.place(ALL).0, [a(0., 0., 250., 600.), a(500., 0., 500., 600.), a(250., 0., 250., 600.)]);
         assert!(matches!(&s, Split::Columns(c) if c.len() == 3));
+    }
+
+    #[test]
+    fn a_pane_can_be_inserted_before_another() {
+        let mut s = Split::default();
+        s.insert(0, false, 1, true);
+        assert_eq!(s.panes(), [1, 0]);
+        s.insert(0, false, 2, true);
+        s.insert(0, true, 3, true);
+        assert_eq!(s.panes(), [1, 2, 3, 0]);
+        assert_eq!(s.place(ALL).0, [a(750., 300., 250., 300.), a(0., 0., 500., 600.), a(500., 0., 250., 600.), a(750., 0., 250., 300.)]);
+        assert!(s.is_valid(4));
     }
 
     #[test]

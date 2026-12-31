@@ -8,7 +8,7 @@ use crate::theme::Theme;
 use egui::{Align, Align2, Button, Color32, FontId, Layout, Panel, Rect, RichText, Sense, Ui, UiBuilder, pos2, vec2};
 use relay_core::MachineId;
 
-const TAB_H: f32 = 30.0;
+pub const TAB_H: f32 = 30.0;
 
 pub fn show(a: &mut App, ui: &mut Ui) {
     // Nothing behind a dialog may take the keyboard from it.
@@ -115,15 +115,22 @@ fn panes(a: &mut App, ui: &mut Ui, area: Rect, t: &Theme) {
         let on_edge = edges.iter().any(|e| edge_rect(e).contains(p)) || ui.ctx().layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background);
         if let Some(i) = areas.iter().position(|r| crate::panes::rect(*r).contains(p)).filter(|i| *i != a.pane && !on_edge) { a.pane = i; a.on_tab_shown(); }
     }
+    if let Some(d) = &mut a.drag { (d.target, d.bar) = (None, None); }
+    let mut bodies = Vec::new();
     for (i, r) in areas.iter().enumerate() {
         let mut r = crate::panes::rect(*r);
         // One pixel of border shows between panes.
         if r.max.x < area.max.x - 0.5 { r.max.x -= 1.0; }
         if r.max.y < area.max.y - 0.5 { r.max.y -= 1.0; }
         ui.scope_builder(UiBuilder::new().max_rect(r).id_salt(("pane", i)), |ui| { ui.set_clip_rect(r.intersect(ui.clip_rect())); pane(a, ui, i, r, t) });
+        let body = Rect::from_min_max(pos2(r.min.x, r.min.y + TAB_H), r.max);
+        bodies.push(body);
+        if a.drag.is_some() && a.panes.len() == n && let Some(p) = ui.input(|x| x.pointer.latest_pos()) { crate::drag::over_body(a, i, body, p); }
         // A tab or pane was closed: the areas computed above are out of date.
         if a.panes.len() != n { ui.ctx().request_discard("panes changed"); return; }
     }
+    crate::drag::finish(a, ui, &bodies, t);
+    if a.panes.len() != n { ui.ctx().request_discard("panes changed"); return; }
     for (i, e) in edges.iter().enumerate() {
         let resp = ui.interact(edge_rect(e), egui::Id::unique(("edge", i)), Sense::drag());
         if resp.hovered() || resp.dragged() {
@@ -262,9 +269,6 @@ fn hunk_popup(a: &mut App, ui: &mut Ui, id: u64, t: &Theme) {
 
 // ---- tabs ---------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-struct DragTab(u64);
-
 fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
     ui.painter().rect_filled(bar, 0.0, t.chrome);
     let active = a.panes[pane].active;
@@ -301,12 +305,44 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
     let total: f32 = natural.iter().sum();
     let k = if total > strip.width() { (strip.width() / total).max(0.45) } else { 1.0 };
     let widths: Vec<f32> = natural.iter().map(|w| w * k).collect();
-    // Keep the active tab in view when they do not all fit.
-    let end: f32 = widths.iter().take(active + 1).sum();
-    let mut x = strip.min.x - (end - strip.width()).max(0.0);
+    // The wheel moves a bar that is too long; a newly active tab comes into view.
+    let (pointer, wheel) = ui.input(|i| (i.pointer.latest_pos(), i.smooth_scroll_delta()));
+    let within = pointer.is_some_and(|p| bar.contains(p)) && ui.ctx().layer_id_at(pointer.unwrap()).is_none_or(|l| l.order == egui::Order::Background);
+    let max = (widths.iter().sum::<f32>() - strip.width()).max(0.0);
+    let id = info.get(active).map_or(0, |i| i.0);
+    let p2 = &mut a.panes[pane];
+    if within { p2.scroll -= wheel.x + wheel.y; }
+    if p2.shown != id {
+        p2.shown = id;
+        let start: f32 = widths.iter().take(active).sum();
+        p2.scroll = p2.scroll.min(start).max(start + widths.get(active).copied().unwrap_or(0.0) - strip.width());
+    }
+    // A dragged tab leaves the row, and a gap opens where it would go.
+    let mut gap = None;
+    let others: Vec<f32> = info.iter().zip(&widths).filter(|(i, _)| a.drag.as_ref().is_none_or(|d| d.tab != i.0)).map(|x| *x.1).collect();
+    if let (Some(d), Some(p)) = (&mut a.drag, pointer) && bar.expand2(vec2(0.0, 8.0)).contains(p) && d.target.is_none() {
+        let edge = 28.0;
+        let push = if p.x < strip.min.x + edge { p.x - strip.min.x - edge } else if p.x > strip.max.x - edge { (p.x - strip.max.x + edge).min(edge) } else { 0.0 };
+        if push != 0.0 && max > 0.0 { p2.scroll += push * 0.35; ui.ctx().request_repaint(); }
+        p2.scroll = p2.scroll.clamp(0.0, max);
+        let left = (p.x - d.grab.x).clamp(strip.min.x, (strip.max.x - d.width).max(strip.min.x));
+        let at = crate::drag::position(&others, left - strip.min.x + p2.scroll);
+        (d.target, d.bar) = (Some(crate::drag::Target::Strip { pane, at }), Some(strip));
+        gap = Some((at, d.width));
+    }
+    p2.scroll = p2.scroll.clamp(0.0, max);
+    let dragging = a.drag.as_ref().map(|d| (d.tab, d.serial));
+    let mut x = strip.min.x - p2.scroll;
+    let mut place = 0;
     for (i, inf) in info.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(x, strip.min.y), vec2(widths[i], TAB_H));
+        if dragging.is_some_and(|d| d.0 == inf.0) { continue; }
+        let mut r = Rect::from_min_size(pos2(x, strip.min.y), vec2(widths[i], TAB_H));
         x += widths[i];
+        if let Some((_, serial)) = dragging {
+            let shift = gap.filter(|g| place >= g.0).map_or(0.0, |g| g.1);
+            r = r.translate(vec2(ui.ctx().animate_value_with_time(egui::Id::unique(("shift", serial, inf.0)), shift, 0.09), 0.0));
+        }
+        place += 1;
         let seen = r.intersect(strip);
         if seen.width() <= 0.0 { continue; }
         let resp = ui.interact(seen, egui::Id::unique(("tab", inf.0)), Sense::click_and_drag());
@@ -323,9 +359,10 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
         if !inf.4.is_empty() { resp.clone().on_hover_text(&inf.4); }
         if cr.clicked() || resp.middle_clicked() { act.push(Box::new(move |a| a.close_tab(pane, i))); }
         else if resp.clicked() { let twice = resp.double_clicked(); act.push(Box::new(move |a| { if twice { a.panes[pane].tabs[i].temporary = false; } a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); }
-        resp.dnd_set_drag_payload(DragTab(inf.0));
-        if resp.dnd_hover_payload::<DragTab>().is_some_and(|d| d.0 != inf.0) { p.vline(r.min.x + 1.0, r.y_range(), egui::Stroke::new(2.0, t.accent)); }
-        if let Some(d) = resp.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| a.move_tab(d.0, pane, i))); }
+        if resp.drag_started_by(egui::PointerButton::Primary) && a.dialogs.is_empty() && let Some(o) = ui.input(|i| i.pointer.press_origin()) {
+            a.drag = Some(crate::drag::Drag { tab: inf.0, serial: a.id(), grab: o - r.min, width: widths[i], title: galleys[i].clone(), dirty: inf.3, target: None, bar: None });
+            ui.ctx().request_repaint();
+        }
         let n = info.len();
         resp.context_menu(|ui| {
             let mut item = |l: &str, on: bool, f: Box<dyn FnOnce(&mut App)>| if ui.add_enabled(on, Button::new(l)).clicked() { act.push(f); ui.close(); };
@@ -339,11 +376,10 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
             if let Some(l) = path { item("Copy Path", true, Box::new(move |a| a.ctx.copy_text(l.path))); }
         });
     }
-    // The free part accepts tabs and creates files on double click.
+    // A double click on the free part creates a file.
     let free = Rect::from_min_max(pos2(x.clamp(strip.min.x, strip.max.x), strip.min.y), strip.max);
     let f = ui.interact(free, ui.scope_id().with("free"), Sense::click());
     if f.double_clicked() { act.push(Box::new(move |a| { a.pane = pane; a.new_file() })); }
-    if let Some(d) = f.dnd_release_payload::<DragTab>() { act.push(Box::new(move |a| { let n = a.panes[pane].tabs.len(); a.move_tab(d.0, pane, n) })); }
 
     ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_max(pos2(strip.max.x, bar.min.y), bar.max)).layout(Layout::left_to_right(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;

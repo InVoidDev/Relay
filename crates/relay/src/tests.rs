@@ -564,3 +564,118 @@ fn drawings_are_edited_beside_their_picture() {
     a.edit(|b| { b.undo(); });
     until(&mut a, "the drawing again", |a| state(a).is_some_and(|s| !s.1 && s.0 != before));
 }
+
+fn pointer(a: &mut App, p: egui::Pos2, down: Option<bool>) {
+    let mut e = vec![egui::Event::PointerMoved(p)];
+    if let Some(pressed) = down { e.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }); }
+    input(a, e);
+}
+fn tab_rect(a: &App, tab: u64) -> egui::Rect { a.ctx.read_response(egui::Id::unique(("tab", tab))).unwrap().rect }
+/// Presses on a tab and moves it so that its middle is over `to`.
+fn drag_tab(a: &mut App, tab: u64, to: egui::Pos2) {
+    frame(a);
+    frame(a);
+    let from = tab_rect(a, tab).center();
+    pointer(a, from, None);
+    pointer(a, from, Some(true));
+    for i in 1..=4 { pointer(a, from + (to - from) * (i as f32 / 4.0), None); }
+    pointer(a, to, None);
+}
+fn body(a: &App, pane: usize) -> egui::Rect { let mut r = crate::panes::rect(a.split.place(a.pane_area).0[pane]); r.min.y += ui::TAB_H; r }
+
+#[test]
+fn tabs_are_dragged_along_their_bar_and_into_splits() {
+    use crate::drag::{Side, Target};
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    a.open_here(files(&d.path().join("p"), &["a", "b", "c", "d"]));
+    until(&mut a, "the files", |a| a.panes[0].tabs.len() == 4);
+    let id: Vec<u64> = a.panes[0].tabs.iter().map(|t| t.id).collect();
+    a.edit(|b| b.insert("unsaved ", relay_core::buffer::Group::Typing));
+
+    // Along the bar: the others make room, and nothing moves before the release.
+    frame(&mut a);
+    let to = tab_rect(&a, id[1]).center();
+    drag_tab(&mut a, id[3], to);
+    assert_eq!(a.drag.as_ref().unwrap().target, Some(Target::Strip { pane: 0, at: 1 }));
+    assert_eq!(titles(&a, 0), ["a", "b", "c", "d"]);
+    std::thread::sleep(Duration::from_millis(120));
+    pointer(&mut a, to, None);
+    pointer(&mut a, to, None);
+    assert!(tab_rect(&a, id[1]).min.x > to.x, "a gap opens under the pointer");
+    let stable = a.drag.as_ref().unwrap().target;
+    for _ in 0..5 { pointer(&mut a, to, None); assert_eq!(a.drag.as_ref().unwrap().target, stable); }
+    pointer(&mut a, to, Some(false));
+    assert_eq!(titles(&a, 0), ["a", "d", "b", "c"]);
+    assert!(a.drag.is_none() && a.panes[0].tabs[a.panes[0].active].id == id[3]);
+
+    // Escape puts it back.
+    let far = body(&a, 0).right_center() - egui::vec2(20.0, 0.0);
+    drag_tab(&mut a, id[0], far);
+    assert_eq!(a.drag.as_ref().unwrap().target, Some(Target::Split { pane: 0, side: Side::Right }));
+    press(&mut a, egui::Key::Escape);
+    pointer(&mut a, far, Some(false));
+    assert_eq!((titles(&a, 0), a.panes.len()), (vec!["a".into(), "d".into(), "b".into(), "c".to_owned()], 1));
+
+    // To the right edge, and then above that new pane.
+    drag_tab(&mut a, id[3], far);
+    pointer(&mut a, far, Some(false));
+    assert_eq!((titles(&a, 0), titles(&a, 1), a.pane), (vec!["a".into(), "b".into(), "c".to_owned()], vec!["d".to_owned()], 1));
+    assert!(a.doc().unwrap().d.buffer.text().starts_with("unsaved") && a.doc().unwrap().d.dirty());
+    assert_eq!(a.tab().unwrap().id, id[3], "the tab itself moved, with its view");
+    let top = body(&a, 1).center_top() + egui::vec2(0.0, 15.0);
+    drag_tab(&mut a, id[0], top);
+    pointer(&mut a, top, Some(false));
+    let (new, old) = (crate::panes::rect(a.split.place(a.pane_area).0[2]), crate::panes::rect(a.split.place(a.pane_area).0[1]));
+    assert!(titles(&a, 2) == ["a"] && new.max.y <= old.min.y && new.min.x == old.min.x, "{new} {old}");
+
+    // Its only tab back onto the first bar: the pane goes away.
+    let bar = tab_rect(&a, id[1]).left_center() + egui::vec2(3.0, 0.0);
+    drag_tab(&mut a, id[0], bar);
+    pointer(&mut a, bar, Some(false));
+    assert_eq!((titles(&a, 0), a.panes.len()), (vec!["a".into(), "b".into(), "c".to_owned()], 2));
+    // Onto the middle of the other pane, which then shows the document once.
+    let mid = body(&a, 1).center();
+    drag_tab(&mut a, id[1], mid);
+    assert_eq!(a.drag.as_ref().unwrap().target, Some(Target::Into { pane: 1 }));
+    pointer(&mut a, mid, Some(false));
+    assert_eq!(titles(&a, 1), ["d", "b"]);
+    // The only tab of a pane cannot be split off it.
+    a.single_pane();
+    commands::run(&mut a, Cmd::NewFile);
+    let last = a.tab().unwrap().id;
+    let edge = body(&a, 0).left_center() + egui::vec2(10.0, 0.0);
+    drag_tab(&mut a, last, edge);
+    pointer(&mut a, edge, Some(false));
+    drag_tab(&mut a, last, edge);
+    assert_eq!(a.drag.as_ref().unwrap().target, None);
+    pointer(&mut a, edge, Some(false));
+    assert_eq!(a.panes.len(), 2);
+}
+
+#[test]
+fn long_tab_bars_scroll() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let names: Vec<String> = (0..40).map(|i| format!("a rather long name {i}")).collect();
+    a.open_here(files(&d.path().join("p"), &names.iter().map(String::as_str).collect::<Vec<_>>()));
+    until(&mut a, "the files", |a| a.panes[0].tabs.len() == 40);
+    frame(&mut a);
+    let id: Vec<u64> = a.panes[0].tabs.iter().map(|t| t.id).collect();
+    let end = a.panes[0].scroll;
+    assert!(end > 500.0 && a.ctx.read_response(egui::Id::unique(("tab", id[39]))).is_some(), "the active tab is in view");
+    // Dragging against the left edge brings the others along.
+    let edge = tab_rect(&a, id[39]).center();
+    let left = egui::pos2(a.pane_area.x + 5.0, edge.y);
+    drag_tab(&mut a, id[39], left);
+    let t = Instant::now();
+    while a.panes[0].scroll > 0.0 { assert!(t.elapsed() < Duration::from_secs(10)); pointer(&mut a, left, None); }
+    pointer(&mut a, left, Some(false));
+    assert_eq!(a.panes[0].tabs[0].id, id[39]);
+    // Closing tabs never leaves the bar scrolled beyond its end.
+    a.panes[0].active = 39;
+    frame(&mut a);
+    while a.panes[0].tabs.len() > 2 { a.drop_tab(a.panes[0].tabs[2].id); }
+    frame(&mut a);
+    assert_eq!(a.panes[0].scroll, 0.0);
+}

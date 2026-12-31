@@ -28,6 +28,13 @@ impl App {
         self.panes.push(Pane::default());
         Some(new)
     }
+    /// Moves a tab into a new pane beside `pane`.
+    pub fn split_off(&mut self, tab: u64, pane: usize, rows: bool, before: bool) {
+        let new = self.panes.len();
+        self.split.insert(pane, rows, new, before);
+        self.panes.push(Pane::default());
+        self.move_tab(tab, new, 0);
+    }
     /// The pane after (or before) the focused one in reading order.
     pub fn neighbour(&self, next: bool) -> usize {
         let order = self.split.panes();
@@ -92,6 +99,10 @@ impl App {
         t.temporary = false;
         let from = &mut self.panes[p];
         if from.active > i || from.active >= from.tabs.len() { from.active = from.active.saturating_sub(1); }
+        // The moved tab takes the place of one with the same document.
+        let twin = self.panes[pane].tabs.iter().position(|x| t.doc().is_some() && x.doc() == t.doc() || t.viewer().is_some_and(|v| x.shows(&v.location)));
+        if let Some(k) = twin { self.panes[pane].tabs.remove(k); }
+        let to = to - usize::from(twin.is_some_and(|k| k < to));
         let at = to.min(self.panes[pane].tabs.len());
         self.panes[pane].tabs.insert(at, t);
         (self.panes[pane].active, self.pane) = (at, pane);
