@@ -16,11 +16,17 @@ use std::sync::Arc;
 pub struct Tree {
     dirs: HashMap<Location, Result<Vec<Entry>, String>>,
     loading: HashSet<Location>,
+    /// Folder times at the last look, and whether the listing is newer beyond doubt.
+    seen: HashMap<Location, (u64, bool)>,
+    polling: bool,
     pub reveal: Option<Location>,
     pub selected: Option<Location>,
     /// Copied or cut files.
     clip: Option<(Location, bool)>,
 }
+
+#[derive(Clone, Copy)]
+enum Action { Connect, Home, Browse }
 
 #[derive(Clone)]
 enum Row {
@@ -29,6 +35,7 @@ enum Row {
     Machine(MachineId),
     Item { at: Location, dir: bool, depth: usize, root: bool, symlink: bool },
     Message { text: String, depth: usize, error: bool },
+    Action { text: &'static str, machine: MachineId, what: Action },
 }
 
 const H: f32 = 21.0;
@@ -66,7 +73,9 @@ impl App {
                 }
                 // Keep showing the last known content while disconnected.
                 Err(relay_core::FsError::Disconnected) => {}
-                Err(e) => { a.tree.dirs.insert(l, Err(e.to_string())); }
+                // The folder is gone; its parent no longer lists it either.
+                Err(relay_core::FsError::NotFound) if a.ws.roots().all(|r| r != l) => { a.tree.dirs.remove(&l); a.ws.layout.expanded.remove(&l); }
+                Err(e) => { let e = match e { relay_core::FsError::PermissionDenied => "You may not read this folder".into(), relay_core::FsError::NotFound => "This folder does not exist".into(), e => e.to_string() }; a.tree.dirs.insert(l, Err(e)); }
             }
         });
     }
@@ -77,6 +86,71 @@ impl App {
         v.dedup();
         for l in v.into_iter().filter(|l| only.is_none_or(|m| l.machine == *m)) { self.refresh_dir(l); }
         for r in self.git.keys().filter(|l| only.is_none_or(|m| l.machine == *m)).cloned().collect::<Vec<_>>() { self.refresh_repo(r); }
+    }
+    /// Adds a server to the workspace and connects to it.
+    pub fn join(&mut self, id: &MachineId) {
+        self.ws.member_mut(id);
+        self.ws.layout.collapsed_machines.remove(id);
+        self.ws.layout.sidebar = true;
+        if self.engine.state(id).online() { self.show_home_if_empty(id); } else { self.connect(id); }
+    }
+    /// A server without chosen folders shows the user's home folder.
+    pub fn show_home_if_empty(&mut self, id: &MachineId) {
+        if self.ws.members.iter().any(|m| m.machine == *id && m.roots.is_empty()) { self.add_home(id, true); }
+    }
+    fn add_home(&mut self, id: &MachineId, only_if_empty: bool) {
+        let (m, id) = (self.engine.machine(id), id.clone());
+        self.task(async move { m.home().await }, move |a, r| match r {
+            // The answer may come after the user chose a folder.
+            Ok(_) if only_if_empty && !a.ws.members.iter().any(|m| m.machine == id && m.roots.is_empty()) => {}
+            Ok(p) => a.add_root(Location::new(id, p)),
+            Err(relay_core::FsError::Disconnected) => {}
+            Err(e) => { let t = a.engine.title(&id); a.error(format!("Cannot find the home folder on {t}: {e}")); }
+        });
+    }
+    /// Folders whose content is on display.
+    fn visible_dirs(&self) -> Vec<Location> {
+        fn add(a: &App, l: Location, v: &mut Vec<Location>) {
+            if !a.ws.layout.expanded.contains(&l) { return; }
+            if let Some(Ok(e)) = a.tree.dirs.get(&l) { for e in e.iter().filter(|e| e.kind == Kind::Dir) { add(a, l.join(&e.name), v); } }
+            v.push(l);
+        }
+        let mut v = Vec::new();
+        for m in self.ws.members.iter().filter(|m| !self.ws.layout.collapsed_machines.contains(&m.machine) && self.engine.state(&m.machine).online()) {
+            for r in &m.roots { add(self, Location::new(m.machine.clone(), r.path.clone()), &mut v); }
+        }
+        v
+    }
+    /// Lists folders again whose modification time moved, as when a shell
+    /// created a file. Unchanged folders cost one small request each.
+    pub fn poll_tree(&mut self) {
+        if self.tree.polling { return; }
+        let dirs: Vec<_> = self.visible_dirs().into_iter().map(|l| (self.engine.machine(&l.machine), l)).collect();
+        if dirs.is_empty() { return; }
+        self.tree.polling = true;
+        self.task(async move {
+            let mut t = Vec::new();
+            for part in dirs.chunks(64) {
+                t.extend(futures::future::join_all(part.iter().map(|(m, l)| async move { (l.clone(), m.stat(&l.path).await.map(|s| s.mtime)) })).await);
+            }
+            t
+        }, |a, times| {
+            a.tree.polling = false;
+            for (l, t) in times {
+                match t {
+                    Ok(t) => {
+                        // Times have whole seconds: a change right after a listing can
+                        // carry the same one, so a moved folder is listed twice.
+                        let settled = match a.tree.seen.get(&l) { Some((old, true)) if *old == t => continue, Some((old, false)) if *old == t => true, _ => false };
+                        a.tree.seen.insert(l.clone(), (t, settled));
+                        a.refresh_dir(l.clone());
+                        if a.repo(&l).is_some() { a.refresh_repo_of(&l.join("x")); }
+                    }
+                    Err(relay_core::FsError::Disconnected) => {}
+                    Err(_) => { a.tree.seen.remove(&l); if let Some(p) = l.parent() { a.refresh_dir(p); } a.refresh_dir(l); }
+                }
+            }
+        });
     }
     pub fn expand_to(&mut self, l: &Location) {
         let Some(root) = self.ws.root_of(l) else { return };
@@ -194,9 +268,31 @@ fn rows(a: &App) -> Vec<Row> {
         v.push(Row::Machine(m.machine.clone()));
         if a.ws.layout.collapsed_machines.contains(&m.machine) { continue; }
         for r in &m.roots { push(a, &mut v, Location::new(m.machine.clone(), r.path.clone()), 1, true); }
-        if m.roots.is_empty() { v.push(Row::Message { text: "No folders yet".into(), depth: 1, error: false }); }
+        let state = a.engine.state(&m.machine);
+        let action = |text, what| Row::Action { text, machine: m.machine.clone(), what };
+        let message = |text: String, error| Row::Message { text, depth: 1, error };
+        match state {
+            ConnState::Online if m.roots.is_empty() => { v.push(action("Open Home Folder", Action::Home)); v.push(action("Choose a Folder…", Action::Browse)); }
+            ConnState::Online => {}
+            ConnState::Connecting => if m.roots.is_empty() { v.push(message("Connecting…".into(), false)) },
+            ConnState::Retrying { error, .. } => if m.roots.is_empty() { v.push(message(error, true)) },
+            ConnState::Offline { error } => {
+                if let Some(e) = error { v.push(message(e, true)); }
+                v.push(action("Connect", Action::Connect));
+            }
+        }
     }
     v
+}
+
+/// The explorer as text, for tests.
+#[cfg(test)]
+pub fn outline(a: &App) -> Vec<String> {
+    let at = |depth: usize, s: &str| "  ".repeat(depth) + s;
+    rows(a).iter().map(|r| match r {
+        Row::Heading(s) => s.to_string(), Row::Untitled(_, s) => s.clone(), Row::Machine(m) => a.engine.title(m),
+        Row::Item { at: l, depth, .. } => at(*depth, l.name()), Row::Message { text, depth, .. } => at(*depth, text), Row::Action { text, .. } => at(1, text),
+    }).collect()
 }
 
 fn push(a: &App, v: &mut Vec<Row>, at: Location, depth: usize, root: bool) {
@@ -204,6 +300,7 @@ fn push(a: &App, v: &mut Vec<Row>, at: Location, depth: usize, root: bool) {
     v.push(Row::Item { at: at.clone(), dir: true, depth, root, symlink: false });
     if !open { return; }
     match a.tree.dirs.get(&at) {
+        Some(Ok(e)) if e.iter().all(|e| !a.settings.show_hidden && e.name.starts_with('.')) => v.push(Row::Message { text: if e.is_empty() { "Empty" } else { "Only hidden files" }.into(), depth: depth + 1, error: false }),
         Some(Ok(e)) => for e in e.iter().filter(|e| a.settings.show_hidden || !e.name.starts_with('.')) {
             let l = at.join(&e.name);
             if e.kind == Kind::Dir { push(a, v, l, depth + 1, false); } else { v.push(Row::Item { at: l, dir: false, depth: depth + 1, root: false, symlink: e.symlink }); }
@@ -271,6 +368,13 @@ fn draw(a: &mut App, ui: &mut Ui, t: &Theme, r: Rect, i: usize, row: &Row, activ
     match row {
         Row::Heading(s) => { p.text(egui::pos2(r.min.x + 10.0, c + 1.0), Align2::LEFT_CENTER, s, FontId::proportional(10.5), t.muted); }
         Row::Message { text, depth, error } => { p.text(egui::pos2(r.min.x + 24.0 + *depth as f32 * 12.0, c), Align2::LEFT_CENTER, text, FontId::proportional(11.5), if *error { t.deleted } else { t.faint }); }
+        Row::Action { text, machine, what } => {
+            let resp = ui.interact(r, ui.scope_id().with(("action", i)), Sense::click());
+            if resp.hovered() { p.rect_filled(r, 0.0, t.hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            p.text(egui::pos2(r.min.x + 40.0, c), Align2::LEFT_CENTER, text, FontId::proportional(12.0), t.accent);
+            let (m, what) = (machine.clone(), *what);
+            if resp.clicked() { todo.push(Box::new(move |a| match what { Action::Connect => a.join(&m), Action::Home => a.add_home(&m, false), Action::Browse => a.browse_folder(Some(Location::new(m, ""))) })); }
+        }
         Row::Untitled(d, name) => {
             let resp = ui.interact(r, ui.scope_id().with(("untitled", d)), Sense::click());
             if active_id == Some(*d) { p.rect_filled(r, 0.0, t.selected); } else if resp.hovered() { p.rect_filled(r, 0.0, t.hover); }
@@ -352,13 +456,17 @@ fn machine_menu(a: &App, ui: &mut Ui, m: &MachineId, todo: &mut Todo) {
     if !m.is_local() {
         let busy = !matches!(a.engine.state(m), ConnState::Offline { .. });
         let (x, y, z) = (k(), k(), k());
-        item(ui, "Connect", !busy, todo, move |a| a.connect(&x));
+        item(ui, "Connect", !busy, todo, move |a| a.join(&x));
         item(ui, "Disconnect", busy, todo, move |a| a.disconnect(&y));
         item(ui, "Reconnect", busy, todo, move |a| { a.engine.disconnect(&z); let z2 = z.clone(); a.blocking(|| std::thread::sleep(std::time::Duration::from_millis(150)), move |a, ()| a.connect(&z2)); });
         ui.separator();
     }
     let (x, y) = (k(), k());
     item(ui, "Add Folder…", true, todo, move |a| { a.connect(&x); a.browse_folder(Some(Location::new(x, ""))) });
+    let (h, f) = (k(), k());
+    item(ui, "Show Home Folder", on, todo, move |a| a.add_home(&h, false));
+    if !(m.is_local() && cfg!(windows)) { item(ui, "Show Whole File System", on, todo, move |a| a.add_root(Location::new(f, "/"))); }
+    ui.separator();
     item(ui, "Open Terminal", true, todo, move |a| crate::terminal_view::open(a, y, None));
     let r = k();
     item(ui, "Refresh", on, todo, move |a| a.refresh_tree(Some(&r)));
@@ -407,6 +515,7 @@ fn item_menu(a: &App, ui: &mut Ui, at: &Location, dir: bool, root: bool, todo: &
     if root {
         let ro = a.ws.is_read_only(at);
         let l = k(); item(ui, if ro { "Allow Changes" } else { "Mark Read-Only" }, true, todo, move |a| for r in a.ws.member_mut(&l.machine).roots.iter_mut().filter(|r| r.path == l.path) { r.read_only = !ro; });
+        if let Some(p) = at.parent() { item(ui, "Show Parent Folder", on, todo, move |a| a.add_root(p)); }
         let l = k(); item(ui, "Remove Folder from Workspace", true, todo, move |a| a.ws.remove_root(&l));
     } else { let l = k(); item(ui, "Delete…", rw, todo, move |a| a.delete(l, dir)); }
 }

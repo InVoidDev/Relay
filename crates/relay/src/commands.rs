@@ -181,7 +181,7 @@ pub fn run(a: &mut App, c: Cmd) {
             let mut e: Vec<Entry> = a.engine.hosts().into_iter().map(|h| {
                 let id = MachineId(h.id.clone());
                 let d = format!("{}@{}", h.effective_user(), h.host);
-                Entry::new(h.title(), &d, move |a: &mut App| { a.ws.member_mut(&id); a.connect(&id) })
+                Entry::new(h.title(), &d, move |a: &mut App| a.join(&id))
             }).collect();
             e.push(Entry::new("Add a server…", "", |a: &mut App| a.show_servers(Some(HostProfile::default()))));
             a.palette = Some(Palette::list("Connect to", e));

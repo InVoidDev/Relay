@@ -20,6 +20,8 @@ mod servers;
 mod settings_ui;
 mod sidebar;
 mod terminal_view;
+#[cfg(all(test, unix))]
+mod tests;
 mod theme;
 mod ui;
 

@@ -5086,12 +5086,15 @@ dependencies = [
  "egui",
  "env_logger",
  "fontdb",
+ "futures",
+ "libc",
  "log",
  "regex",
  "relay-core",
  "relay-preview",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

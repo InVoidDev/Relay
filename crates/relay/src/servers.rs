@@ -139,7 +139,7 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                     if s.error.is_empty() {
                         s.saved = true;
                         a.ws.member_mut(&id);
-                        if connect { a.connect(&id); }
+                        if connect { a.join(&id); }
                     }
                 }
                 if known && ui.add_enabled(!on, Button::new("Forget Host Key")).on_hover_text("Ask to verify the server's identity again").clicked() {

@@ -45,6 +45,7 @@ impl Build { pub fn cancel(&self) { self.cancel.send_replace(true); } }
 
 pub fn open(a: &mut App, machine: MachineId, dir: Option<String>) {
     a.ws.layout.terminal = true;
+    if !machine.is_local() { a.ws.member_mut(&machine); if a.engine.state(&machine).online() { a.show_home_if_empty(&machine); } }
     // By default, start where the work is.
     let dir = dir.or_else(|| {
         let near = a.doc().and_then(|d| d.d.location.as_ref()).filter(|l| l.machine == machine).and_then(|l| a.ws.root_of(l));

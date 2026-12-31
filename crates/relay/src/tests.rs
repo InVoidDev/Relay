@@ -1,0 +1,177 @@
+//! Tests of the whole application, without a window, against real SSH servers.
+
+#[path = "../../relay-core/tests/common/mod.rs"]
+mod common;
+
+use crate::app::App;
+use crate::keys::Cmd;
+use crate::{commands, sidebar, ui};
+use common::Server;
+use relay_core::engine::Event;
+use relay_core::persist::Dirs;
+use relay_core::ssh::{Auth, HostProfile};
+use relay_core::vault::{Identity, generate_ed25519, parse_key};
+use relay_core::{Location, MachineId};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn frame(a: &mut App) {
+    let ctx = a.ctx.clone();
+    let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+    a.logic();
+    ctx.run_ui(egui::RawInput { screen_rect: Some(size), ..Default::default() }, |ui| ui::show(a, ui)).textures_delta.clear();
+}
+fn until(a: &mut App, what: &str, f: impl Fn(&App) -> bool) {
+    let t = Instant::now();
+    while !f(a) {
+        assert!(t.elapsed() < Duration::from_secs(15), "waiting for {what}; the explorer shows {:#?}", sidebar::outline(a));
+        frame(a);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn shows(a: &App, l: &str) -> bool { sidebar::outline(a).iter().any(|r| r.trim() == l) }
+
+/// Opens the app on settings in `dir`, trusting host keys and with an open vault.
+fn start(dir: &Path) -> App {
+    let dirs = Dirs::at(&dir.join("relay"));
+    let mut a = App::new(egui::Context::default(), dirs, vec![]).unwrap();
+    a.trust_all_hosts();
+    let mut v = a.engine.vault.lock().unwrap();
+    if v.exists() { v.unlock("m").unwrap(); } else { v.create("m").unwrap(); }
+    drop(v);
+    a
+}
+fn add_server(a: &mut App, dir: &Path, name: &str) -> Option<(Server, MachineId)> {
+    let key = generate_ed25519("test", None).unwrap();
+    let s = Server::new(dir, name, &parse_key(&key, None).unwrap().public_key().to_openssh().unwrap())?;
+    a.engine.vault.lock().unwrap().put_identity(Identity { id: name.into(), private_key: Some(key), ..Default::default() }).unwrap();
+    a.engine.put_host(HostProfile { id: name.into(), name: name.into(), host: "127.0.0.1".into(), port: s.port, auth: Auth::Identity { id: name.into() }, ..Default::default() }).unwrap();
+    Some((s, MachineId(name.into())))
+}
+
+#[test]
+fn a_new_server_shows_its_home_folder_and_follows_changes() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    std::fs::create_dir_all(home.join("site/css")).unwrap();
+    std::fs::create_dir(home.join("empty")).unwrap();
+    std::fs::write(home.join("notes.txt"), "hi").unwrap();
+    a.join(&id);
+    until(&mut a, "the home folder", |a| shows(a, "notes.txt"));
+    assert_eq!(sidebar::outline(&a), ["FOLDERS", "alpha", "  home", "    empty", "    site", "    notes.txt"]);
+
+    // Folders load when opened, and not before.
+    let at = |p: &str| Location::new(id.clone(), home.join(p).to_str().unwrap());
+    assert!(!shows(&a, "css"));
+    for p in ["site", "empty"] { a.ws.layout.expanded.insert(at(p)); a.refresh_dir(at(p)); }
+    until(&mut a, "subfolders", |a| shows(a, "css") && shows(a, "Empty"));
+
+    // Changes made on the server by others appear without any action.
+    std::fs::write(home.join("site/index.html"), "").unwrap();
+    std::fs::remove_file(home.join("notes.txt")).unwrap();
+    until(&mut a, "outside changes", |a| { a.ctx.request_repaint(); shows(a, "index.html") && !shows(a, "notes.txt") });
+    // Including the loss of an open folder.
+    std::fs::remove_dir(home.join("empty")).unwrap();
+    until(&mut a, "a removed folder", |a| !shows(a, "empty") && !shows(a, "Empty"));
+}
+
+#[test]
+fn chosen_folders_survive_a_restart_and_several_servers_coexist() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, one)) = add_server(&mut a, d.path(), "one") else { return };
+    let (t, two) = add_server(&mut a, d.path(), "two").unwrap();
+    std::fs::create_dir_all(s.dir.join("srv/app/src")).unwrap();
+    std::fs::write(s.dir.join("srv/app/src/main.rs"), "").unwrap();
+    std::fs::write(t.dir.join("home/two.txt"), "").unwrap();
+    let app = Location::new(one.clone(), std::fs::canonicalize(s.dir.join("srv/app")).unwrap().to_str().unwrap());
+    // A folder chosen before the server is up replaces the home folder.
+    a.add_root(app.clone());
+    a.ws.layout.expanded.insert(app.join("src"));
+    a.join(&one);
+    a.join(&two);
+    until(&mut a, "both servers", |a| shows(a, "main.rs") && shows(a, "two.txt"));
+    let before = sidebar::outline(&a);
+    assert_eq!(before.iter().filter(|r| *r == "  home").count(), 1, "{before:?}");
+    a.shutdown();
+    drop(a);
+
+    let mut a = start(d.path());
+    assert!(shows(&a, "app") && shows(&a, "home"), "roots are known before connecting");
+    // The restored connections needed the vault, which was still closed.
+    a.join(&one);
+    a.join(&two);
+    until(&mut a, "both servers again", |a| shows(a, "main.rs") && shows(a, "two.txt"));
+    assert_eq!(sidebar::outline(&a), before);
+}
+
+#[test]
+fn unreadable_folders_and_failed_connections_explain_themselves() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 { return; }
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((mut s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let secret = std::fs::canonicalize(s.dir.join("home")).unwrap().join("secret");
+    std::fs::create_dir(&secret).unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0)).unwrap();
+    a.join(&id);
+    until(&mut a, "the home folder", |a| shows(a, "secret"));
+    let l = Location::new(id.clone(), secret.to_str().unwrap());
+    a.ws.layout.expanded.insert(l.clone());
+    a.refresh_dir(l);
+    until(&mut a, "the reason", |a| shows(a, "You may not read this folder"));
+
+    a.disconnect(&id);
+    until(&mut a, "the offline state", |a| shows(a, "Connect"));
+    s.stop();
+    a.join(&id);
+    until(&mut a, "the failure", |a| sidebar::outline(a).iter().any(|r| r.contains("refused")) && shows(a, "Connect"));
+}
+
+#[test]
+fn panes_nest_close_and_come_back() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    for n in ["a", "b", "c"] { std::fs::write(d.path().join(n), n).unwrap(); }
+    let file = |n: &str| Location::local(d.path().join(n).to_str().unwrap());
+    let open = |a: &mut App, n: &str| { let l = file(n); a.open(l.clone()); until(a, n, |a| a.doc().is_some_and(|d| d.d.location.as_ref() == Some(&l))); };
+    let names = |a: &App| -> Vec<Vec<String>> { a.split.panes().iter().map(|p| a.panes[*p].tabs.iter().map(|t| a.docs[&t.doc().unwrap()].d.title.clone()).collect()).collect() };
+    frame(&mut a);
+    open(&mut a, "a");
+    commands::run(&mut a, Cmd::SplitDown);
+    open(&mut a, "b");
+    commands::run(&mut a, Cmd::FocusPrevPane);
+    commands::run(&mut a, Cmd::SplitRight);
+    open(&mut a, "c");
+    // Two above, one below, as in the first request for this feature.
+    let (areas, _) = a.split.place(a.pane_area);
+    let order: Vec<_> = a.split.panes().into_iter().map(|i| areas[i]).collect();
+    assert!(order[0].y == order[1].y && order[1].x > order[0].x && order[2].y > order[0].y);
+    assert_eq!(order[2].w, a.pane_area.w);
+    assert_eq!(names(&a), [vec!["a"], vec!["a", "c"], vec!["a", "b"]]);
+    let split = a.split.clone();
+    a.shutdown();
+    drop(a);
+
+    let mut a = start(d.path());
+    until(&mut a, "documents", |a| a.docs.values().all(|d| !d.d.buffer.is_empty()));
+    assert_eq!((names(&a), &a.split), (vec![vec!["a".into()], vec!["a".into(), "c".into()], vec!["a".into(), "b".into()]], &split));
+    assert_eq!(a.doc().unwrap().d.title, "c", "the focus is kept too");
+    commands::run(&mut a, Cmd::ClosePane);
+    assert_eq!(names(&a), [vec!["a", "c"], vec!["a", "b"]], "tabs move to the neighbour");
+    frame(&mut a);
+    commands::run(&mut a, Cmd::SplitClose);
+    assert_eq!((a.panes.len(), names(&a)[0].len()), (1, 3));
+    // Closing the last tab of a pane closes the pane.
+    commands::run(&mut a, Cmd::SplitRight);
+    commands::run(&mut a, Cmd::CloseTab);
+    assert_eq!(a.panes.len(), 1);
+}
+
+impl App {
+    /// Answers host key questions as a trusting user would.
+    fn trust_all_hosts(&mut self) { self.on_ask = Some(Box::new(|e| if let Event::Ask { reply, .. } = e { let _ = reply.send(Some(vec![])); })); }
+}

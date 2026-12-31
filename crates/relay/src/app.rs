@@ -133,6 +133,8 @@ pub struct App {
     /// Commands chosen while the interface was being drawn.
     pub deferred: Vec<Cmd>,
     pub frame_start: Instant,
+    #[cfg(test)]
+    pub on_ask: Option<Box<dyn Fn(Event)>>,
 }
 
 pub fn window_size(d: &Dirs) -> [f32; 2] { persist::load_json::<Global>(&d.state.join("state.json")).0.window.unwrap_or([1200.0, 780.0]) }
@@ -163,6 +165,8 @@ impl App {
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
             last_activity: now, quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, deferred: vec![], frame_start: now,
+            #[cfg(test)]
+            on_ask: None,
         };
         a.apply_settings();
         for w in w1.into_iter().chain(w2) { a.error(w); }
@@ -298,6 +302,7 @@ impl App {
         match &s {
             ConnState::Online => {
                 self.ws.connected.insert(id.clone());
+                self.show_home_if_empty(&id);
                 self.refresh_tree(Some(&id));
                 crate::terminal_view::reattach(self, &id);
                 if self.status.as_ref().is_some_and(|s| s.0.ends_with("Reconnecting…")) { self.status = None; }
@@ -369,7 +374,10 @@ impl App {
     fn open_any(&mut self, l: Location, line: Option<usize>, stat: relay_core::FsResult<relay_core::machine::Stat>) {
         match stat {
             Ok(s) if s.kind == relay_core::machine::Kind::Dir => self.add_root(l),
-            Ok(_) => self.open_at(l, line),
+            Ok(_) => {
+                if !l.machine.is_local() { self.join(&l.machine); }
+                self.open_at(l, line);
+            }
             Err(FsError::NotFound) => { let id = self.add_doc(Document::for_new_file(l)); self.show_doc(id); }
             Err(e) => { let d = self.describe(&l); self.error(format!("{d}: {e}")); }
         }
@@ -946,6 +954,8 @@ impl App {
                 },
                 Msg::Engine(Event::State(id, s)) => self.on_state(id, s),
                 Msg::Engine(Event::Metrics(id, m)) => { self.metrics.insert(id, m); }
+                #[cfg(test)]
+                Msg::Engine(e @ Event::Ask { .. }) if self.on_ask.is_some() => self.on_ask.as_ref().unwrap()(e),
                 Msg::Engine(Event::Ask { host, question, reply }) => self.dialogs.push(Dialog::ask(host, question, reply)),
             }
         }
@@ -991,7 +1001,10 @@ impl App {
         // Notice outside changes: at once on return, then at a gentle pace.
         if regained || (focused && self.last_poll.elapsed() > Duration::from_secs(4)) {
             self.last_poll = now;
-            if regained { self.refresh_tree(None); } else { self.refresh_tree(Some(&MachineId::local())); }
+            if regained { self.refresh_tree(None); } else {
+                self.poll_tree();
+                for r in self.git.keys().filter(|l| l.machine.is_local()).cloned().collect::<Vec<_>>() { self.refresh_repo(r); }
+            }
             let visible: Vec<DocId> = self.panes.iter().filter_map(|p| p.tabs.get(p.active)?.doc()).collect();
             for id in visible { self.check(id, false); }
         }
