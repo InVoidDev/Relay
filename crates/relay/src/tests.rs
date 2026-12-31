@@ -146,6 +146,20 @@ fn a_new_file_on_a_server_is_editable_and_saved_there() {
     until(&mut a, "the file", |a| !a.docs[&doc].d.dirty() && shows(a, "new.txt"));
     assert_eq!(std::fs::read_to_string(home.join("new.txt")).unwrap(), "hello\n");
     assert_eq!(a.ws.members.iter().map(|m| &m.machine).collect::<Vec<_>>(), [&id]);
+
+    // Deleting a folder closes its tabs, except where text would be lost.
+    std::fs::create_dir(home.join("old")).unwrap();
+    for n in ["clean", "edited"] {
+        std::fs::write(home.join("old").join(n), n).unwrap();
+        let l = Location::new(id.clone(), home.join("old").join(n).to_str().unwrap());
+        a.open(l.clone());
+        until(&mut a, n, |a| a.doc().is_some_and(|d| d.d.location.as_ref() == Some(&l) && !d.d.buffer.is_empty()));
+    }
+    a.edit(|b| b.insert("more ", relay_core::buffer::Group::Single));
+    a.delete_confirmed(Location::new(id.clone(), home.join("old").to_str().unwrap()));
+    until(&mut a, "the deletion", |a| a.docs.len() == 2 && a.docs.values().any(|d| d.d.missing));
+    assert!(!home.join("old").exists());
+    assert_eq!(a.doc().unwrap().d.buffer.text(), "more edited");
 }
 
 #[test]
@@ -262,6 +276,29 @@ fn remote_latex_previews_survive_a_lost_connection() {
     a.join(&id);
     until(&mut a, "the preview after reconnecting", |a| a.engine.state(&id).online() && a.latex.result(tab).is_some_and(|r| r.0 == 2 && r.2.is_none()));
     a.shutdown();
+}
+
+#[test]
+fn a_restored_remote_preview_waits_for_its_content() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let Some((s, id)) = add_server(&mut a, d.path(), "alpha") else { return };
+    let home = std::fs::canonicalize(s.dir.join("home")).unwrap();
+    std::fs::write(home.join("tall.html"), "<div style='height:3000px'>tall</div>").unwrap();
+    a.join(&id);
+    until(&mut a, "the server", |a| shows(a, "tall.html"));
+    a.open(Location::new(id.clone(), home.join("tall.html").to_str().unwrap()));
+    until(&mut a, "the source", |a| a.doc().is_some_and(|d| !d.d.buffer.is_empty()));
+    commands::run(&mut a, Cmd::TogglePreview);
+    a.shutdown();
+    drop(a);
+
+    let mut a = start(d.path());
+    let tab = a.tab().unwrap().id;
+    for _ in 0..5 { frame(&mut a); }
+    assert_eq!(a.previews.height(tab), None);
+    a.join(&id);
+    until(&mut a, "the preview", |a| a.previews.height(tab).is_some_and(|h| h >= 3000.0));
 }
 
 impl App {

@@ -34,6 +34,8 @@ fn is_html(d: &Document) -> bool { matches!(ext(d).as_str(), "html" | "htm" | "x
 
 impl Previews {
     /// Resources may have changed: load everything again.
+    #[cfg(test)]
+    pub fn height(&self, tab: u64) -> Option<f32> { self.live.get(&tab).filter(|l| l.frame.is_some()).map(|l| l.height) }
     pub fn invalidate(&mut self) { for l in self.live.values_mut() { l.loaded = None; } }
     pub fn touched(&mut self, _doc: DocId) {}
     /// Ends previews whose tab no longer shows one.
@@ -60,6 +62,8 @@ fn fetcher(m: Arc<dyn Machine>, root: String, rt: tokio::runtime::Handle) -> Fet
 pub fn show(a: &mut App, ui: &mut Ui, tab: u64, doc: DocId) {
     if a.docs.get(&doc).is_some_and(|d| crate::latex::is_latex(&d.d)) { return crate::latex::show(a, ui, tab, doc); }
     let t = a.theme.clone();
+    // A restored tab may still be waiting for its content.
+    if a.is_placeholder(doc) { return; }
     let hex = |c: Color32| format!("rgb({},{},{})", c.r(), c.g(), c.b());
     let style = Style { background: hex(t.editor), text: hex(t.text), muted: hex(t.muted), accent: hex(t.style("link")), raised: hex(if t.dark { t.raised } else { t.sidebar }), border: hex(t.border.lerp_to_gamma(t.muted, 0.3)), dark: t.dark };
     let Some(d) = a.docs.get(&doc) else { return };

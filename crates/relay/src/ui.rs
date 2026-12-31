@@ -111,8 +111,8 @@ fn panes(a: &mut App, ui: &mut Ui, area: Rect, t: &Theme) {
     let (areas, edges) = a.split.place(a.pane_area);
     ui.painter().rect_filled(area, 0.0, t.border);
     if n > 1 && a.dialogs.is_empty() && a.palette.is_none() && let Some(p) = ui.input(|x| x.pointer.any_pressed().then(|| x.pointer.interact_pos()).flatten()) {
-        // The edges belong to no pane.
-        let on_edge = edges.iter().any(|e| edge_rect(e).contains(p));
+        // The edges belong to no pane, nor do menus lying over one.
+        let on_edge = edges.iter().any(|e| edge_rect(e).contains(p)) || ui.ctx().layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background);
         if let Some(i) = areas.iter().position(|r| crate::panes::rect(*r).contains(p)).filter(|i| *i != a.pane && !on_edge) { a.pane = i; a.on_tab_shown(); }
     }
     for (i, r) in areas.iter().enumerate() {

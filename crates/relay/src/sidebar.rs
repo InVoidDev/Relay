@@ -236,14 +236,23 @@ impl App {
         if self.deny_read_only(&l) { return; }
         let what = if dir { "the folder and everything in it" } else { "the file" };
         let text = format!("This permanently deletes {what}:\n{}\n\nThis cannot be undone.", self.describe(&l));
-        self.confirm(&format!("Delete {}?", l.name()), text, "Delete", move |a| {
-            let (m, p) = (a.engine.machine(&l.machine), l.path.clone());
-            a.task(async move { m.remove_tree(&p).await }, move |a, r| {
-                if let Err(e) = r { a.error(format!("Could not delete {}: {e}", l.name())); }
-                if let Some(p) = l.parent() { a.refresh_dir(p); }
-                a.refresh_repo_of(&l);
-                for id in a.docs.keys().copied().collect::<Vec<_>>() { a.check(id, false); }
-            });
+        self.confirm(&format!("Delete {}?", l.name()), text, "Delete", move |a| a.delete_confirmed(l));
+    }
+    pub fn delete_confirmed(&mut self, l: Location) {
+        let (m, p) = (self.engine.machine(&l.machine), l.path.clone());
+        self.task(async move { m.remove_tree(&p).await }, move |a, r| {
+            match r {
+                Err(e) => a.error(format!("Could not delete {}: {e}", l.name())),
+                // Tabs go with their files, unless they hold unsaved work.
+                Ok(()) => {
+                    let gone = |t: &crate::app::Tab| t.doc().and_then(|d| a.docs.get(&d)).is_some_and(|d| !d.d.dirty() && !d.d.saving && d.d.location.as_ref().is_some_and(|x| x.is_within(&l)));
+                    let tabs: Vec<u64> = a.panes.iter().flat_map(|p| &p.tabs).filter(|t| gone(t)).map(|t| t.id).collect();
+                    for t in tabs { a.drop_tab(t); }
+                }
+            }
+            if let Some(p) = l.parent() { a.refresh_dir(p); }
+            a.refresh_repo_of(&l);
+            for id in a.docs.keys().copied().collect::<Vec<_>>() { a.check(id, false); }
         });
     }
     pub fn disconnect(&mut self, id: &MachineId) { self.ws.connected.remove(id); self.engine.disconnect(id); }
@@ -499,7 +508,7 @@ fn item_menu(a: &App, ui: &mut Ui, at: &Location, dir: bool, root: bool, todo: &
             let l = k();
             item(ui, &a.engine.title(&id), on, todo, move |a| {
                 a.connect(&id);
-                a.dialogs.push(crate::dialogs::Dialog::Browse(crate::dialogs::Browse::new(crate::dialogs::Purpose::Folder, Some(Location::new(id, "")), Box::new(move |a, d| a.transfer(l, d, false)))));
+                a.dialogs.push(crate::dialogs::Dialog::Browse(crate::dialogs::Browse::new(crate::dialogs::Purpose::CopyTo(l.name().to_owned()), Some(Location::new(id, "")), Box::new(move |a, d| a.transfer(l, d, false)))));
                 a.browse_refresh();
             });
         }

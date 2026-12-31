@@ -727,7 +727,7 @@ impl App {
         });
     }
 
-    fn drop_tab(&mut self, tab: u64) {
+    pub fn drop_tab(&mut self, tab: u64) {
         let Some((p, i)) = self.panes.iter().enumerate().find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.id == tab)?))) else { return };
         let t = self.panes[p].tabs.remove(i);
         let pane = &mut self.panes[p];

@@ -31,7 +31,13 @@ impl VaultPrompt {
 }
 
 #[derive(Clone, PartialEq)]
-pub enum Purpose { File, Folder, Save(String) }
+pub enum Purpose {
+    File,
+    Folder,
+    /// A folder to copy something of this name into.
+    CopyTo(String),
+    Save(String),
+}
 
 pub struct Browse {
     purpose: Purpose,
@@ -248,7 +254,10 @@ fn body(a: &mut App, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
 
 fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
     let t = a.theme.clone();
-    heading(ui, match b.purpose { Purpose::File => "Open File", Purpose::Folder => "Add Folder to Workspace", Purpose::Save(_) => "Save As" });
+    let title = match &b.purpose { Purpose::File => "Open File".into(), Purpose::Folder => "Add Folder to Workspace".into(), Purpose::CopyTo(n) => format!("Copy “{n}” to…"), Purpose::Save(_) => "Save As".to_owned() };
+    heading(ui, &title);
+    let folder = matches!(b.purpose, Purpose::Folder | Purpose::CopyTo(_));
+    let mut path_enter = false;
     let mut refresh = false;
     let mut chosen = None;
     ui.horizontal(|ui| {
@@ -260,7 +269,7 @@ fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
         if m != b.machine { b.machine = m; b.dir.clear(); b.typed.clear(); refresh = true; }
         if ui.button("Up").clicked() && let Some(p) = path::parent(&b.dir) { b.dir = p.into(); refresh = true; }
         let e = ui.add(TextEdit::singleline(&mut b.typed).desired_width(f32::INFINITY));
-        if e.lost_focus() && enter { b.dir = path::normalize(&b.typed); refresh = true; }
+        if e.lost_focus() && enter { path_enter = true; b.dir = path::normalize(&b.typed); refresh = true; }
     });
     let online = a.engine.state(&b.machine).online();
     egui::Frame::new().fill(t.editor).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
@@ -277,7 +286,7 @@ fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
             Err(e) => { ui.label(RichText::new(e).color(t.deleted)); }
             Ok(v) => {
                 let hidden = a.settings.show_hidden;
-                let v: Vec<&Entry> = v.iter().filter(|e| (hidden || !e.name.starts_with('.')) && (b.purpose != Purpose::Folder || e.kind == Kind::Dir)).collect();
+                let v: Vec<&Entry> = v.iter().filter(|e| (hidden || !e.name.starts_with('.')) && (!folder || e.kind == Kind::Dir)).collect();
                 if v.is_empty() && !b.loading { ui.label(RichText::new("Nothing here").color(t.muted)); }
                 ui.spacing_mut().item_spacing.y = 0.0;
                 egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 21.0, v.len(), |ui, rows| for e in &v[rows] {
@@ -302,13 +311,13 @@ fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
     if let Purpose::Save(n) = &mut b.purpose {
         ui.horizontal(|ui| { ui.label("Name"); name_enter = ui.add(TextEdit::singleline(n).desired_width(f32::INFINITY)).lost_focus() && enter; });
     }
-    let ok = match b.purpose { Purpose::File => "Open", Purpose::Folder => "Add Folder", Purpose::Save(_) => "Save" };
-    match buttons(ui, &["Cancel", ok]).or(name_enter.then_some(1)) {
+    let ok = match b.purpose { Purpose::File => "Open", Purpose::Folder => "Add Folder", Purpose::CopyTo(_) => "Copy Here", Purpose::Save(_) => "Save" };
+    match buttons(ui, &["Cancel", ok]).or((name_enter || folder && enter && !path_enter).then_some(1)) {
         Some(0) => return false,
         Some(1) if online && !b.dir.is_empty() => {
             let is_dir = |n: &String| b.entries.as_ref().is_ok_and(|v| v.iter().any(|e| e.name == *n && e.kind == Kind::Dir));
             match (&b.purpose, &b.selected) {
-                (Purpose::Folder, s) => chosen = Some(s.as_ref().map_or(b.dir.clone(), |s| path::join(&b.dir, s))),
+                (Purpose::Folder | Purpose::CopyTo(_), s) => chosen = Some(s.as_ref().map_or(b.dir.clone(), |s| path::join(&b.dir, s))),
                 (Purpose::File, Some(s)) if is_dir(s) => { b.dir = path::join(&b.dir, s); refresh = true; }
                 (Purpose::File, Some(s)) => chosen = Some(path::join(&b.dir, s)),
                 (Purpose::Save(n), _) if path::is_valid_name(n.trim()) => chosen = Some(path::join(&b.dir, n.trim())),
