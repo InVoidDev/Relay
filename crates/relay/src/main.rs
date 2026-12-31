@@ -77,7 +77,27 @@ fn extend_path() {
     if let Ok(p) = std::env::join_paths(p) { unsafe { std::env::set_var("PATH", p); } }
 }
 
+/// Says why Relay cannot start where nobody would see it on a console.
+#[cfg(windows)]
+fn complain(text: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" { fn MessageBoxW(owner: *mut std::ffi::c_void, text: *const u16, title: *const u16, kind: u32) -> i32; }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: both texts end with a zero; 0x10 shows them as an error.
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Relay").as_ptr(), 0x10); }
+}
+
 fn main() -> anyhow::Result<()> {
+    let r = run();
+    #[cfg(windows)]
+    if let Err(e) = r.as_ref().map_err(|e| e.to_string()) {
+        let more = if e.starts_with("cannot open a window") { "\n\nRelay needs a graphics driver with OpenGL 2.1 or newer." } else { "" };
+        complain(&format!("Relay could not start: {e}{more}"));
+    }
+    r
+}
+
+fn run() -> anyhow::Result<()> {
     let started = Instant::now();
     // Relay starts itself for this; see `preview.rs`.
     if std::env::args_os().nth(1).is_some_and(|a| a == preview::ENGINE) {
