@@ -47,6 +47,9 @@ pub struct HostProfile {
     pub read_only: bool,
     /// Keep terminals alive on the server with tmux.
     pub tmux: bool,
+    /// Keep no text of its files on this computer: neither earlier versions
+    /// nor recovery files.
+    pub no_copies: bool,
 }
 
 impl Default for HostProfile {
@@ -54,7 +57,7 @@ impl Default for HostProfile {
         Self {
             id: crate::vault::new_id(), name: String::new(), host: String::new(), user: String::new(), port: 22,
             auth: Auth::Default, auto_reconnect: true, connect_at_startup: false, jump: Vec::new(),
-            read_only: false, tmux: false,
+            read_only: false, tmux: false, no_copies: false,
         }
     }
 }
@@ -63,6 +66,8 @@ impl HostProfile {
     pub fn title(&self) -> &str {
         if self.name.is_empty() { &self.host } else { &self.name }
     }
+    /// Where secrets for this server go. A saved password belongs to it.
+    pub fn endpoint(&self) -> String { format!("{}@{}:{}", self.effective_user(), self.host.trim().to_lowercase(), self.port) }
     pub fn effective_user(&self) -> String {
         if self.user.is_empty() {
             std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).unwrap_or_else(|_| "root".into())
@@ -155,6 +160,8 @@ pub enum SshError {
     HostKeyChanged { host: String, location: String, fingerprint: String },
     #[error("{0} and Relay have no secure method in common ({1}). The server's SSH software may be very old")]
     NoCommon(String, String),
+    #[error("the server cannot be checked, as the list of known servers {0}. Repair it and connect again")]
+    KnownHosts(String),
     #[error("the host key of {0} has been revoked")]
     HostKeyRevoked(String),
     #[error("host key verification was declined")]

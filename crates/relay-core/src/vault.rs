@@ -72,12 +72,16 @@ pub struct Identity {
     pub public_key: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Contents {
     identities: Vec<Identity>,
     /// Saved passwords by host profile id.
     #[serde(default)]
     passwords: std::collections::BTreeMap<String, Secret>,
+    /// Where each of them may be sent, see `HostProfile::endpoint`. Those of
+    /// earlier versions get theirs when they are used next.
+    #[serde(default)]
+    endpoints: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -213,8 +217,17 @@ impl Vault {
         Ok(())
     }
 
-    fn save(&self) -> Result<()> {
-        let (key, contents) = self.open.as_ref().ok_or(VaultError::Locked)?;
+    /// Changes the contents, in memory only once that is on the disk.
+    fn change(&mut self, f: impl FnOnce(&mut Contents)) -> Result<()> {
+        let mut new = self.open.as_ref().ok_or(VaultError::Locked)?.1.clone();
+        f(&mut new);
+        self.save(&new)?;
+        if let Some(o) = &mut self.open { o.1 = new; }
+        Ok(())
+    }
+
+    fn save(&self, contents: &Contents) -> Result<()> {
+        let (key, _) = self.open.as_ref().ok_or(VaultError::Locked)?;
         let mut f = self.file()?;
         // Otherwise the result could not be opened with any password.
         if unseal(key, "relay-vault-contents", &f.contents).is_none() { return Err(VaultError::Changed); }
@@ -260,27 +273,31 @@ impl Vault {
         if let Some(k) = &i.private_key {
             i.public_key = public_key(k, i.passphrase.as_ref())?;
         }
-        let c = &mut self.open.as_mut().ok_or(VaultError::Locked)?.1;
-        match c.identities.iter_mut().find(|x| x.id == i.id) {
+        self.change(|c| match c.identities.iter_mut().find(|x| x.id == i.id) {
             Some(x) => *x = i,
             None => c.identities.push(i),
-        }
-        self.save()
+        })
     }
-    pub fn remove_identity(&mut self, id: &str) -> Result<()> {
-        self.open.as_mut().ok_or(VaultError::Locked)?.1.identities.retain(|i| i.id != id);
-        self.save()
+    pub fn remove_identity(&mut self, id: &str) -> Result<()> { self.change(|c| c.identities.retain(|i| i.id != id)) }
+    pub fn has_password(&self, host: &str) -> bool { self.open.as_ref().is_some_and(|o| o.1.passwords.contains_key(host)) }
+    /// The password saved for a server, but only for where it was meant to go.
+    pub fn password(&self, host: &str, endpoint: &str) -> Option<&Secret> {
+        let c = &self.open.as_ref()?.1;
+        c.passwords.get(host).filter(|_| c.endpoints.get(host).is_none_or(|e| e == endpoint))
     }
-    pub fn password(&self, host: &str) -> Option<&Secret> {
-        self.open.as_ref()?.1.passwords.get(host)
+    /// Ties a password of an earlier version to a place, unless it is already.
+    pub fn bind_password(&mut self, host: &str, endpoint: &str) -> Result<()> {
+        let c = &self.open.as_ref().ok_or(VaultError::Locked)?.1;
+        if !c.passwords.contains_key(host) || c.endpoints.contains_key(host) { return Ok(()); }
+        self.change(|c| drop(c.endpoints.insert(host.into(), endpoint.into())))
     }
-    pub fn set_password(&mut self, host: &str, p: Option<Secret>) -> Result<()> {
-        let c = &mut self.open.as_mut().ok_or(VaultError::Locked)?.1;
-        match p {
-            Some(p) => drop(c.passwords.insert(host.into(), p)),
-            None => drop(c.passwords.remove(host)),
-        }
-        self.save()
+    pub fn set_password(&mut self, host: &str, endpoint: &str, p: Secret) -> Result<()> {
+        self.change(|c| { c.passwords.insert(host.into(), p); c.endpoints.insert(host.into(), endpoint.into()); })
+    }
+    /// Does nothing, and writes nothing, if there is none.
+    pub fn remove_password(&mut self, host: &str) -> Result<()> {
+        if self.open.is_some() && !self.has_password(host) { return Ok(()); }
+        self.change(|c| { c.passwords.remove(host); c.endpoints.remove(host); })
     }
 }
 
@@ -322,20 +339,20 @@ mod tests {
         let key = generate_ed25519("me@relay", Some(&pass)).unwrap();
         let id = Identity { id: "i".into(), name: "work".into(), private_key: Some(key.clone()), passphrase: Some(pass), ..Default::default() };
         v.put_identity(id.clone()).unwrap();
-        v.set_password("h1", Some(Secret::new("hunter2"))).unwrap();
+        v.set_password("h1", "u@h:22", Secret::new("hunter2")).unwrap();
         assert!(v.identity("i").unwrap().public_key.starts_with("ssh-ed25519 "));
 
         let raw = std::fs::read_to_string(d.path().join("vault.json")).unwrap();
         for leak in ["hunter2", "key-pass", "work", "OPENSSH", "master"] {
             assert!(!raw.contains(leak), "{leak} stored in plaintext");
         }
-        assert!(!format!("{:?} {:?}", v.identities(), v.password("h1")).contains("hunter2"));
+        assert!(!format!("{:?} {:?}", v.identities(), v.password("h1", "u@h:22")).contains("hunter2"));
 
         let mut w = Vault::at(d.path());
         assert!(matches!(w.unlock("nope"), Err(VaultError::WrongPassword)));
         assert!(!w.unlocked());
         w.unlock("master").unwrap();
-        assert_eq!(w.password("h1").unwrap().expose(), "hunter2");
+        assert_eq!(w.password("h1", "u@h:22").unwrap().expose(), "hunter2");
         let old = std::fs::read(d.path().join("vault.json")).unwrap();
         let old_key = w.open.as_ref().unwrap().0.clone();
         assert!(matches!(w.change_password("guess", "new"), Err(VaultError::WrongPassword)));
@@ -345,8 +362,8 @@ mod tests {
         let f = w.file().unwrap();
         assert!(unseal(&old_key, "relay-vault-contents", &f.contents).is_none() && *w.open.as_ref().unwrap().0 != *old_key);
         // An instance that still holds the old key destroys nothing.
-        assert!(matches!(v.set_password("h2", None), Err(VaultError::Changed)));
-        w.set_password("h2", Some(Secret::new("x"))).unwrap();
+        assert!(matches!(v.set_password("h2", "", Secret::default()), Err(VaultError::Changed)));
+        w.set_password("h2", "", Secret::new("x")).unwrap();
         assert!(matches!(v.unlock("master"), Err(VaultError::WrongPassword)));
         w.unlock("new").unwrap();
         assert_eq!(w.identities().len(), 1);
@@ -357,7 +374,7 @@ mod tests {
         // Files of earlier versions have the same form.
         std::fs::write(d.path().join("vault.json"), old).unwrap();
         w.unlock("master").unwrap();
-        assert_eq!(w.password("h1").unwrap().expose(), "hunter2");
+        assert_eq!(w.password("h1", "u@h:22").unwrap().expose(), "hunter2");
     }
 
     #[test]
@@ -372,5 +389,44 @@ mod tests {
         f.contents.data = B64.encode(c);
         crate::persist::save_json(&p, &f).unwrap();
         assert!(matches!(v.unlock("m"), Err(VaultError::Damaged)));
+    }
+
+    #[test]
+    fn what_cannot_be_written_is_not_changed_either() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::at(d.path());
+        v.create("m").unwrap();
+        let key = generate_ed25519("a", None).unwrap();
+        v.put_identity(Identity { id: "i".into(), name: "one".into(), private_key: Some(key), ..Default::default() }).unwrap();
+        v.set_password("h", "u@h:22", Secret::new("p")).unwrap();
+        // The file is gone, as if the disk had failed.
+        std::fs::rename(d.path().join("vault.json"), d.path().join("away")).unwrap();
+        assert!(v.put_identity(Identity { id: "i".into(), name: "two".into(), ..Default::default() }).is_err());
+        assert!(v.remove_identity("i").is_err());
+        assert!(v.set_password("h", "u@h:22", Secret::new("q")).is_err());
+        assert!(v.remove_password("h").is_err());
+        assert_eq!((v.identity("i").unwrap().name.as_str(), v.password("h", "u@h:22").unwrap().expose()), ("one", "p"));
+        std::fs::rename(d.path().join("away"), d.path().join("vault.json")).unwrap();
+        v.remove_password("h").unwrap();
+        assert!(!v.has_password("h"));
+    }
+
+    #[test]
+    fn passwords_go_only_where_they_belong() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::at(d.path());
+        v.create("m").unwrap();
+        v.set_password("h", "u@good:22", Secret::new("p")).unwrap();
+        for other in ["u@bad:22", "u@good:2222", "root@good:22", ""] { assert!(v.password("h", other).is_none()); }
+        assert!(v.password("h", "u@good:22").is_some());
+        // One of an earlier version is tied to the first place it is used for.
+        v.change(|c| c.endpoints.clear()).unwrap();
+        assert!(v.password("h", "u@good:22").is_some());
+        v.bind_password("h", "u@good:22").unwrap();
+        v.bind_password("h", "u@bad:22").unwrap();
+        assert!(v.password("h", "u@bad:22").is_none() && v.password("h", "u@good:22").is_some());
+        let mut w = Vault::at(d.path());
+        w.unlock("m").unwrap();
+        assert!(w.password("h", "u@bad:22").is_none() && w.password("h", "u@good:22").is_some());
     }
 }

@@ -16,7 +16,16 @@ use std::time::{Duration, Instant};
 pub struct Server { child: Option<Child>, pub port: u16, pub dir: PathBuf, pub extra: String }
 
 pub fn sshd() -> Option<&'static str> {
-    ["/usr/sbin/sshd", "/usr/bin/sshd"].into_iter().find(|p| Path::new(p).exists())
+    let p = ["/usr/sbin/sshd", "/usr/bin/sshd"].into_iter().find(|p| Path::new(p).exists());
+    if p.is_none() { skip("sshd"); }
+    p
+}
+
+/// Says that a test cannot run here. Where the program is meant to be there,
+/// as in the release builds, it fails instead: `RELAY_REQUIRE=sshd,tex,browser`.
+pub fn skip(what: &str) {
+    assert!(!std::env::var("RELAY_REQUIRE").unwrap_or_default().split(',').any(|w| w == what), "{what} is missing");
+    eprintln!("SKIPPED: {what} is not installed");
 }
 
 impl Server {

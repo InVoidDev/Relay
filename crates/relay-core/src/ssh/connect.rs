@@ -49,12 +49,13 @@ impl client::Handler for Client {
         };
         let fingerprint = known_hosts::fingerprint(key);
         match known_hosts::verify(&self.known, &self.host, self.port, key) {
-            Verdict::Trusted => Ok(true),
-            Verdict::Revoked => fail(SshError::HostKeyRevoked(self.host.clone())),
-            Verdict::Changed { location } => {
+            Err(e) => fail(e),
+            Ok(Verdict::Trusted) => Ok(true),
+            Ok(Verdict::Revoked) => fail(SshError::HostKeyRevoked(self.host.clone())),
+            Ok(Verdict::Changed { location }) => {
                 fail(SshError::HostKeyChanged { host: self.host.clone(), location, fingerprint })
             }
-            Verdict::Unknown => {
+            Ok(Verdict::Unknown) => {
                 self.prompting.store(true, Ordering::Relaxed);
                 let q = Question::HostKey {
                     host: if self.port == 22 { self.host.clone() } else { format!("{}:{}", self.host, self.port) },
@@ -133,7 +134,7 @@ pub async fn connect(
         let mut preferred = russh::Preferred::default();
         // Without SHA-1, like OpenSSH since 8.8: such a signature could be forged.
         preferred.key.to_mut().retain(|k| !matches!(k, russh::keys::Algorithm::Rsa { hash: None }));
-        let recorded = known_hosts::known_algorithms(known, &p.host, p.port);
+        let recorded = known_hosts::known_algorithms(known, &p.host, p.port)?;
         if !recorded.is_empty() {
             let mut keys = preferred.key.to_vec();
             keys.sort_by_key(|k| !recorded.iter().any(|r| same_type(r, k)));

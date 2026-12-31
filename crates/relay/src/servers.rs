@@ -49,25 +49,41 @@ fn key_files(home: &std::path::Path) -> Vec<String> {
 }
 
 /// Saves a server. The password goes to the vault, which must be open then, or
-/// is used for the next connection only.
+/// is used for the next connection only. A saved one belongs to its address and
+/// user; for another place it has to be entered again.
 pub fn store(a: &mut App, mut h: HostProfile, password: Option<Secret>, keep: bool, connect: bool) -> Result<(), String> {
-    if matches!(h.auth, Auth::AskPassword | Auth::SavedPassword) {
-        let had = a.engine.host(&h.id).is_some_and(|x| x.auth == Auth::SavedPassword);
-        h.auth = if keep { Auth::SavedPassword } else { Auth::AskPassword };
+    let old = a.engine.host(&h.id);
+    let moved = old.as_ref().is_some_and(|o| o.endpoint() != h.endpoint());
+    let had = old.as_ref().is_some_and(|o| o.auth == Auth::SavedPassword);
+    let by_password = matches!(h.auth, Auth::AskPassword | Auth::SavedPassword);
+    if by_password { h.auth = if keep { Auth::SavedPassword } else { Auth::AskPassword }; }
+    let once = {
         let mut v = a.engine.vault.lock().unwrap();
-        if keep {
-            if let Some(p) = password { v.set_password(&h.id, Some(p)).map_err(|e| e.to_string())?; }
-            else if v.unlocked() && v.password(&h.id).is_none() { return Err("Enter the password to save.".into()); }
-        } else {
-            if had { v.set_password(&h.id, None).map_err(|e| e.to_string())?; }
-            a.engine.password_once(&h.id, password);
+        match (h.auth == Auth::SavedPassword, password) {
+            (true, Some(p)) => { v.set_password(&h.id, &h.endpoint(), p).map_err(|e| e.to_string())?; None }
+            (true, None) if moved || !had || v.unlocked() && v.password(&h.id, &h.endpoint()).is_none() => return Err(ENTER.into()),
+            (true, None) => None,
+            // The vault first: were it to fail later, the password would stay unnoticed.
+            (false, p) => { if had || v.has_password(&h.id) { v.remove_password(&h.id).map_err(|e| e.to_string())?; } p.filter(|_| by_password) }
         }
-    }
+    };
     let id = MachineId(h.id.clone());
     a.engine.put_host(h).map_err(|e| e.to_string())?;
+    a.engine.password_once(&id.0, once);
     a.ws.member_mut(&id);
     if connect { a.join(&id); }
     Ok(())
+}
+const ENTER: &str = "Enter the password to save. A saved one is only used for the address and user it was entered for.";
+
+fn delete(a: &mut App, id: &str, password: bool) {
+    // In this order, what fails leaves everything as it was.
+    let r = if password { a.engine.vault.lock().unwrap().remove_password(id).map_err(|e| e.to_string()) } else { Ok(()) };
+    if let Err(e) = r.and_then(|()| a.engine.remove_host(id).map_err(|e| e.to_string())) { return a.error(format!("The server was not deleted: {e}")); }
+    let m = MachineId(id.into());
+    a.disconnect(&m);
+    a.ws.remove_machine(&m);
+    a.show_servers(None);
 }
 
 #[derive(Default)]
@@ -180,7 +196,7 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
             });
             ui.add_space(4.0);
             // Open where something in it is set.
-            let set = !h.jump.is_empty() || h.read_only || h.tmux || h.connect_at_startup || !h.auto_reconnect;
+            let set = !h.jump.is_empty() || h.read_only || h.no_copies || h.tmux || h.connect_at_startup || !h.auto_reconnect;
             CollapsingHeader::new("Advanced").id_salt(("advanced", &h.id)).default_open(set).show(ui, |ui| Grid::new("more").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
                 ui.label("Connect through");
                 ui.vertical(|ui| {
@@ -201,6 +217,7 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                     ui.checkbox(&mut h.auto_reconnect, "Reconnect automatically");
                     ui.checkbox(&mut h.connect_at_startup, "Connect when Relay starts");
                     ui.checkbox(&mut h.read_only, "Read-only: Relay never changes files on this server");
+                    ui.checkbox(&mut h.no_copies, "Keep no copies of its files on this computer").on_hover_text("No local history, and no recovery of unsaved text after a crash or a restart. Versions kept earlier stay until they expire or you clear the local history in the settings. A file that has to be rewritten in place is still copied here for that moment.");
                     ui.checkbox(&mut h.tmux, "Keep terminals alive with tmux");
                 });
                 ui.end_row();
@@ -225,8 +242,10 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                     if s.error.is_empty() {
                         let had = hosts.iter().any(|x| x.id == h.id && x.auth == Auth::SavedPassword);
                         let password = (!s.password.is_empty()).then(|| Secret::new(s.password.clone()));
-                        let vault = matches!(h.auth, Auth::AskPassword | Auth::SavedPassword) && if s.keep { password.is_some() || !had } else { had };
-                        if s.keep && !had && password.is_none() { s.error = "Enter the password to save.".into(); }
+                        let moved = hosts.iter().any(|x| x.id == h.id && x.endpoint() != h.endpoint());
+                        let saves = matches!(h.auth, Auth::AskPassword | Auth::SavedPassword) && s.keep;
+                        let vault = if saves { password.is_some() } else { had };
+                        if saves && (!had || moved) && password.is_none() { s.error = ENTER.into(); }
                         else if vault && !vault_open {
                             let (h, keep) = (h.clone(), s.keep);
                             a.with_vault(Box::new(move |a| {
@@ -241,14 +260,12 @@ pub fn show(a: &mut App, ui: &mut Ui, s: &mut ServersUi) -> bool {
                 }
                 if known && ui.button("Delete…").clicked() {
                     let (id, title) = (h.id.clone(), h.title().to_owned());
-                    a.confirm("Delete server?", format!("Remove {title} and its saved password from Relay? Nothing on the server is changed."), "Delete", move |a| {
-                        let m = MachineId(id.clone());
-                        a.disconnect(&m);
-                        a.ws.remove_machine(&m);
-                        let _ = a.engine.vault.lock().unwrap().set_password(&id, None);
-                        if let Err(e) = a.engine.remove_host(&id) { a.error(e.to_string()); }
-                        a.show_servers(None);
-                    });
+                    let saved = a.engine.host(&id).is_some_and(|h| h.auth == Auth::SavedPassword) || a.engine.vault.lock().unwrap().has_password(&id);
+                    let i = id.clone();
+                    let mut buttons: Vec<crate::dialogs::Button> = vec![("Delete".into(), Box::new(move |a: &mut App| if saved { a.with_vault(Box::new(move |a| delete(a, &i, true))) } else { delete(a, &i, false) }))];
+                    // For those who cannot open the vault any more.
+                    if saved && !vault_open { buttons.push(("Delete, but Leave the Password in the Vault".into(), Box::new(move |a: &mut App| delete(a, &id, false)))); }
+                    a.dialogs.push(Dialog::Confirm { title: "Delete server?".into(), text: format!("Remove {title}{} from Relay? Nothing on the server is changed.", if saved { " and its saved password" } else { "" }), buttons });
                 }
             });
             if let Some(r) = done { s.done(r); }

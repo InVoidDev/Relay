@@ -33,7 +33,7 @@ pub struct Engine {
     local: Arc<LocalMachine>,
     hosts: Arc<RwLock<Vec<HostProfile>>>,
     /// Passwords typed for the next connection only.
-    once: Arc<Mutex<HashMap<String, Secret>>>,
+    once: Arc<Mutex<HashMap<String, (String, Secret)>>>,
     links: Mutex<HashMap<String, Link>>,
     notify: Notify,
     /// Seconds between metric samples; 0 turns monitoring off.
@@ -54,7 +54,7 @@ impl Prompter for Ask {
 struct Routes {
     hosts: Arc<RwLock<Vec<HostProfile>>>,
     vault: Arc<Mutex<Vault>>,
-    once: Arc<Mutex<HashMap<String, Secret>>>,
+    once: Arc<Mutex<HashMap<String, (String, Secret)>>>,
     file: std::path::PathBuf,
 }
 
@@ -64,14 +64,16 @@ impl RouteSource for Routes {
         let hosts = self.hosts.read().unwrap().clone();
         let mut order = Vec::new();
         expand(&hosts, id, &mut order, &mut Vec::new())?;
-        let vault = self.vault.lock().unwrap();
+        let mut vault = self.vault.lock().unwrap();
         order.into_iter().map(|p| {
             let mut c = Credentials::default();
             let locked = || SshError::Auth("the vault is locked; unlock it and connect again".into());
             match &p.auth {
                 Auth::SavedPassword => {
                     if !vault.unlocked() { return Err(locked()); }
-                    c.password = vault.password(&p.id).cloned();
+                    let to = p.endpoint();
+                    c.password = vault.password(&p.id, &to).cloned();
+                    if c.password.is_some() { vault.bind_password(&p.id, &to).map_err(|e| SshError::Auth(e.to_string()))?; }
                 }
                 Auth::Identity { id } => {
                     if !vault.unlocked() { return Err(locked()); }
@@ -80,19 +82,29 @@ impl RouteSource for Routes {
                     c.password = i.password.clone();
                     c.key = i.private_key.clone().map(|k| (k, i.passphrase.clone()));
                 }
-                Auth::AskPassword => c.password = self.once.lock().unwrap().remove(&p.id),
+                Auth::AskPassword => c.password = self.once.lock().unwrap().remove(&p.id).filter(|o| o.0 == p.endpoint()).map(|o| o.1),
                 _ => {}
             }
             Ok((p, c))
         }).collect()
     }
     fn learned(&self, id: &str, auth: Auth) {
-        let mut hosts = self.hosts.write().unwrap();
-        // The user may have chosen in the meantime.
-        let Some(h) = hosts.iter_mut().find(|h| h.id == id && h.auth == Auth::Default) else { return };
-        h.auth = auth;
-        if let Err(e) = crate::persist::save_json(&self.file, &*hosts) { log::warn!("cannot save the servers: {e}"); }
+        let r = change(&self.hosts, &self.file, |hosts| {
+            // The user may have chosen in the meantime.
+            if let Some(h) = hosts.iter_mut().find(|h| h.id == id && h.auth == Auth::Default) { h.auth = auth; }
+        });
+        if let Err(e) = r { log::warn!("cannot save the servers: {e}"); }
     }
+}
+
+/// Changes the list of servers, in memory only once that is on the disk.
+fn change(hosts: &RwLock<Vec<HostProfile>>, file: &std::path::Path, f: impl FnOnce(&mut Vec<HostProfile>)) -> std::io::Result<()> {
+    let mut h = hosts.write().unwrap();
+    let mut new = h.clone();
+    f(&mut new);
+    if new != *h { crate::persist::save_json(file, &new)?; }
+    *h = new;
+    Ok(())
 }
 
 /// Jump hosts, each preceded by its own, followed by the host itself.
@@ -126,23 +138,35 @@ impl Engine {
 
     pub fn hosts(&self) -> Vec<HostProfile> { self.hosts.read().unwrap().clone() }
     pub fn host(&self, id: &str) -> Option<HostProfile> { self.hosts.read().unwrap().iter().find(|h| h.id == id).cloned() }
+    /// Adds or changes a server. One that is now another computer or account
+    /// is disconnected, and gets nothing that was meant for the old one.
     pub fn put_host(&self, p: HostProfile) -> std::io::Result<()> {
-        let mut h = self.hosts.write().unwrap();
-        match h.iter_mut().find(|x| x.id == p.id) { Some(x) => *x = p, None => h.push(p) }
-        crate::persist::save_json(&self.dirs.config.join("hosts.json"), &*h)
+        let old = self.host(&p.id).filter(|o| o.endpoint() != p.endpoint());
+        if let Some(o) = &old && o.auth == Auth::SavedPassword {
+            // A password of an earlier version does not know its place yet.
+            let mut v = self.vault.lock().unwrap();
+            if v.unlocked() { v.bind_password(&o.id, &o.endpoint()).map_err(std::io::Error::other)?; }
+            else if v.exists() { return Err(std::io::Error::other("the vault must be unlocked to change a server with a saved password")); }
+        }
+        let id = MachineId(p.id.clone());
+        change(&self.hosts, &self.dirs.config.join("hosts.json"), |h| match h.iter_mut().find(|x| x.id == p.id) { Some(x) => *x = p, None => h.push(p) })?;
+        if old.is_some() {
+            self.once.lock().unwrap().remove(&id.0);
+            if self.links.lock().unwrap().contains_key(&id.0) { self.disconnect(&id); }
+        }
+        Ok(())
     }
     pub fn remove_host(&self, id: &str) -> std::io::Result<()> {
+        change(&self.hosts, &self.dirs.config.join("hosts.json"), |h| { h.retain(|x| x.id != id); h.iter_mut().for_each(|x| x.jump.retain(|j| j != id)); })?;
         self.links.lock().unwrap().remove(id);
         self.once.lock().unwrap().remove(id);
-        let mut h = self.hosts.write().unwrap();
-        h.retain(|x| x.id != id);
-        h.iter_mut().for_each(|x| x.jump.retain(|j| j != id));
-        crate::persist::save_json(&self.dirs.config.join("hosts.json"), &*h)
+        Ok(())
     }
     /// Uses this password for the next connection and then forgets it.
     pub fn password_once(&self, id: &str, p: Option<Secret>) {
+        let to = self.host(id).map(|h| h.endpoint());
         let mut o = self.once.lock().unwrap();
-        match p { Some(p) => drop(o.insert(id.into(), p)), None => drop(o.remove(id)) }
+        match p.zip(to) { Some((p, to)) => drop(o.insert(id.into(), (to, p))), None => drop(o.remove(id)) }
     }
     /// The user-visible name of a machine.
     pub fn title(&self, m: &MachineId) -> String {

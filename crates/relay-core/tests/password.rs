@@ -127,7 +127,7 @@ fn a_saved_password_needs_no_question() {
     let f = fixture(MethodKind::Password, Auth::SavedPassword, &[]);
     let mut v = f.engine.vault.lock().unwrap();
     v.create("master password").unwrap();
-    v.set_password("h", Some(Secret::new(PASSWORD))).unwrap();
+    v.set_password("h", &f.engine.host("h").unwrap().endpoint(), Secret::new(PASSWORD)).unwrap();
     drop(v);
     assert_eq!(f.connect(), ConnState::Online);
     assert!(f.questions.lock().unwrap().is_empty());
@@ -173,4 +173,58 @@ fn the_method_that_worked_is_remembered() {
     assert_eq!(f.engine.host("h").unwrap().auth, Auth::AskPassword);
     let saved: Vec<HostProfile> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(saved, f.engine.hosts());
+}
+
+#[test]
+fn a_saved_password_never_goes_to_another_place() {
+    let f = fixture(MethodKind::Password, Auth::SavedPassword, &[]);
+    let old = f.engine.host("h").unwrap();
+    {
+        let mut v = f.engine.vault.lock().unwrap();
+        v.create("master password").unwrap();
+        v.set_password("h", &old.endpoint(), Secret::new(PASSWORD)).unwrap();
+    }
+    assert_eq!(f.connect(), ConnState::Online);
+    f.tried.lock().unwrap().clear();
+    // Another account, or the same computer under another name: what is
+    // connected ends, and the password stays here. The user is asked instead.
+    for h in [HostProfile { user: "eve".into(), ..old.clone() }, HostProfile { host: "localhost".into(), ..old.clone() }] {
+        f.engine.put_host(h).unwrap();
+        let t = Instant::now();
+        while f.engine.state(&f.id).online() { assert!(t.elapsed() < Duration::from_secs(5), "still connected to the old place"); std::thread::sleep(Duration::from_millis(5)); }
+        f.questions.lock().unwrap().clear();
+        assert!(matches!(f.connect(), ConnState::Offline { .. }));
+        assert_eq!((f.questions.lock().unwrap().len(), f.tried.lock().unwrap().len()), (1, 0));
+    }
+    // Back at the place it was saved for, it is used again.
+    f.engine.put_host(old.clone()).unwrap();
+    assert_eq!(f.connect(), ConnState::Online);
+    // The place cannot be changed where the password cannot be tied to the old one.
+    f.engine.vault.lock().unwrap().lock();
+    assert!(f.engine.put_host(HostProfile { host: "localhost".into(), ..old.clone() }).is_err());
+    assert_eq!(f.engine.host("h").unwrap(), old);
+    f.engine.put_host(HostProfile { name: "new name".into(), ..old }).unwrap();
+}
+
+#[test]
+fn a_password_for_one_connection_belongs_to_its_place() {
+    let f = fixture(MethodKind::Password, Auth::AskPassword, &[]);
+    let old = f.engine.host("h").unwrap();
+    f.engine.password_once("h", Some(Secret::new(PASSWORD)));
+    f.engine.put_host(HostProfile { host: "localhost".into(), ..old.clone() }).unwrap();
+    f.engine.put_host(old).unwrap();
+    f.connect();
+    assert!(f.tried.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_server_list_that_cannot_be_written_stays_as_it_is() {
+    let f = fixture(MethodKind::Password, Auth::AskPassword, &[]);
+    let file = f._dir.path().join("config/hosts.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let before = f.engine.hosts();
+    assert!(f.engine.put_host(HostProfile { name: "other".into(), ..before[0].clone() }).is_err());
+    assert!(f.engine.remove_host("h").is_err());
+    assert_eq!(f.engine.hosts(), before);
 }

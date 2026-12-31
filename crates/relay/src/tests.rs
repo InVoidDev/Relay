@@ -756,7 +756,7 @@ fn servers_offer_three_ways_to_sign_in() {
     use relay_core::vault::Secret;
     let d = tempfile::tempdir().unwrap();
     let mut a = start(d.path());
-    let password = |a: &App| a.engine.vault.lock().unwrap().password("s").map(|p| p.expose().to_owned());
+    let password = |a: &App| a.engine.vault.lock().unwrap().password("s", &a.engine.host("s").unwrap().endpoint()).map(|p| p.expose().to_owned());
     // A profile of an earlier version, in which nothing in particular was chosen.
     let h = HostProfile { id: "s".into(), name: "box".into(), host: "127.0.0.1".into(), port: 9, ..Default::default() };
     assert_eq!(h.auth, Auth::Default);
