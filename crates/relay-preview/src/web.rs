@@ -158,7 +158,7 @@ pub fn find(chosen: &str) -> Vec<PathBuf> {
     v
 }
 
-struct Chrome { child: Child, input: Option<Box<dyn Write + Send>>, profile: Option<tempfile::TempDir>, next: u64, scale: f32 }
+struct Chrome { child: Child, input: Option<Box<dyn Write + Send>>, profile: Option<tempfile::TempDir>, next: u64, scale: f32, stuck: bool }
 
 impl Chrome {
     fn start(program: &Path, scale: f32, serial: u64, tx: &mpsc::Sender<Msg>) -> std::io::Result<Self> {
@@ -203,7 +203,7 @@ impl Chrome {
             }
             let _ = tx.send(Msg::Gone(serial));
         })?;
-        Ok(Self { child, input: Some(input), profile: Some(profile), next: 0, scale })
+        Ok(Self { child, input: Some(input), profile: Some(profile), next: 0, stuck: false, scale })
     }
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> u64 {
         self.next += 1;
@@ -219,10 +219,11 @@ impl Chrome {
 
 impl Drop for Chrome {
     fn drop(&mut self) {
-        self.send(None, "Browser.close", json!({}));
+        // One with a page that is stuck would not close, but crash after a while.
+        if !self.stuck { self.send(None, "Browser.close", json!({})); }
+        let end = Instant::now() + Duration::from_secs(if self.stuck { 0 } else { 3 });
         // It also ends when its pipe does.
-        self.input = None;
-        let end = Instant::now() + Duration::from_secs(3);
+        if !self.stuck { self.input = None; }
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < end { std::thread::sleep(Duration::from_millis(15)); }
         #[cfg(unix)]
         if matches!(self.child.try_wait(), Ok(None)) { let _ = Command::new("/bin/kill").args(["-9", "--", &format!("-{}", self.child.id())]).stderr(Stdio::null()).status(); }
@@ -440,13 +441,13 @@ impl State {
         if !self.spoke && now - self.started > START { self.stop(); return self.next_program(); }
         if self.due.is_some_and(|d| d <= now) {
             // A page that is stuck would not make room for the next one either.
-            if self.ping.is_some_and(|p| now - p.1 > Duration::from_secs(1)) { self.stop(); return self.start(); }
+            if self.ping.is_some_and(|p| now - p.1 > Duration::from_secs(1)) { self.give_up(); return self.start(); }
             self.reload();
         }
         if self.session.is_none() || self.asking { return; }
         match self.ping {
             Some((_, at)) if now - at > HANG => {
-                self.stop();
+                self.give_up();
                 (self.emit)(Event::Failed("The page did not respond any more and was ended.".into()));
             }
             Some((_, at)) if self.again.is_none() && now - at > HANG / 2 => self.again = self.page("Runtime.evaluate", json!({ "expression": "1" })),
@@ -479,6 +480,8 @@ impl State {
         if !self.programs.is_empty() { let p = self.programs.remove(0); log::warn!("{} cannot show previews", p.display()); }
         self.start();
     }
+    /// Ends a browser whose page does not react.
+    fn give_up(&mut self) { if let Some(c) = &mut self.chrome { c.stuck = true; } self.stop(); }
     fn stop(&mut self) {
         self.chrome = None;
         (self.session, self.context, self.due, self.since, self.ping, self.picking) = (None, None, None, None, None, None);
@@ -557,7 +560,7 @@ impl State {
                 if v["error"].is_null() { self.refused = 0; } else {
                     self.refused += 1;
                     // The previous one never ends: its scripts are stuck.
-                    if self.refused > 4 { self.stop(); return self.start(); }
+                    if self.refused > 4 { self.give_up(); return self.start(); }
                     self.due = Some(Instant::now() + PAUSE);
                 }
             }
