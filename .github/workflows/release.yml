@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }} ${{ inputs.systems }}
   cancel-in-progress: true
 
 defaults:
