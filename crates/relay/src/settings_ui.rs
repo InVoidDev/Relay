@@ -90,6 +90,7 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
                     row(ui, "Local shell", |ui| { ui.add(TextEdit::singleline(&mut s.terminal_shell).hint_text("Your login shell").desired_width(280.0)); });
                     row(ui, "Font size", |ui| { ui.add(DragValue::new(&mut s.terminal_font_size).range(7.0..=40.0).speed(0.1)); });
                     row(ui, "Scrollback lines", |ui| { ui.add(DragValue::new(&mut s.terminal_scrollback).range(100..=200_000).speed(100)); });
+                    row(ui, "Ask before closing a shell", |ui| { ui.checkbox(&mut s.ask_before_closing_shell, "").on_hover_text("Closing a shell ends the programs running in it."); });
                 }),
                 5 => {
                     ui.label(RichText::new("Commands run on the machine that stores the file. Variables: $file, $file_path, $file_name, $file_base_name, $folder.").color(t.muted));

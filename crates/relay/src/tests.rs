@@ -2030,3 +2030,19 @@ fn a_click_beside_a_window_closes_it() {
     beside(&mut a);
     assert!(std::fs::read_to_string(d.path().join("relay/config/settings.json")).unwrap().contains("21.0"));
 }
+
+#[test]
+fn closing_a_shell_asks_unless_told_not_to() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    assert!(a.settings.ask_before_closing_shell);
+    for ask in [true, false] {
+        a.settings.ask_before_closing_shell = ask;
+        crate::terminal_view::open(&mut a, MachineId::local(), None);
+        until(&mut a, "the shell", |a| a.terms.iter().any(|t| t.term.is_some()));
+        crate::terminal_view::close_tab(&mut a, 0);
+        assert_eq!((a.dialogs.len(), a.terms.len()), if ask { (1, 1) } else { (0, 0) });
+        if ask { press(&mut a, egui::Key::Enter); }
+        assert!(a.terms.is_empty() && a.dialogs.is_empty() && !a.ws.layout.terminal);
+    }
+}

@@ -46,6 +46,8 @@ pub struct Settings {
     pub terminal_shell: String,
     pub terminal_font_size: f32,
     pub terminal_scrollback: usize,
+    /// Before a shell that still runs is closed.
+    pub ask_before_closing_shell: bool,
     pub monitoring: bool,
     pub monitor_interval_s: u64,
     /// Keep earlier versions of saved files on this computer.
@@ -96,7 +98,7 @@ impl Default for Settings {
             default_encoding: "UTF-8".into(), auto_save: AutoSave::Off, auto_save_delay_ms: 1500,
             restore_session: true, reconnect_at_startup: true, show_hidden: true,
             exclude: [".git", "node_modules", "target", "__pycache__", ".venv", ".svn", ".hg", ".cache", "dist"].map(String::from).into(),
-            terminal_shell: String::new(), terminal_font_size: 13.0, terminal_scrollback: 10_000,
+            terminal_shell: String::new(), terminal_font_size: 13.0, terminal_scrollback: 10_000, ask_before_closing_shell: true,
             monitoring: true, monitor_interval_s: 5, local_history: true, history_versions: 50, history_days: 30, max_file_mb: 256,
             vault_autolock_minutes: None, vault_lock_minutes: 0, vault_keychain: false, preview_browser: String::new(), keys: BTreeMap::new(), build_systems: Vec::new(),
             snippets: vec![

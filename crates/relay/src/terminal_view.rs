@@ -183,6 +183,18 @@ fn clean(s: &str) -> String {
     RE.replace_all(s, "").replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Closes a terminal, after a question if something may still run in it.
+pub fn close_tab(a: &mut App, i: usize) {
+    let x = &a.terms[i];
+    let live = x.term.as_ref().is_some_and(|t| !t.exited());
+    let id = x.id;
+    let drop_it = move |a: &mut App| {
+        if let Some(t) = a.terms.iter().find(|t| t.id == id) { end_session(a, t); }
+        a.terms.retain(|t| t.id != id); if a.terms.is_empty() && a.build.is_none() { a.ws.layout.terminal = false; crate::commands::focus_editor(a); }
+    };
+    if live && a.settings.ask_before_closing_shell { let n = x.name.clone(); a.confirm("Close terminal?", format!("Programs running in “{n}” will be ended."), "Close", drop_it); } else { drop_it(a); }
+}
+
 pub fn panel(a: &mut App, ui: &mut Ui) {
     // The panel keeps its size whatever it shows.
     ui.set_min_size(ui.available_size());
@@ -225,17 +237,7 @@ pub fn panel(a: &mut App, ui: &mut Ui) {
             }
         });
     });
-    if let Some(i) = close {
-        let x = &a.terms[i];
-        let live = x.term.as_ref().is_some_and(|t| !t.exited());
-        let id = x.id;
-        let drop_it = move |a: &mut App| {
-            if let Some(t) = a.terms.iter().find(|t| t.id == id) { end_session(a, t); }
-            a.terms.retain(|t| t.id != id); if a.terms.is_empty() && a.build.is_none() { a.ws.layout.terminal = false; crate::commands::focus_editor(a); }
-        };
-        if live { let n = x.name.clone(); a.confirm("Close terminal?", format!("Programs running in “{n}” will be ended."), "Close", drop_it); } else { drop_it(a); }
-        return;
-    }
+    if let Some(i) = close { return close_tab(a, i); }
     let area = ui.available_rect_before_wrap();
     ui.painter().rect_filled(area, 0.0, t.editor);
     if show_build { build_output(a, ui); return; }
