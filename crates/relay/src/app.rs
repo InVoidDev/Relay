@@ -200,9 +200,14 @@ pub struct App {
     /// Commands chosen while the interface was being drawn.
     pub deferred: Vec<Cmd>,
     pub frame_start: Instant,
+    /// Starts of Relay with `--wait` that have not returned yet.
+    pub waiting: Vec<Waiting>,
     #[cfg(test)]
     pub on_ask: Option<Box<dyn Fn(Event)>>,
 }
+
+/// Each file with the tabs that show it, once there are any. The caller returns when this is dropped.
+pub struct Waiting { files: Vec<(Location, Option<Vec<u64>>)>, forever: bool, _done: mpsc::Sender<()> }
 
 pub fn window_size(d: &Dirs) -> [f32; 2] { persist::load_json::<Global>(&d.state.join("state.json")).0.window.unwrap_or([1200.0, 780.0]) }
 
@@ -238,7 +243,7 @@ impl App {
             terms: vec![], term_active: 0, term_focus: false, web_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), latex: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
-            last_activity: now, active_at: std::time::SystemTime::now(), quitting: false, font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
+            last_activity: now, active_at: std::time::SystemTime::now(), quitting: false, waiting: vec![], font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
             #[cfg(test)]
             on_ask: None,
         };
@@ -441,12 +446,40 @@ impl App {
         for a in args { self.open_arg(&a); }
     }
 
-    /// Opens a path or `ssh://` URL given on the command line.
-    pub fn open_arg(&mut self, arg: &str) {
+    /// Keeps `done` until every one of these files has been closed. Without
+    /// one, or for a folder, that is when Relay ends.
+    pub fn wait_for(&mut self, files: Vec<Option<Location>>, done: mpsc::Sender<()>) {
+        let forever = files.is_empty() || files.iter().any(|f| f.is_none());
+        self.waiting.push(Waiting { files: files.into_iter().flatten().map(|l| (l, None)).collect(), forever, _done: done });
+    }
+    fn end_waiting(&mut self) {
+        let mut w = std::mem::take(&mut self.waiting);
+        for x in &mut w {
+            x.files.retain_mut(|(l, tabs)| {
+                // By tab from then on, as a file may get another name.
+                let now: Vec<u64> = self.all_tabs().filter(|t| match &t.kind {
+                    TabKind::Doc(d) => self.docs.get(d).is_some_and(|d| d.d.location.as_ref() == Some(l)),
+                    TabKind::View(v) => v.location == *l,
+                    _ => false,
+                }).map(|t| t.id).collect();
+                if !now.is_empty() { *tabs = Some(now); return true; }
+                tabs.as_ref().is_none_or(|ids| self.all_tabs().any(|t| ids.contains(&t.id)))
+            });
+        }
+        w.retain(|x| x.forever || !x.files.is_empty());
+        self.waiting = w;
+    }
+    /// A file that cannot be opened will not be closed either.
+    fn not_opened(&mut self, l: &Location) { for w in &mut self.waiting { w.files.retain(|f| f.0 != *l || f.1.is_some()); } }
+
+    /// Opens a path or `ssh://` URL given on the command line, and says which
+    /// file that is unless it has to be asked for.
+    pub fn open_arg(&mut self, arg: &str) -> Option<Location> {
         if let Some(rest) = arg.strip_prefix("ssh://") {
             let (auth, path) = rest.split_once('/').map_or((rest, String::new()), |(a, p)| (a, format!("/{p}")));
             let id = self.host_for(auth);
             self.connect(&id);
+            let known = (!path.is_empty() && !path.starts_with("/~/")).then(|| Location::new(id.clone(), path.clone()));
             let engine = self.engine.clone();
             // The connection may need answers from the user; wait for it.
             self.task(async move {
@@ -469,7 +502,7 @@ impl App {
                 let kind = m.stat(&path).await;
                 Some((Location::new(id, path), kind))
             }, |a, r| if let Some((l, kind)) = r { a.open_any(l, None, kind) });
-            return;
+            return known;
         }
         let (path, line) = match arg.rsplit_once(':') {
             Some((p, l)) if !std::path::Path::new(arg).exists() && l.parse::<usize>().is_ok() => (p, l.parse::<usize>().ok()),
@@ -478,8 +511,9 @@ impl App {
         let p = std::path::absolute(path).unwrap_or_else(|_| path.into());
         let l = Location::local(relay_core::path::normalize(&relay_core::path::from_native(&p)));
         let m = self.engine.machine(&l.machine);
-        let l2 = l.clone();
+        let (l2, known) = (l.clone(), l.clone());
         self.task(async move { m.stat(&l2.path).await }, move |a, k| a.open_any(l, line.map(|n| n.saturating_sub(1)), k));
+        Some(known)
     }
 
     fn open_any(&mut self, l: Location, line: Option<usize>, stat: relay_core::FsResult<relay_core::machine::Stat>) {
@@ -489,7 +523,7 @@ impl App {
             Ok(_) if dir => self.add_root(l),
             Ok(_) => self.open_with(l, How { line, ..Default::default() }),
             Err(FsError::NotFound) => { let id = self.add_doc(Document::for_new_file(l)); self.show_doc(id); }
-            Err(e) => { let d = self.describe(&l); self.error(format!("{d}: {e}")); }
+            Err(e) => { self.not_opened(&l); let d = self.describe(&l); self.error(format!("{d}: {e}")); }
         }
     }
 
@@ -568,7 +602,7 @@ impl App {
         }
         match r.and_then(|x| Document::from_loaded(l.clone(), x, None).map_err(|e| e.to_string())) {
             Ok(d) => { self.add_doc(d); self.show_open(&l, how); }
-            Err(e) => { let d = self.describe(&l); self.error(format!("Cannot open {d}: {e}")); }
+            Err(e) => { self.not_opened(&l); let d = self.describe(&l); self.error(format!("Cannot open {d}: {e}")); }
         }
     }
     /// Shows a file that has been loaded.
@@ -1347,6 +1381,11 @@ impl App {
             if age >= due { self.save_session(); } else { let w = due - age; wake = Some(wake.map_or(w, |x| x.min(w))); }
         }
         if !self.transfers.is_empty() { wake = Some(Duration::from_millis(120)); }
+        if !self.waiting.is_empty() {
+            self.end_waiting();
+            let w = Duration::from_millis(500);
+            wake = Some(wake.map_or(w, |x| x.min(w)));
+        }
         if let Some(w) = wake { self.ctx.request_repaint_after(w); }
 
         if self.ctx.input(|i| i.viewport().close_requested()) && !self.may_quit() { self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }

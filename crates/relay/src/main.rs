@@ -5,6 +5,7 @@
 
 mod app;
 mod commands;
+mod detach;
 mod dialogs;
 mod drag;
 mod editor;
@@ -45,11 +46,16 @@ Usage: relay [PATH[:LINE] | ssh://[USER@]HOST[:PORT]/PATH]...
   relay ssh://devserver/srv/app    Open a file or folder on a server
 
 Options:
+  -w, --wait       Return when the given files are closed, e.g. for
+                   git config --global core.editor \"relay --wait\"
   -h, --help       Show this help
   -V, --version    Show the version
 
+Started from a terminal, Relay opens its window and returns. The window stays
+when the terminal is closed.
+
 RELAY_HOME       Keep all settings and state in this folder
-RELAY_LOG        Log level, e.g. info or debug";
+RELAY_LOG        Log level, e.g. info or debug; Relay then stays in the terminal";
 
 struct Window { app: app::App, started: Option<Instant> }
 
@@ -106,22 +112,28 @@ fn run() -> anyhow::Result<()> {
     }
     env_logger::Builder::from_env(env_logger::Env::new().filter_or("RELAY_LOG", "warn,relay=warn")).format_timestamp_millis().init();
     let mut open = Vec::new();
-    for a in std::env::args_os().skip(1) {
+    let apart = std::env::args_os().nth(1).is_some_and(|a| a == detach::WINDOW);
+    let mut wait = false;
+    for a in std::env::args_os().skip(1 + apart as usize) {
         let a = a.to_string_lossy().into_owned();
         match a.as_str() {
             "-h" | "--help" => { println!("{HELP}"); return Ok(()); }
             "-V" | "--version" => { println!("relay {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
+            "-w" | "--wait" => wait = true,
             _ if a.starts_with("ssh://") => open.push(a),
             _ if a.starts_with('-') && !std::path::Path::new(&a).exists() => { eprintln!("relay: unknown option {a}\n\n{HELP}"); std::process::exit(2); }
             // The running instance may have another working directory.
             _ => open.push(std::path::absolute(&a).map(|p| p.to_string_lossy().into_owned()).unwrap_or(a)),
         }
     }
-    #[cfg(target_os = "macos")]
-    extend_path();
     let dirs = Dirs::discover();
     dirs.create()?;
-    if instance::forward(&dirs, &open) { return Ok(()); }
+    if instance::forward(&dirs, &open, wait) { return Ok(()); }
+    if wait { return detach::wait(&dirs, &open); }
+    #[cfg(unix)]
+    if !apart && detach::in_terminal() { return detach::window(&open); }
+    #[cfg(target_os = "macos")]
+    extend_path();
     let [w, h] = app::window_size(&dirs);
     // On macOS, the one of the application itself is to stay. The taskbar of
     // Windows is often light, so the logo needs its dark tile there.
@@ -137,11 +149,14 @@ fn run() -> anyhow::Result<()> {
     eframe::run_native("Relay", options, Box::new(move |cc| {
         let mut app = app::App::new(cc.egui_ctx.clone(), dirs.clone(), open)?;
         let post = app.poster();
-        let listening = instance::listen(&dirs, move |args| post(Box::new(move |a| {
-            for x in args { a.open_arg(&x); }
+        let listening = instance::listen(&dirs, move |args, wait| post(Box::new(move |a| {
+            let l: Vec<_> = args.iter().map(|x| a.open_arg(x)).collect();
+            if let Some(w) = wait { a.wait_for(l, w); }
             a.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         })));
         if let Err(e) = listening { app.error(format!("Files opened from the command line will not reach this window: {e}")); }
+        #[cfg(unix)]
+        if apart { detach::ready(); }
         Ok(Box::new(Window { app, started: Some(started) }))
     })).map_err(|e| anyhow::anyhow!("cannot open a window: {e}"))
 }

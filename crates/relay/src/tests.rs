@@ -1807,3 +1807,47 @@ fn an_interrupted_write_is_told_about() {
     drop(a);
     assert!(start(d.path()).toasts.is_empty(), "once");
 }
+
+#[test]
+fn who_waits_for_files_waits_until_they_are_closed() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let file = |n: &str| { let p = d.path().join(n); std::fs::write(&p, n).unwrap(); p.to_str().unwrap().to_owned() };
+    let ask = |a: &mut App, args: &[String]| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let l = args.iter().map(|x| a.open_arg(x)).collect();
+        a.wait_for(l, tx);
+        rx
+    };
+    let over = |rx: &std::sync::mpsc::Receiver<()>| rx.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected);
+    let (one, two) = (file("one.txt"), file("two.txt"));
+    let both = ask(&mut a, &[one.clone(), two.clone()]);
+    let none = ask(&mut a, &[]);
+    until(&mut a, "both files", |a| a.all_tabs().filter(|t| t.doc().is_some_and(|d| a.docs[&d].d.location.is_some())).count() == 2);
+    // A file that is there already counts as well, and so does one that does not exist yet.
+    let again = ask(&mut a, std::slice::from_ref(&one));
+    let new = ask(&mut a, &[d.path().join("new.txt").to_str().unwrap().to_owned()]);
+    until(&mut a, "the new file", |a| a.docs.values().any(|d| d.d.title == "new.txt"));
+    frame(&mut a);
+    assert!(![&both, &none, &again, &new].into_iter().any(over));
+    let close = |a: &mut App, name: &str| {
+        let (p, i) = a.panes.iter().enumerate().find_map(|(p, x)| Some((p, x.tabs.iter().position(|t| t.doc().is_some_and(|d| a.docs[&d].d.title == name))?))).unwrap();
+        a.close_tab(p, i);
+        frame(a);
+    };
+    close(&mut a, "one.txt");
+    assert!(over(&again) && !over(&both) && !over(&new));
+    close(&mut a, "two.txt");
+    assert!(over(&both) && !over(&new));
+    close(&mut a, "new.txt");
+    assert!(over(&new) && !over(&none));
+    // What cannot be opened keeps nobody waiting, a folder does.
+    std::fs::File::create(d.path().join("huge")).unwrap().set_len((a.settings.max_file_mb + 1) << 20).unwrap();
+    let huge = ask(&mut a, &[d.path().join("huge").to_str().unwrap().to_owned()]);
+    let folder = ask(&mut a, &[d.path().to_str().unwrap().to_owned()]);
+    until(&mut a, "the refusal", |a| a.toasts.iter().any(|t| t.error && t.text.contains("huge")));
+    frame(&mut a);
+    assert!(over(&huge) && !over(&folder));
+    drop(a);
+    assert!(over(&folder) && over(&none));
+}

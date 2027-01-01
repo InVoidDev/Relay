@@ -24,4 +24,20 @@ sleep 3
 kill -0 $pid
 if grep -E "ERROR|panicked" "$dir/log"; then exit 1; fi
 if [ -n "${SCREENSHOT:-}" ]; then eval "$SCREENSHOT" || echo "no screenshot"; fi
+kill $pid; wait $pid 2> /dev/null || true
+# From a terminal, the window stays when that is gone. Who waits does so until Relay ends.
+if ! command -v cygpath > /dev/null; then
+    unset RELAY_LOG
+    terminal() { python3 -c 'import os, pty, sys; sys.exit(os.WEXITSTATUS(pty.spawn(sys.argv[1:])))' "$@" < /dev/null; }
+    terminal "$program" "$dir/project"
+    sleep 2
+    pid=$(pgrep -nf -- "--window $dir/project")
+    terminal "$program" "$dir/project/main.rs"
+    "$program" --wait "$dir/project/README.md" &
+    second=$!
+    sleep 2
+    kill -0 $second
+    kill $pid
+    wait $second
+fi
 echo "works"
