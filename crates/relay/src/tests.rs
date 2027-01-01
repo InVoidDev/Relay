@@ -1922,6 +1922,8 @@ fn panels_slide_and_then_rest() {
         let mut v = vec![bottom(&a)];
         for _ in 0..60 { frame(&mut a); v.push(bottom(&a)); }
         assert!(v.windows(2).all(|w| if shown { w[0] >= w[1] } else { w[0] <= w[1] }) && v.iter().filter(|h| **h != v[0] && **h != v[v.len() - 1]).count() >= 3, "{v:?}");
+        // A shell may take longer to start than these frames did.
+        if shown { until(&mut a, "the keyboard", |a| a.term_focus); }
         assert_eq!((a.term_focus, v[v.len() - 1] == full), (shown, !shown), "the keyboard goes along");
     }
     commands::run(&mut a, Cmd::ToggleTerminal);
