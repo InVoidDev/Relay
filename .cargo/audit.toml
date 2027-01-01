@@ -1,5 +1,5 @@
 # `cargo audit` reads Cargo.lock, which also lists zbus 4.4 with its zvariant 4.2:
 # an optional dependency of `keyring` that is never compiled. The workflow checks
-# that this stays so. The versions in use, zbus 5.19 and zvariant 5.15, have the fixes.
+# that this stays so. The versions in use, zbus 5.19.3 and zvariant 5.15, have the fixes.
 [advisories]
-ignore = ["RUSTSEC-2026-0724", "RUSTSEC-2026-0740", "RUSTSEC-2026-0741"]
+ignore = ["RUSTSEC-2026-0724", "RUSTSEC-2026-0740", "RUSTSEC-2026-0741", "RUSTSEC-2026-0752"]
