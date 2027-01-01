@@ -28,6 +28,17 @@ impl ServersUi {
     fn done(&mut self, r: Result<(), String>) {
         match r { Ok(()) => { self.saved = true; self.password.clear(); } Err(e) => self.error = e }
     }
+    /// Whether something was entered that has not been saved.
+    pub fn unsaved(&self, a: &App) -> bool {
+        let Some(h) = &self.edit else { return false };
+        if !self.password.is_empty() { return true; }
+        let Some(old) = a.engine.host(&h.id) else { return [&h.host, &h.user, &h.name].iter().any(|s| !s.trim().is_empty()) };
+        // Whether a password is kept is known by the checkbox here, and by the kind of sign-in there.
+        let kept = old.auth == Auth::SavedPassword;
+        let plain = |h: &HostProfile| HostProfile { auth: if h.auth == Auth::SavedPassword { Auth::AskPassword } else { h.auth.clone() }, ..h.clone() };
+        let now = plain(h);
+        (now.auth == Auth::AskPassword && self.keep != kept) || self.port.trim() != old.port.to_string() || HostProfile { port: old.port, ..now } != plain(&old)
+    }
     /// Shows how the first connection turned out to work.
     pub fn learned(&mut self, h: &HostProfile) {
         if let Some(e) = self.edit.as_mut().filter(|e| e.id == h.id && e.auth == Auth::Default) { e.auth = h.auth.clone(); }
@@ -92,6 +103,21 @@ fn delete(a: &mut App, id: &str, password: bool) {
 
 #[derive(Default)]
 pub struct VaultUi { edit: Option<Identity>, key: String, password: String, passphrase: String, master: String, new_master: String, error: String }
+impl VaultUi {
+    /// Whether something was entered that has not been saved.
+    pub fn unsaved(&self, a: &App) -> bool {
+        if [&self.key, &self.password, &self.passphrase, &self.master, &self.new_master].iter().any(|s| !s.is_empty()) { return true; }
+        let Some(i) = &self.edit else { return false };
+        let v = a.engine.vault.lock().unwrap();
+        // A locked vault shows nothing that could be lost.
+        if !v.unlocked() { return false; }
+        let (name, user) = v.identity(&i.id).map_or((NEW, ""), |o| (&o.name, &o.username));
+        // A new key has no public one until it is saved.
+        i.name != name || i.username != user || (i.private_key.is_some() && i.public_key.is_empty())
+    }
+}
+/// What an identity is called until it gets a name.
+const NEW: &str = "New identity";
 
 impl App {
     pub fn show_servers(&mut self, h: Option<HostProfile>) {
@@ -301,7 +327,7 @@ pub fn show_vault(a: &mut App, ui: &mut Ui, s: &mut VaultUi) -> bool {
                     }
                 }
             });
-            if ui.button("New Identity").clicked() { *s = VaultUi { edit: Some(Identity { id: new_id(), name: "New identity".into(), username: String::new(), password: None, private_key: None, passphrase: None, public_key: String::new() }), ..Default::default() }; }
+            if ui.button("New Identity").clicked() { *s = VaultUi { edit: Some(Identity { id: new_id(), name: NEW.into(), username: String::new(), password: None, private_key: None, passphrase: None, public_key: String::new() }), ..Default::default() }; }
         });
         ui.separator();
         ui.vertical(|ui| {

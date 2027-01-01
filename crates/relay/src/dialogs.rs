@@ -17,7 +17,7 @@ pub enum Dialog {
     Confirm { title: String, text: String, buttons: Vec<Button> },
     /// The same for what must not be agreed to by accident: Enter does nothing.
     Consent { title: String, text: String, buttons: Vec<Button> },
-    Input { title: String, label: String, value: String, ok: Option<Box<dyn FnOnce(&mut App, String) + Send>>, fresh: bool },
+    Input { title: String, label: String, value: String, before: String, ok: Option<Box<dyn FnOnce(&mut App, String) + Send>>, fresh: bool },
     Ask { host: String, question: Question, answers: Vec<String>, reply: Option<oneshot::Sender<Option<Vec<Secret>>>>, fresh: bool },
     /// A message or question of a previewed page; `value` is there for `prompt`.
     Page { text: String, value: Option<String>, cancel: bool, answer: Option<Box<dyn FnOnce(Option<String>) + Send>>, fresh: bool },
@@ -83,7 +83,7 @@ impl App {
         self.dialogs.push(Dialog::Confirm { title: title.into(), text: text.into(), buttons: vec![(ok.into(), Box::new(f))] });
     }
     pub fn input(&mut self, title: &str, label: &str, value: &str, f: impl FnOnce(&mut App, String) + Send + 'static) {
-        self.dialogs.push(Dialog::Input { title: title.into(), label: label.into(), value: value.into(), ok: Some(Box::new(f)), fresh: true });
+        self.dialogs.push(Dialog::Input { title: title.into(), label: label.into(), value: value.into(), before: value.into(), ok: Some(Box::new(f)), fresh: true });
     }
     pub fn browse_folder(&mut self, at: Option<Location>) {
         self.dialogs.push(Dialog::Browse(Browse::new(Purpose::Folder, at, Box::new(|a, l| a.add_root(l)))));
@@ -120,14 +120,37 @@ pub fn show(a: &mut App) {
     let frame = egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(8.0).inner_margin(16.0);
     // Escape closes an open list or menu first.
     let popup = egui::Popup::is_any_open(&ctx);
-    egui::Modal::new(egui::Id::unique(("dialog", depth))).frame(frame).backdrop_color(egui::Color32::from_black_alpha(90)).show(&ctx, |ui| {
+    let outside = egui::Modal::new(egui::Id::unique(("dialog", depth))).frame(frame).backdrop_color(egui::Color32::from_black_alpha(90)).show(&ctx, |ui| {
         ui.set_width(if wide { 720.0 } else if matches!(d, Dialog::Browse(_)) { 520.0 } else { 400.0 });
         keep = body(a, ui, &mut d);
-    });
+    }).backdrop_response;
     let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-    if esc && keep && !popup { cancel(&mut d); keep = false; }
+    // The second click of a double click that opened the dialog is not meant for it.
+    let outside = outside.clicked() && !outside.double_clicked() && !outside.triple_clicked();
+    if keep && !popup && (esc || (outside && leaves(a, &d))) { cancel(&mut d); keep = false; }
+    if !keep && let Dialog::Settings(s) = &mut d { crate::settings_ui::leave(a, s); }
     // Actions may have opened further dialogs; those belong on top.
     if keep { a.dialogs.insert(depth.min(a.dialogs.len()), d); } else if a.dialogs.is_empty() { crate::commands::focus_editor(a); }
+}
+
+/// Whether a click beside a dialog closes it. That happens by accident, so it
+/// neither answers what concerns security nor throws away what was typed.
+fn leaves(a: &mut App, d: &Dialog) -> bool {
+    let unsaved = match d {
+        Dialog::Consent { .. } | Dialog::Ask { .. } | Dialog::Page { .. } => return false,
+        Dialog::Vault(v) => return !v.busy && v.a.is_empty() && v.b.is_empty(),
+        Dialog::Input { value, before, .. } => return value == before,
+        Dialog::Servers(s) => s.unsaved(a),
+        Dialog::VaultManager(s) => s.unsaved(a),
+        Dialog::Confirm { .. } | Dialog::Browse(_) | Dialog::Settings(_) | Dialog::About => false,
+    };
+    if unsaved {
+        let servers = matches!(d, Dialog::Servers(_));
+        a.consent("Close without saving?", "What you have entered here is not saved yet.", "Discard", move |a| {
+            a.dialogs.retain(|d| if servers { !matches!(d, Dialog::Servers(_)) } else { !matches!(d, Dialog::VaultManager(_)) });
+        });
+    }
+    !unsaved
 }
 
 fn cancel(d: &mut Dialog) {
@@ -181,7 +204,7 @@ fn body(a: &mut App, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
                 None => true,
             }
         }
-        Dialog::Input { title, label, value, ok, fresh } => {
+        Dialog::Input { title, label, value, ok, fresh, .. } => {
             heading(ui, title);
             let e = ui.add(TextEdit::singleline(value).hint_text(label.clone()).desired_width(f32::INFINITY));
             if std::mem::take(fresh) { e.request_focus(); }

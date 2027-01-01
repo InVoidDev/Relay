@@ -21,6 +21,9 @@ impl App {
     }
 }
 
+/// Writes what was changed.
+pub fn leave(a: &mut App, u: &mut SettingsUi) { if u.before.as_ref() != Some(&a.settings) { a.save_settings(); u.before = Some(a.settings.clone()); } }
+
 pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
     let t = a.theme.clone();
     heading(ui, "Settings");
@@ -130,7 +133,7 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
     ui.add_space(8.0);
     footer(ui, |ui| if ui.button("Close").clicked() { keep = false; });
     // Written once, when nothing is being dragged or typed any more.
-    if (!keep || !ui.ctx().egui_wants_keyboard_input()) && !ui.input(|i| i.pointer.any_down()) && u.before.as_ref() != Some(&a.settings) { a.save_settings(); u.before = Some(a.settings.clone()); }
+    if (!keep || !ui.ctx().egui_wants_keyboard_input()) && !ui.input(|i| i.pointer.any_down()) { leave(a, u); }
     keep
 }
 

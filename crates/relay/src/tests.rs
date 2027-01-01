@@ -42,6 +42,7 @@ fn now() -> f64 {
     t
 }
 fn steady() { STEPS.set(Some(START.elapsed().as_secs_f64())); }
+fn later(s: f64) { STEPS.set(STEPS.get().map(|t| t + s)); }
 fn press(a: &mut App, key: egui::Key) {
     let e = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     input(a, vec![e(true), e(false)]);
@@ -1955,4 +1956,77 @@ fn panels_slide_and_then_rest() {
     commands::run(&mut a, Cmd::ToggleSidebar);
     frame(&mut a);
     assert_eq!(left(&a), 0.0);
+}
+
+#[test]
+fn a_click_beside_a_window_closes_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    steady();
+    let server = HostProfile { id: "s".into(), name: "box".into(), host: "127.0.0.1".into(), port: 9, auth: Auth::AskPassword, ..Default::default() };
+    a.engine.put_host(server.clone()).unwrap();
+    let beside = |a: &mut App| {
+        for _ in 0..3 { frame(a); }
+        // Not the second click of a double one.
+        later(1.0);
+        click(a, egui::pos2(15.0, 400.0), egui::Modifiers::NONE);
+        frame(a);
+    };
+    let open: [(&str, fn(&mut App)); 7] = [
+        ("servers", |a| a.show_servers(None)), ("settings", |a| a.show_settings(false)), ("vault", |a| a.show_vault()), ("folder", |a| a.browse_folder(None)),
+        ("files", |a| commands::run(a, Cmd::OpenFile)), ("about", |a| commands::run(a, Cmd::About)), ("name", |a| a.input("Name", "", "x", |_, _| panic!("nobody agreed"))),
+    ];
+    for (name, f) in open {
+        f(&mut a);
+        frame(&mut a);
+        // Inside, it stays.
+        later(1.0);
+        click(&mut a, egui::pos2(600.0, 400.0), egui::Modifiers::NONE);
+        assert_eq!(a.dialogs.len(), 1, "{name}");
+        // An open list goes first.
+        if egui::Popup::is_any_open(&a.ctx) { beside(&mut a); assert_eq!(a.dialogs.len(), 1, "{name}"); }
+        beside(&mut a);
+        assert!(a.dialogs.is_empty(), "{name}");
+    }
+    a.confirm("Sure?", "", "Yes", |_| panic!("nobody agreed"));
+    beside(&mut a);
+    assert!(a.dialogs.is_empty());
+    // What concerns security wants an answer.
+    a.consent("Sure?", "", "Yes", |_| panic!("nobody agreed"));
+    beside(&mut a);
+    assert_eq!(a.dialogs.len(), 1);
+    a.dialogs.clear();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    a.dialogs.push(crate::dialogs::Dialog::ask("s".into(), relay_core::ssh::Question::Secrets { title: "Password".into(), detail: String::new(), prompts: vec![("Password".into(), false)] }, tx));
+    beside(&mut a);
+    assert!(a.dialogs.len() == 1 && rx.try_recv().is_err());
+    a.dialogs.clear();
+    // So does a master password that is being typed.
+    a.engine.vault.lock().unwrap().lock();
+    for typed in [false, true] {
+        a.show_vault();
+        for _ in 0..3 { frame(&mut a); }
+        if typed { input(&mut a, vec![egui::Event::Text("m".into())]); }
+        beside(&mut a);
+        assert_eq!(a.dialogs.len(), typed as usize);
+    }
+    a.dialogs.clear();
+    // What was typed is thrown away only after a question.
+    a.show_servers(Some(HostProfile { name: "other".into(), ..server.clone() }));
+    beside(&mut a);
+    assert!(matches!(&a.dialogs[..], [crate::dialogs::Dialog::Servers(_), crate::dialogs::Dialog::Consent { .. }]));
+    let Some(crate::dialogs::Dialog::Consent { buttons, .. }) = a.dialogs.pop() else { panic!() };
+    for b in buttons { (b.1)(&mut a); }
+    assert!(a.dialogs.is_empty());
+    // A saved password is no change by itself.
+    a.engine.put_host(HostProfile { auth: Auth::SavedPassword, ..server.clone() }).unwrap();
+    a.show_servers(a.engine.host("s"));
+    beside(&mut a);
+    assert!(a.dialogs.is_empty());
+    // Settings changed right before are kept.
+    a.show_settings(false);
+    frame(&mut a);
+    a.settings.font_size = 21.0;
+    beside(&mut a);
+    assert!(std::fs::read_to_string(d.path().join("relay/config/settings.json")).unwrap().contains("21.0"));
 }
