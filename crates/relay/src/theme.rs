@@ -198,7 +198,6 @@ impl Theme {
         w.noninteractive.fg_stroke = Stroke::new(1.0, self.text);
         ctx.all_styles_mut(|s| {
             s.visuals = v.clone();
-            s.animation_time = 0.0;
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
             s.spacing.button_padding = egui::vec2(8.0, 3.0);
             s.spacing.interact_size.y = 20.0;

@@ -56,16 +56,17 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, color: Color32, tip: &str) -> egui:
     let (r, resp) = ui.allocate_exact_size(vec2(22.0, 20.0), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     let v = ui.visuals();
-    if resp.hovered() { ui.painter().rect_filled(r, 3.0, v.widgets.hovered.bg_fill); }
-    paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, if resp.hovered() { v.text_color() } else { color });
+    let k = crate::motion::glow(ui.ctx(), ui.painter(), r, 3.0, v.widgets.hovered.bg_fill, resp.id, resp.hovered());
+    paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, color.lerp_to_gamma(v.text_color(), k));
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
 /// A button that stays marked while something is on.
 pub fn toggle(ui: &mut egui::Ui, icon: Icon, on: bool, off: Color32, accent: Color32, tip: &str) -> egui::Response {
     let under = ui.painter().add(egui::Shape::Noop);
-    let r = button(ui, icon, if on { accent } else { off }, tip);
-    if on { ui.painter().set(under, egui::Shape::rect_filled(r.rect, 3.0, accent.gamma_multiply(0.22))); }
+    let k = crate::motion::slide(ui.ctx(), ui.next_auto_id().with("on"), on);
+    let r = button(ui, icon, off.lerp_to_gamma(accent, k), tip);
+    if k > 0.0 { ui.painter().set(under, egui::Shape::rect_filled(r.rect, 3.0, accent.gamma_multiply(0.22 * k))); }
     r
 }
 

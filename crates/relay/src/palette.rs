@@ -123,8 +123,9 @@ pub fn show(a: &mut App) {
         (k(Key::ArrowDown), k(Key::ArrowUp), k(Key::Enter), k(Key::Escape))
     });
     let mut close = esc;
+    let drop = (1.0 - crate::motion::appear(&ctx, egui::Id::unique("palette opens"))) * 10.0;
     let mut pick = None;
-    let r = egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).fixed_pos(egui::pos2(screen.center().x - w / 2.0, screen.min.y + 34.0)).show(&ctx, |ui| {
+    let r = egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).fixed_pos(egui::pos2(screen.center().x - w / 2.0, screen.min.y + 34.0 - drop)).show(&ctx, |ui| {
         egui::Frame::new().fill(t.raised).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(6.0).inner_margin(6.0).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
             ui.set_width(w);
             let e = ui.add(egui::TextEdit::singleline(&mut p.query).hint_text(p.hint.clone()).desired_width(w - 8.0).font(FontId::proportional(14.0)));
@@ -157,7 +158,7 @@ pub fn show(a: &mut App) {
             let out = sa.show_rows(ui, rh, n, |ui, rows| for i in rows {
                 let k = p.shown[i];
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), rh), Sense::click());
-                if i == p.sel { ui.painter().rect_filled(rect, 3.0, t.selection); } else if resp.hovered() { ui.painter().rect_filled(rect, 3.0, t.hover); }
+                if i == p.sel { ui.painter().rect_filled(rect, 3.0, t.selection); } else { crate::motion::glow(ui.ctx(), ui.painter(), rect, 3.0, t.hover, resp.id, resp.hovered()); }
                 let pt = ui.painter().with_clip_rect(rect);
                 let l = rect.shrink2(vec2(8.0, 3.0));
                 if p.mode == Mode::Files {

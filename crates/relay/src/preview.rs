@@ -44,6 +44,8 @@ impl Previews {
     /// Ends all browsers and waits until their files are gone.
     pub fn end(&mut self) { for (_, w) in self.web.drain() { w.page.end(); } }
     /// Ends previews whose tab no longer shows one.
+    #[cfg(test)]
+    pub fn shows(&self, tab: u64) -> bool { self.live.contains_key(&tab) }
     pub fn keep(&mut self, tabs: &[u64]) { self.live.retain(|k, _| tabs.contains(k)); self.web.retain(|k, w| { w.pace(); tabs.contains(k) }); crate::web_view::rest_old(&mut self.web); self.svg.retain(|k, _| tabs.contains(k)); }
 }
 

@@ -40,7 +40,7 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
                     row(ui, "Font size", |ui| { ui.add(DragValue::new(&mut s.font_size).range(7.0..=40.0).speed(0.1)); });
                     row(ui, "Line height", |ui| { ui.add(DragValue::new(&mut s.line_height).range(1.0..=3.0).speed(0.01)); });
                     row(ui, "Interface scale", |ui| { ui.add(egui::Slider::new(&mut s.ui_scale, 0.7..=2.0).step_by(0.05).update_while_editing(false)); });
-                    for (l, v) in [("Line numbers", &mut s.line_numbers), ("Minimap", &mut s.minimap), ("Highlight current line", &mut s.highlight_line), ("Show whitespace", &mut s.show_whitespace)] { row(ui, l, |ui| { ui.checkbox(v, ""); }); }
+                    for (l, v) in [("Line numbers", &mut s.line_numbers), ("Minimap", &mut s.minimap), ("Highlight current line", &mut s.highlight_line), ("Show whitespace", &mut s.show_whitespace), ("Animations", &mut s.animations)] { row(ui, l, |ui| { ui.checkbox(v, ""); }); }
                     row(ui, "Custom themes", |ui| { ui.label(RichText::new(a.engine.dirs.config.join("themes").display().to_string()).color(t.muted)); });
                 }) }
                 1 => grid(ui, |ui| {

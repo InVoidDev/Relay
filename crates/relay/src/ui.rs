@@ -20,27 +20,27 @@ pub fn show(a: &mut App, ui: &mut Ui) {
     let flat = |c: Color32| egui::Frame::new().fill(c);
     Panel::top("menu").frame(flat(t.chrome).inner_margin(egui::Margin::symmetric(6, 2))).show_separator_line(false).show(ui, |ui| menu(a, ui));
     Panel::bottom("status").frame(flat(t.chrome)).exact_size(23.0).show_separator_line(false).show(ui, |ui| status(a, ui, &t));
-    if a.ws.layout.sidebar {
-        let r = Panel::left("sidebar").frame(flat(t.sidebar)).default_size(a.ws.layout.sidebar_width).size_range(120.0..=600.0).resizable(true).show(ui, |ui| {
+    // What slides out keeps its content until it is gone, but not the keyboard.
+    let mut open = a.ws.layout.sidebar;
+    let r = Panel::left("sidebar").frame(flat(t.sidebar)).default_size(a.ws.layout.sidebar_width).size_range(120.0..=600.0).resizable(true).drag_to_open(false).show_collapsible(ui, &mut open, |ui| {
             // The workspace indicators stay at the bottom, whatever the tree does.
             let (tree, strip) = ui.available_rect_before_wrap().split_top_bottom_at_y(ui.max_rect().max.y - crate::rooms::STRIP);
             ui.scope_builder(egui::UiBuilder::new().max_rect(tree), |ui| crate::sidebar::show(a, ui));
             ui.allocate_rect(strip, egui::Sense::hover());
             crate::rooms::dots(a, ui, strip, &t);
         });
-        a.ws.layout.sidebar_width = r.response.rect.width().round();
-    }
-    if a.ws.layout.terminal {
-        let max = (ui.available_height() - 80.0).max(90.0);
-        let r = Panel::bottom("terminal").frame(flat(t.chrome)).default_size(a.ws.layout.terminal_height).size_range(80.0..=max).resizable(true).show(ui, |ui| crate::terminal_view::panel(a, ui));
-        a.ws.layout.terminal_height = r.response.rect.height().round();
-    } else { a.term_focus = false; }
-    if a.find.is_some() && a.doc_id().is_some() {
-        Panel::bottom("find").frame(flat(t.chrome).inner_margin(6.0)).show(ui, |ui| crate::find::bar(a, ui));
-    }
+    if let Some(r) = r.filter(|_| a.ws.layout.sidebar) { a.ws.layout.sidebar_width = r.response.rect.width().round(); }
+    let max = (ui.available_height() - 80.0).max(90.0);
+    let mut open = a.ws.layout.terminal;
+    let r = Panel::bottom("terminal").frame(flat(t.chrome)).default_size(a.ws.layout.terminal_height).size_range(80.0..=max).resizable(true).drag_to_open(false).show_collapsible(ui, &mut open, |ui| crate::terminal_view::panel(a, ui));
+    if !a.ws.layout.terminal { a.term_focus = false; } else if let Some(r) = r { a.ws.layout.terminal_height = r.response.rect.height().round(); }
+    let mut open = a.find.is_some() && a.doc_id().is_some();
+    let finds = open;
+    Panel::bottom("find").frame(flat(t.chrome).inner_margin(6.0)).drag_to_open(false).show_collapsible(ui, &mut open, |ui| if finds { crate::find::bar(a, ui) });
+    a.previewed.clear();
     let area = ui.available_rect_before_wrap();
     panes(a, ui, area, &t);
-    let shown: Vec<u64> = a.all_tabs().filter(|t| t.preview).map(|t| t.id).collect();
+    let shown: Vec<u64> = a.all_tabs().filter(|t| t.preview || a.previewed.contains(&t.id)).map(|t| t.id).collect();
     a.previews.keep(&shown);
     let engine = a.engine.clone();
     a.latex.keep(&engine, &shown);
@@ -172,11 +172,16 @@ fn pane(a: &mut App, ui: &mut Ui, i: usize, r: Rect, t: &Theme) {
         TabKind::View(v) => crate::viewer::show(a, &mut ui, v, &mut view.want_focus, t),
         TabKind::Doc(d) => {
             let d = *d;
-            let edit = if preview { Rect::from_min_max(body.min, pos2(body.center().x - 1.0, body.max.y)) } else { body };
+            // The preview comes in from the right in its final size, so that it is drawn only once.
+            let k = crate::motion::slide(ui.ctx(), egui::Id::unique(("preview", id)), preview);
+            let edge = egui::lerp(body.max.x + 1.0..=body.center().x, k).round();
+            let edit = if k > 0.0 { Rect::from_min_max(body.min, pos2(edge - 1.0, body.max.y)) } else { body };
             ui.scope_builder(UiBuilder::new().max_rect(edit), |ui| document(a, ui, id, d, &mut view, t));
-            if preview {
-                let r = Rect::from_min_max(pos2(body.center().x + 1.0, body.min.y), body.max);
-                ui.painter().vline(body.center().x, body.y_range(), egui::Stroke::new(2.0, t.border));
+            if k > 0.0 {
+                a.previewed.push(id);
+                let r = Rect::from_min_size(pos2(edge + 1.0, body.min.y), vec2(body.max.x - body.center().x.round() - 1.0, body.height()));
+                ui.set_clip_rect(body.intersect(ui.clip_rect()));
+                ui.painter().vline(edge, body.y_range(), egui::Stroke::new(2.0, t.border));
                 ui.scope_builder(UiBuilder::new().max_rect(r), |ui| crate::preview::show(a, ui, id, d));
             }
         }
@@ -196,7 +201,7 @@ fn empty(a: &mut App, ui: &mut Ui, r: Rect, t: &Theme) {
     for (i, k) in [Cmd::QuickOpen, Cmd::AddFolder, Cmd::ConnectServer, Cmd::CommandPalette].into_iter().enumerate() {
         let row = Rect::from_center_size(c + vec2(0.0, 20.0 + i as f32 * 24.0), vec2(300.0, 22.0));
         let e = ui.interact(row, ui.scope_id().with(i), Sense::click());
-        let col = if e.hovered() { t.text } else { t.muted };
+        let col = t.muted.lerp_to_gamma(t.text, crate::motion::hover(ui.ctx(), e.id, e.hovered()));
         let title = k.short();
         ui.painter().text(row.left_center(), Align2::LEFT_CENTER, title, FontId::proportional(13.0), col);
         ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, a.keymap.label(k), FontId::proportional(12.0), t.faint);
@@ -356,15 +361,22 @@ fn tabs(a: &mut App, ui: &mut Ui, pane: usize, bar: Rect, t: &Theme) {
         if seen.width() <= 0.0 { continue; }
         let resp = ui.interact(seen, egui::Id::unique(("tab", inf.0)), Sense::click_and_drag());
         let on = i == active;
-        if on { p.rect_filled(r, 0.0, t.editor); if a.panes.len() > 1 && a.pane == pane { p.hline(r.x_range(), r.min.y + 1.0, egui::Stroke::new(2.0, t.accent)); } } else if resp.hovered() { p.rect_filled(r, 0.0, t.hover); }
+        let lit = crate::motion::hover(ui.ctx(), resp.id, resp.hovered() || (!on && ui.ctx().read_response(egui::Id::unique(("tabx", inf.0))).is_some_and(|x| x.hovered())));
+        let sel = crate::motion::slide(ui.ctx(), resp.id.with("on"), on);
+        p.rect_filled(r, 0.0, crate::motion::tint(t.hover, lit).lerp_to_gamma(t.editor, sel));
+        if on && a.panes.len() > 1 && a.pane == pane { p.hline(r.x_range(), r.min.y + 1.0, egui::Stroke::new(2.0, t.accent)); }
         if !on { p.vline(r.max.x - 0.5, r.shrink2(vec2(0.0, 8.0)).y_range(), egui::Stroke::new(1.0, t.border)); }
-        let col = if on { t.text } else { t.muted };
+        let col = t.muted.lerp_to_gamma(t.text, sel);
         let g = galleys[i].clone();
         let clip = Rect::from_min_max(r.min + vec2(12.0, 0.0), pos2(r.max.x - 26.0, r.max.y));
         p.with_clip_rect(clip.intersect(strip)).galley(pos2(clip.min.x, r.center().y - g.size().y / 2.0), g, col);
         let c = Rect::from_center_size(pos2(r.max.x - 15.0, r.center().y), vec2(16.0, 16.0));
         let cr = ui.interact(c.intersect(strip), egui::Id::unique(("tabx", inf.0)), Sense::click());
-        if inf.3 && !cr.hovered() { icons::paint(&p, c.shrink(3.0), Icon::Dot, t.accent); } else if on || resp.hovered() || cr.hovered() { icons::paint(&p, c.shrink(4.0), Icon::Close, if cr.hovered() { t.text } else { t.muted }); }
+        if inf.3 && !cr.hovered() { icons::paint(&p, c.shrink(3.0), Icon::Dot, t.accent); } else {
+            let over = crate::motion::hover(ui.ctx(), cr.id, cr.hovered());
+            let k = sel.max(lit).max(over);
+            if k > 0.0 { icons::paint(&p, c.shrink(4.0), Icon::Close, crate::motion::tint(t.muted.lerp_to_gamma(t.text, over), k)); }
+        }
         if !inf.4.is_empty() { resp.clone().on_hover_text(&inf.4); }
         if cr.clicked() || resp.middle_clicked() { act.push(Box::new(move |a| a.close_tab(pane, i))); }
         else if resp.clicked() { let twice = resp.double_clicked(); act.push(Box::new(move |a| { if twice { a.panes[pane].tabs[i].temporary = false; } a.pane = pane; a.panes[pane].active = i; crate::commands::focus_editor(a); a.on_tab_shown(); })); }
@@ -417,9 +429,11 @@ fn status(a: &mut App, ui: &mut Ui, t: &Theme) {
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         ui.add_space(5.0);
-        let tint = |on| if on { t.text } else { t.muted };
-        if icons::button(ui, Icon::Sidebar, tint(a.ws.layout.sidebar), "Toggle explorer").clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::ToggleSidebar))); }
-        if icons::button(ui, Icon::Terminal, tint(a.ws.layout.terminal), "Toggle terminal").clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::ToggleTerminal))); }
+        let tint = |ui: &Ui, on| t.muted.lerp_to_gamma(t.text, crate::motion::slide(ui.ctx(), ui.next_auto_id().with("on"), on));
+        let sidebar = tint(ui, a.ws.layout.sidebar);
+        if icons::button(ui, Icon::Sidebar, sidebar, "Toggle explorer").clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::ToggleSidebar))); }
+        let terminal = tint(ui, a.ws.layout.terminal);
+        if icons::button(ui, Icon::Terminal, terminal, "Toggle terminal").clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::ToggleTerminal))); }
         let hosts = a.engine.hosts();
         let on: Vec<_> = hosts.iter().filter(|h| a.engine.state(&MachineId(h.id.clone())).online()).collect();
         let s = icons::button(ui, Icon::Server, if on.is_empty() { t.muted } else { t.added }, "");

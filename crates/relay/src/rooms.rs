@@ -202,7 +202,9 @@ pub fn dots(a: &mut App, ui: &mut Ui, r: Rect, t: &Theme) {
         let cell = Rect::from_min_size(pos2(left + i as f32 * step, r.min.y), vec2(step, r.height()));
         let resp = ui.interact(cell, egui::Id::unique(("workspace", id)), Sense::click_and_drag());
         let on = a.ws.id == *id;
-        let (size, color) = if on { (3.5, t.text) } else if resp.hovered() || resp.dragged() { (2.8, t.muted) } else { (2.5, t.faint) };
+        let (k, sel) = (crate::motion::hover(ui.ctx(), resp.id, resp.hovered() || resp.dragged()), crate::motion::slide(ui.ctx(), resp.id.with("on"), on));
+        let size = egui::lerp(2.5 + 0.3 * k..=3.5, sel);
+        let color = t.faint.lerp_to_gamma(t.muted, k).lerp_to_gamma(t.text, sel);
         ui.painter().circle_filled(cell.center(), size, color);
         if resp.clicked() { let id = id.clone(); todo.push(Box::new(move |a| a.switch_to(&id))); }
         if resp.dragged_by(egui::PointerButton::Primary) && let Some(p) = resp.interact_pointer_pos() {

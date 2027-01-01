@@ -339,7 +339,7 @@ fn browse(a: &mut App, ui: &mut egui::Ui, b: &mut Browse, enter: bool) -> bool {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 21.0, v.len(), |ui, rows| for e in &v[rows] {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::click());
-                    if b.selected.contains(&e.name) { ui.painter().rect_filled(r, 3.0, t.selection); } else if resp.hovered() { ui.painter().rect_filled(r, 3.0, t.hover); }
+                    if b.selected.contains(&e.name) { ui.painter().rect_filled(r, 3.0, t.selection); } else { crate::motion::glow(ui.ctx(), ui.painter(), r, 3.0, t.hover, resp.id, resp.hovered()); }
                     let dir = e.kind == Kind::Dir;
                     if dir { icons::paint(ui.painter(), egui::Rect::from_center_size(r.left_center() + vec2(12.0, 0.0), vec2(13.0, 13.0)), Icon::Folder, t.accent); }
                     ui.painter().text(r.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, &e.name, FontId::proportional(13.0), t.text);
@@ -411,7 +411,8 @@ pub fn toasts(a: &mut App) {
             });
         }
         for (i, x) in a.toasts.iter().enumerate() {
-            let r = frame(if x.error { t.deleted } else { t.border }).show(ui, |ui| { ui.set_max_width(340.0); ui.label(&x.text) }).response;
+            let k = crate::motion::appear(&ctx, egui::Id::unique(("toast", &x.text)));
+            let r = ui.scope(|ui| { ui.multiply_opacity(k); frame(if x.error { t.deleted } else { t.border }).show(ui, |ui| { ui.set_max_width(340.0); ui.label(&x.text) }).response }).inner;
             if r.interact(Sense::click()).clicked() { dismiss = Some(i); }
         }
     });

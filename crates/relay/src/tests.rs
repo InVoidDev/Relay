@@ -27,12 +27,21 @@ fn output(a: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
     let ctx = a.ctx.clone();
     let size = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
     a.logic();
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), time: Some(START.elapsed().as_secs_f64()), events, ..Default::default() }, |ui| { crate::app::shortcuts(a); ui::show(a, ui) });
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(size), time: Some(now()), events, ..Default::default() }, |ui| { crate::app::shortcuts(a); ui::show(a, ui) });
     out.textures_delta.clear();
     for c in std::mem::take(&mut a.deferred) { commands::run(a, c); }
     out
 }
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+thread_local! { static STEPS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) }; }
+/// The time of the next frame: the real one, or after `steady` 10 ms more than
+/// that of the last one, however slow the computer is.
+fn now() -> f64 {
+    let Some(t) = STEPS.get() else { return START.elapsed().as_secs_f64() };
+    STEPS.set(Some(t + 0.01));
+    t
+}
+fn steady() { STEPS.set(Some(START.elapsed().as_secs_f64())); }
 fn press(a: &mut App, key: egui::Key) {
     let e = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     input(a, vec![e(true), e(false)]);
@@ -1157,9 +1166,8 @@ fn indicators_are_at_the_bottom_of_the_sidebar() {
     assert_eq!(a.ws.id, third, "dragging is no click");
     // Hidden with the sidebar.
     a.ws.layout.sidebar = false;
-    for _ in 0..2 { frame(&mut a); }
     let id = egui::Id::unique(("workspace", &third));
-    assert!(a.ctx.read_response(id).is_none());
+    until(&mut a, "the sidebar to go", |a| a.ctx.read_response(id).is_none());
 }
 
 #[test]
@@ -1850,4 +1858,101 @@ fn who_waits_for_files_waits_until_they_are_closed() {
     assert!(over(&huge) && !over(&folder));
     drop(a);
     assert!(over(&folder) && over(&none));
+}
+
+/// Frames until nothing asks for another one, and what was measured in each.
+fn settle<T>(a: &mut App, f: impl Fn(&App) -> T) -> Vec<T> {
+    let (t, mut v) = (Instant::now(), Vec::new());
+    loop {
+        let out = output(a, vec![]);
+        v.push(f(a));
+        if out.viewport_output.values().all(|v| v.repaint_delay > Duration::from_millis(100)) { return v; }
+        assert!(t.elapsed() < Duration::from_secs(10), "the window never comes to rest");
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[test]
+fn panels_slide_and_then_rest() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    steady();
+    a.settings.monitoring = false;
+    std::fs::write(d.path().join("a.md"), "# Title\n\ntext\n").unwrap();
+    a.open(local(&d.path().join("a.md")));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| d.d.title == "a.md"));
+    settle(&mut a, |_| ());
+    let left = |a: &App| a.pane_area.x;
+    let width = a.ws.layout.sidebar_width;
+    let open = left(&a);
+    assert!(open >= width);
+    for (shown, from, to) in [(false, open, 0.0), (true, 0.0, open)] {
+        commands::run(&mut a, Cmd::ToggleSidebar);
+        let v = settle(&mut a, left);
+        assert!(v.iter().filter(|x| **x > 0.0 && **x < open).count() >= 3, "{v:?}");
+        assert!(v.windows(2).all(|w| (w[1] - w[0]) * (to - from) >= 0.0), "{v:?}");
+        assert_eq!((*v.last().unwrap(), a.ws.layout.sidebar, a.ws.layout.sidebar_width), (to, shown, width));
+    }
+    // The preview stays until it is out of sight, and no longer.
+    let tab = a.tab().unwrap().id;
+    commands::run(&mut a, Cmd::TogglePreview);
+    frame(&mut a);
+    until(&mut a, "the preview", |a| a.previews.shows(tab));
+    settle(&mut a, |_| ());
+    commands::run(&mut a, Cmd::TogglePreview);
+    let v = settle(&mut a, |a| a.previews.shows(tab));
+    assert!(v.iter().filter(|x| **x).count() >= 3 && !v.last().unwrap(), "{v:?}");
+    // The find bar too, and the editor has the keyboard again.
+    let bottom = |a: &App| a.pane_area.h;
+    let full = bottom(&a);
+    commands::run(&mut a, Cmd::Find);
+    let v = settle(&mut a, bottom);
+    assert!(*v.last().unwrap() < full - 20.0, "{v:?}");
+    press(&mut a, egui::Key::Escape);
+    assert!(a.find.is_none());
+    assert_eq!(*settle(&mut a, bottom).last().unwrap(), full);
+    // The terminal by its shortcut, from the editor and from itself.
+    commands::focus_editor(&mut a);
+    settle(&mut a, |_| ());
+    let key = |pressed| egui::Event::Key { key: egui::Key::Backtick, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers { ctrl: !cfg!(target_os = "macos"), command: true, mac_cmd: cfg!(target_os = "macos"), ..Default::default() } };
+    for shown in [true, false, true] {
+        input(&mut a, vec![key(true), key(false)]);
+        assert_eq!(a.ws.layout.terminal, shown);
+        let mut v = vec![bottom(&a)];
+        for _ in 0..60 { frame(&mut a); v.push(bottom(&a)); }
+        assert!(v.windows(2).all(|w| if shown { w[0] >= w[1] } else { w[0] <= w[1] }) && v.iter().filter(|h| **h != v[0] && **h != v[v.len() - 1]).count() >= 3, "{v:?}");
+        assert_eq!((a.term_focus, v[v.len() - 1] == full), (shown, !shown), "the keyboard goes along");
+    }
+    commands::run(&mut a, Cmd::ToggleTerminal);
+    settle(&mut a, |_| ());
+    // What the pointer comes to lights up in steps, in the menu bar and the tabs alike.
+    let fills = |a: &mut App, at: egui::Pos2| {
+        let out = output(a, vec![]);
+        let c: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape { egui::Shape::Rect(r) if r.rect.contains(at) && r.rect.height() < 32.0 && r.rect.width() < 300.0 => Some(r.fill), _ => None }).collect();
+        (c, out.viewport_output.values().all(|v| v.repaint_delay > Duration::from_millis(100)))
+    };
+    a.new_file();
+    settle(&mut a, |_| ());
+    for name in ["View", "a.md"] {
+        let at = texts(&mut a).into_iter().filter(|x| x.0 == name).map(|x| x.1.center()).next_back().unwrap();
+        for p in [at, egui::pos2(700.0, 500.0)] {
+            input(&mut a, vec![egui::Event::PointerMoved(p)]);
+            let (mut v, t) = (Vec::new(), Instant::now());
+            loop {
+                let (c, rests) = fills(&mut a, at);
+                if v.last() != Some(&c) { v.push(c); }
+                if rests { break; }
+                assert!(t.elapsed() < Duration::from_secs(5), "{name} never comes to rest");
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert!(v.len() >= 4, "{name}: {v:?}");
+        }
+    }
+    // Switched off, everything is there at once.
+    a.settings.animations = false;
+    a.apply_settings();
+    frame(&mut a);
+    commands::run(&mut a, Cmd::ToggleSidebar);
+    frame(&mut a);
+    assert_eq!(left(&a), 0.0);
 }

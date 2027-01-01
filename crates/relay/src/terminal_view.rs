@@ -313,7 +313,9 @@ fn selected(term: &Terminal) -> Option<String> { term.term.lock().selection_to_s
 fn tab(ui: &mut Ui, t: &Theme, on: bool, name: &str, icon: Option<Icon>, mark: Color32, closable: bool) -> (bool, bool) {
     let g = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.0), if on { t.text } else { t.muted });
     let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 48.0, 22.0), Sense::click());
-    if on { ui.painter().rect_filled(r, 4.0, t.selected); } else if resp.hovered() { ui.painter().rect_filled(r, 4.0, t.hover); }
+    let k = crate::motion::hover(ui.ctx(), resp.id, resp.hovered() && !on);
+    let sel = crate::motion::slide(ui.ctx(), resp.id.with("on"), on);
+    ui.painter().rect_filled(r, 4.0, crate::motion::tint(t.hover, k).lerp_to_gamma(t.selected, sel));
     let i = Rect::from_center_size(r.left_center() + vec2(12.0, 0.0), vec2(12.0, 12.0));
     icons::paint(ui.painter(), i, icon.unwrap_or(Icon::Dot), mark);
     let y = r.center().y - g.size().y / 2.0;

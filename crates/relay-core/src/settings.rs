@@ -26,6 +26,8 @@ pub struct Settings {
     pub minimap: bool,
     pub highlight_line: bool,
     pub show_whitespace: bool,
+    /// Panels slide, and buttons light up gradually.
+    pub animations: bool,
     pub auto_pair: bool,
     pub autocomplete: bool,
     pub tab_width: usize,
@@ -89,7 +91,7 @@ impl Default for Settings {
         let sn = |s: &str, t: &str, b: &str| Snippet { trigger: t.into(), syntax: s.into(), body: b.into() };
         Self {
             theme: "Relay Mariana".into(), font: String::new(), font_size: 13.0, line_height: 1.45, ui_scale: 1.0,
-            line_numbers: true, minimap: true, highlight_line: true, show_whitespace: false, auto_pair: true, autocomplete: true,
+            line_numbers: true, minimap: true, highlight_line: true, show_whitespace: false, animations: true, auto_pair: true, autocomplete: true,
             tab_width: 4, use_tabs: false, detect_indentation: true, trim_on_save: false, final_newline: false,
             default_encoding: "UTF-8".into(), auto_save: AutoSave::Off, auto_save_delay_ms: 1500,
             restore_session: true, reconnect_at_startup: true, show_hidden: true,

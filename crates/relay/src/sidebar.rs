@@ -490,19 +490,21 @@ fn draw(a: &mut App, ui: &mut Ui, t: &Theme, r: Rect, i: usize, rows: &[Row], ac
     let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
     let c = r.center().y;
     let icon = |i: Icon, x: f32, size: f32, col: Color32| icons::paint(&p, Rect::from_center_size(egui::pos2(r.min.x + x, c), vec2(size, size)), i, col);
+    let arrow = |ui: &Ui, id: egui::Id, open: bool, x: f32| crate::motion::arrow(&p, Rect::from_center_size(egui::pos2(r.min.x + x, c), vec2(9.0, 9.0)), crate::motion::slide(ui.ctx(), id.with("open"), open), t.muted);
     match &rows[i] {
         Row::Heading(s) => { p.text(egui::pos2(r.min.x + 10.0, c + 1.0), Align2::LEFT_CENTER, s, FontId::proportional(10.5), t.muted); }
         Row::Message { text, depth, error } => { p.text(egui::pos2(r.min.x + 24.0 + *depth as f32 * 12.0, c), Align2::LEFT_CENTER, text, FontId::proportional(11.5), if *error { t.deleted } else { t.faint }); }
         Row::Action { text, machine, what } => {
             let resp = ui.interact(r, ui.scope_id().with(("action", i)), Sense::click());
-            if resp.hovered() { p.rect_filled(r, 0.0, t.hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            crate::motion::glow(ui.ctx(), &p, r, 0.0, t.hover, resp.id, resp.hovered());
+            if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             p.text(egui::pos2(r.min.x + 40.0, c), Align2::LEFT_CENTER, text, FontId::proportional(12.0), t.accent);
             let (m, what) = (machine.clone(), *what);
             if resp.clicked() { todo.push(Box::new(move |a| match what { Action::Connect => a.join(&m), Action::Home => a.add_home(&m, false), Action::Browse => a.browse_folder(Some(Location::new(m, ""))) })); }
         }
         Row::Untitled(d, name) => {
             let resp = ui.interact(r, ui.scope_id().with(("untitled", d)), Sense::click());
-            if active_id == Some(*d) { p.rect_filled(r, 0.0, t.selected); } else if resp.hovered() { p.rect_filled(r, 0.0, t.hover); }
+            if active_id == Some(*d) { p.rect_filled(r, 0.0, t.selected); } else { crate::motion::glow(ui.ctx(), &p, r, 0.0, t.hover, resp.id, resp.hovered()); }
             let x = Rect::from_center_size(egui::pos2(r.min.x + 15.0, c), vec2(16.0, 16.0));
             let close = ui.interact(x, ui.scope_id().with(("close", d)), Sense::click());
             icons::paint(&p, x.shrink(3.0), if close.hovered() || resp.hovered() { Icon::Close } else { Icon::Dot }, t.muted);
@@ -514,9 +516,9 @@ fn draw(a: &mut App, ui: &mut Ui, t: &Theme, r: Rect, i: usize, rows: &[Row], ac
         }
         Row::Machine(m) => {
             let resp = ui.interact(r, ui.scope_id().with(("machine", m)), Sense::click());
-            if resp.hovered() { p.rect_filled(r, 0.0, t.hover); }
+            crate::motion::glow(ui.ctx(), &p, r, 0.0, t.hover, resp.id, resp.hovered());
             let shut = a.ws.layout.collapsed_machines.contains(m);
-            icon(if shut { Icon::ChevronRight } else { Icon::ChevronDown }, 13.0, 9.0, t.muted);
+            arrow(ui, resp.id, !shut, 13.0);
             icon(if m.is_local() { Icon::Laptop } else { Icon::Server }, 28.0, 14.0, t.accent);
             let name = p.text(egui::pos2(r.min.x + 40.0, c), Align2::LEFT_CENTER, a.engine.title(m), font, t.text);
             if !m.is_local() {
@@ -533,9 +535,9 @@ fn draw(a: &mut App, ui: &mut Ui, t: &Theme, r: Rect, i: usize, rows: &[Row], ac
             let resp = ui.interact(r, ui.scope_id().with(("item", depth, at)), Sense::click_and_drag());
             let (chosen, many) = (a.tree.selected.contains(at), a.tree.selected.len() > 1);
             let sel = active == Some(at) || chosen;
-            if if many { chosen } else { active == Some(at) } { p.rect_filled(r, 0.0, t.selected); } else if sel || resp.hovered() { p.rect_filled(r, 0.0, t.hover); }
+            if if many { chosen } else { active == Some(at) } { p.rect_filled(r, 0.0, t.selected); } else { crate::motion::glow(ui.ctx(), &p, r, 0.0, t.hover, resp.id, sel || resp.hovered()); }
             let x = r.min.x + 12.0 + *depth as f32 * 12.0;
-            if *dir { icon(if a.ws.layout.expanded.contains(at) { Icon::ChevronDown } else { Icon::ChevronRight }, x - r.min.x + 1.0, 9.0, t.muted); }
+            if *dir { arrow(ui, resp.id, a.ws.layout.expanded.contains(at), x - r.min.x + 1.0); }
             let git = a.git_status(at, *dir);
             let name = if *root && relay_core::path::name(&at.path).is_empty() { "/" } else { at.name() };
             let open = a.find_doc(at).map(|d| &a.docs[&d].d);

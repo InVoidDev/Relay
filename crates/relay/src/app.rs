@@ -195,6 +195,8 @@ pub struct App {
     /// How `panes` divide `pane_area`.
     pub split: Split,
     pub pane_area: Area,
+    /// Tabs whose preview is visible, also while it slides out.
+    pub previewed: Vec<u64>,
     pub hunk_popup: Option<(DocId, usize, egui::Pos2)>,
     pub drag: Option<crate::drag::Drag>,
     /// Commands chosen while the interface was being drawn.
@@ -243,7 +245,7 @@ impl App {
             terms: vec![], term_active: 0, term_focus: false, web_focus: false, build: None, build_choice: HashMap::new(), palette: None,
             index: HashMap::new(), find: None, dialogs: vec![], toasts: vec![], transfers: vec![], status: None,
             previews: Default::default(), latex: Default::default(), last_session: String::new(), session_at: now, was_focused: true, session_dirty: true, last_poll: now,
-            last_activity: now, active_at: std::time::SystemTime::now(), quitting: false, waiting: vec![], font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
+            last_activity: now, active_at: std::time::SystemTime::now(), quitting: false, waiting: vec![], font: String::new(), split: Split::default(), pane_area: Area { x: 0.0, y: 0.0, w: 900.0, h: 700.0 }, previewed: vec![], hunk_popup: None, drag: None, deferred: vec![], frame_start: now,
             #[cfg(test)]
             on_ask: None,
         };
@@ -306,6 +308,7 @@ impl App {
         let name = name.unwrap_or(&self.settings.theme);
         self.theme = self.themes.iter().find(|t| t.name == name).unwrap_or(&self.themes[0]).clone();
         self.theme.apply(&self.ctx);
+        crate::motion::apply(&self.ctx, self.settings.animations);
     }
     pub fn reload_themes(&mut self) { self.themes = Theme::all(&self.engine.dirs.config.join("themes")); }
     pub fn save_settings(&mut self) {
