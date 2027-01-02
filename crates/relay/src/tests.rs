@@ -2194,6 +2194,45 @@ fn any_file_can_be_read_only() {
     assert!(w.is_read_only(&at("src/a.txt")));
 }
 
+#[test]
+fn snippets_are_folded_by_language() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    steady();
+    a.show_settings(false);
+    for _ in 0..3 { frame(&mut a); }
+    let press_on = |a: &mut App, s: &str| {
+        let p = texts(a).into_iter().rfind(|t| t.0 == s).unwrap_or_else(|| panic!("no {s}")).1.center();
+        later(1.0);
+        click(a, p, egui::Modifiers::NONE);
+        for _ in 0..40 { frame(a); }
+    };
+    press_on(&mut a, "Snippets");
+    let names = |a: &mut App| -> Vec<String> { texts(a).into_iter().map(|t| t.0).filter(|t| t.ends_with(')') && t.contains(" (")).collect() };
+    let heads = names(&mut a);
+    assert!(heads.windows(2).all(|w| w[0].to_lowercase() <= w[1].to_lowercase()) && heads.contains(&"Rust (2)".into()) && heads.contains(&"Python (2)".into()), "{heads:?}");
+    // Folded until one is opened.
+    let fields = |a: &mut App| texts(a).iter().filter(|t| t.0 == "Remove").count();
+    assert_eq!(fields(&mut a), 0);
+    press_on(&mut a, "Rust (2)");
+    assert_eq!(fields(&mut a), 2);
+    // A new one belongs to the language it was added to.
+    press_on(&mut a, "Add");
+    assert_eq!((fields(&mut a), a.settings.snippets.last().unwrap().syntax.as_str()), (3, "Rust"));
+    press_on(&mut a, "Add Snippet");
+    assert!(names(&mut a).contains(&"Any language (1)".into()) && fields(&mut a) == 4);
+    // A language is entered as a whole, whatever its case, and takes the snippet along.
+    let n = a.settings.snippets.len();
+    press_on(&mut a, "Any language");
+    for c in ["c", "s", "s"] { input(&mut a, vec![egui::Event::Text(c.into())]); }
+    assert!(names(&mut a).contains(&"Any language (1)".into()));
+    press(&mut a, egui::Key::Enter);
+    for _ in 0..40 { frame(&mut a); }
+    assert_eq!(a.settings.snippets[n - 1].syntax, "CSS");
+    let heads = names(&mut a);
+    assert!(heads.contains(&"CSS (1)".into()) && !heads.iter().any(|h| h.starts_with("Any")) && fields(&mut a) == 4, "{heads:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn short_builds_tell_milliseconds() {

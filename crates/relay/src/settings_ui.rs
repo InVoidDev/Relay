@@ -8,7 +8,7 @@ use relay_core::build::BuildSystem;
 use relay_core::settings::{AutoSave, Settings, Snippet};
 
 #[derive(Default)]
-pub struct SettingsUi { page: usize, filter: String, recording: Option<Cmd>, fonts: Vec<String>, before: Option<Settings>, exclude: Option<String> }
+pub struct SettingsUi { page: usize, filter: String, recording: Option<Cmd>, fonts: Vec<String>, before: Option<Settings>, exclude: Option<String>, snippets: Vec<(String, usize)>, unfold: Option<String> }
 
 const PAGES: [&str; 8] = ["Appearance", "Editing", "Files", "Workspace & SSH", "Terminal", "Build Systems", "Snippets", "Key Bindings"];
 
@@ -110,20 +110,7 @@ pub fn show(a: &mut App, ui: &mut Ui, u: &mut SettingsUi) -> bool {
                 }
                 6 => {
                     ui.label(RichText::new("Type a trigger and choose it from the suggestions. $1, $2 and ${3:text} are stops; $0 is the last one.").color(t.muted));
-                    let mut drop = None;
-                    for (i, n) in s.snippets.iter_mut().enumerate() {
-                        ui.push_id(i, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(TextEdit::singleline(&mut n.trigger).hint_text("Trigger").desired_width(110.0));
-                                ui.add(TextEdit::singleline(&mut n.syntax).hint_text("Any language").desired_width(130.0));
-                                if ui.small_button("Remove").clicked() { drop = Some(i); }
-                            });
-                            ui.add(TextEdit::multiline(&mut n.body).code_editor().desired_rows(2).desired_width(500.0));
-                        });
-                        ui.add_space(5.0);
-                    }
-                    if let Some(i) = drop { s.snippets.remove(i); }
-                    if ui.button("Add Snippet").clicked() { s.snippets.push(Snippet::default()); }
+                    snippets(ui, u, &mut s);
                 }
                 _ => bindings(a, ui, u, &mut s),
             });
@@ -158,6 +145,51 @@ fn themes(a: &App, ui: &mut Ui, s: &mut Settings) {
 fn auto(a: AutoSave) -> &'static str { match a { AutoSave::Off => "Never", AutoSave::Delay => "After a pause", AutoSave::FocusChange => "When focus changes" } }
 fn grid(ui: &mut Ui, f: impl FnOnce(&mut Ui)) { Grid::new("settings").num_columns(2).spacing([16.0, 9.0]).show(ui, f); }
 fn row(ui: &mut Ui, l: &str, f: impl FnOnce(&mut Ui)) { ui.label(l); ui.horizontal(f); ui.end_row(); }
+
+/// Snippets in a folded part for each language. Where they are is decided when
+/// a language has been entered, not with every letter of it.
+fn snippets(ui: &mut Ui, u: &mut SettingsUi, s: &mut Settings) {
+    if u.snippets.len() != s.snippets.len() { u.snippets = by_language(&s.snippets); }
+    let (mut drop, mut moved, mut add) = (None, None, None);
+    for part in u.snippets.chunk_by(|a, b| a.0 == b.0) {
+        let lang = &part[0].0;
+        let open = (u.unfold.as_ref() == Some(lang)).then_some(true);
+        let title = format!("{} ({})", if lang.is_empty() { "Any language" } else { lang }, part.len());
+        egui::CollapsingHeader::new(title).id_salt(("snippets", lang)).open(open).show(ui, |ui| {
+            for (_, i) in part {
+                let n = &mut s.snippets[*i];
+                ui.push_id(i, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(TextEdit::singleline(&mut n.trigger).hint_text("Trigger").desired_width(110.0));
+                        if ui.add(TextEdit::singleline(&mut n.syntax).hint_text("Any language").desired_width(130.0)).lost_focus() {
+                            // Languages are compared by their exact names.
+                            n.syntax = n.syntax.trim().into();
+                            if let Some(x) = relay_core::highlight::syntax_names().into_iter().find(|x| x.eq_ignore_ascii_case(&n.syntax)) { n.syntax = x.into(); }
+                            if n.syntax != *lang { moved = Some(n.syntax.clone()); }
+                        }
+                        if ui.small_button("Remove").clicked() { drop = Some(*i); }
+                    });
+                    ui.add(TextEdit::multiline(&mut n.body).code_editor().desired_rows(2).desired_width(480.0));
+                });
+                ui.add_space(5.0);
+            }
+            if ui.small_button("Add").clicked() { add = Some(lang.clone()); }
+        });
+    }
+    ui.add_space(5.0);
+    if ui.button("Add Snippet").clicked() { add = Some(String::new()); }
+    u.unfold = None;
+    if moved.is_some() { u.snippets = by_language(&s.snippets); u.unfold = moved; }
+    if let Some(i) = drop { s.snippets.remove(i); u.snippets.clear(); }
+    if let Some(l) = add { s.snippets.push(Snippet { syntax: l.clone(), ..Default::default() }); u.unfold = Some(l); }
+    if u.unfold.is_some() { ui.ctx().request_repaint(); }
+}
+/// The language and place of each snippet, sorted by language and trigger.
+fn by_language(s: &[Snippet]) -> Vec<(String, usize)> {
+    let mut v: Vec<(String, usize)> = s.iter().enumerate().map(|(i, s)| (s.syntax.clone(), i)).collect();
+    v.sort_by_key(|(l, i)| (l.to_lowercase(), l.clone(), s[*i].trigger.to_lowercase(), *i));
+    v
+}
 
 fn bindings(a: &App, ui: &mut Ui, u: &mut SettingsUi, s: &mut Settings) {
     ui.add(TextEdit::singleline(&mut u.filter).hint_text("Filter commands or keys").desired_width(300.0));
