@@ -57,8 +57,9 @@ pub fn run(a: &mut App, c: Cmd) {
         Autocomplete => {
             if a.location().is_some_and(|l| a.read_only(l)) { return; }
             let (theme, settings) = (a.theme.clone(), a.settings.clone());
+            let headers = a.doc_id().map(|d| headers(a, d)).unwrap_or_default();
             if let Some((d, v)) = a.both() {
-                let o = editor::Options { snippets: &settings.snippets, syntax: &d.d.syntax, ..plain_options(&theme, &settings) };
+                let o = editor::Options { snippets: &settings.snippets, syntax: &d.d.syntax, headers: &headers, ..plain_options(&theme, &settings) };
                 editor::suggest(&d.d.buffer, v, &o, true);
             }
         }
@@ -247,7 +248,20 @@ pub fn plain_options<'a>(t: &'a crate::theme::Theme, s: &'a relay_core::settings
     editor::Options {
         theme: t, font: egui::FontId::monospace(s.font_size), line_height: (s.font_size * s.line_height.clamp(1.0, 3.0)).round(), line_numbers: s.line_numbers,
         minimap: s.minimap, highlight_line: s.highlight_line, whitespace: s.show_whitespace, pair: s.auto_pair, autocomplete: s.autocomplete,
-        read_only: false, snippets: &s.snippets, syntax: "",
+        read_only: false, snippets: &s.snippets, syntax: "", headers: &[],
+    }
+}
+
+/// Headers in the folder of a document, where one is just being included.
+pub fn headers(a: &mut App, id: u64) -> Vec<String> {
+    let Some(d) = a.docs.get(&id) else { return vec![] };
+    let b = &d.d.buffer;
+    if !relay_core::complete::is_c(&d.d.syntax) || d.d.missing || !b.line_text(b.line_of(b.main().head)).contains("include") { return vec![]; }
+    let Some(dir) = d.d.location.as_ref().and_then(|l| l.parent()) else { return vec![] };
+    match a.tree.dirs.get(&dir) {
+        Some(Ok(e)) => e.iter().map(|e| &e.name).filter(|n| matches!(relay_core::path::extension(n), "h" | "hh" | "hpp" | "hxx" | "inc")).cloned().collect(),
+        Some(Err(_)) => vec![],
+        None => { a.refresh_dir(dir); vec![] }
     }
 }
 

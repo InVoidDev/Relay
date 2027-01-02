@@ -235,10 +235,11 @@ fn document(a: &mut App, ui: &mut Ui, tab: u64, id: u64, v: &mut editor::View, t
             });
         }));
     }
+    let headers = crate::commands::headers(a, id);
     let settings = &a.settings;
     let finds = a.find.as_ref().filter(|_| focused_pane).map(|f| f.matches.as_slice()).unwrap_or(&[]);
     let doc = a.docs.get_mut(&id).unwrap();
-    let o = editor::Options { read_only: ro || placeholder, syntax: &doc.d.syntax, ..crate::commands::plain_options(t, settings) };
+    let o = editor::Options { read_only: ro || placeholder, syntax: &doc.d.syntax, headers: &headers, ..crate::commands::plain_options(t, settings) };
     let deco = Decor { spans: &doc.spans, spans_gen: doc.spans_gen, hunks: &doc.hunks, find: finds, line_bg: None };
     let out = editor::show(ui, egui::Id::unique(("editor", tab)), &mut doc.d.buffer, v, &deco, &o);
     if let Some((i, p)) = out.hunk { a.hunk_popup = Some((id, i, p)); }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Tree {
-    dirs: HashMap<Location, Result<Vec<Entry>, String>>,
+    pub dirs: HashMap<Location, Result<Vec<Entry>, String>>,
     /// Folders being listed, and whether they changed since that began.
     loading: HashMap<Location, bool>,
     /// Folder times at the last look, and whether the listing is newer beyond doubt.

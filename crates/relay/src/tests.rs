@@ -2050,6 +2050,83 @@ fn closing_a_shell_asks_unless_told_not_to() {
 }
 
 #[test]
+fn c_is_completed_while_typing() {
+    use egui::{Event, Key};
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let dir = d.path().join("src");
+    std::fs::create_dir(&dir).unwrap();
+    for (f, s) in [("a.c", ""), ("list.h", "int list_sum(void);\n"), ("notes.txt", "")] { std::fs::write(dir.join(f), s).unwrap(); }
+    a.open(local(&dir.join("a.c")));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| d.d.title == "a.c"));
+    for _ in 0..3 { frame(&mut a); }
+    let write = |a: &mut App, s: &str| for c in s.chars() { input(a, vec![Event::Text(c.into())]); };
+    let clear = |a: &mut App| { a.edit(|b| b.set_text("")); press(a, Key::Escape); };
+    let src = |a: &App| a.doc().unwrap().d.buffer.text();
+    let shown = |a: &mut App, s: &str| texts(a).iter().any(|t| t.0 == s);
+    // A directive, then a header of the system.
+    write(&mut a, "#inc");
+    assert!(shown(&mut a, "include"));
+    press(&mut a, Key::Tab);
+    write(&mut a, "<std");
+    assert!(shown(&mut a, "stdlib.h") && shown(&mut a, "stdio.h"));
+    press(&mut a, Key::Enter);
+    assert_eq!(src(&a), "#include <stdio.h>");
+    // One that lies beside the file.
+    press(&mut a, Key::Enter);
+    write(&mut a, "#include \"");
+    until(&mut a, "the folder", |a| matches!(a.tree.dirs.get(&local(&dir)), Some(Ok(_))));
+    write(&mut a, "li");
+    assert!(shown(&mut a, "list.h"));
+    press(&mut a, Key::Tab);
+    assert_eq!(src(&a), "#include <stdio.h>\n#include \"list.h\"");
+    // Functions come with their arguments, and tell their header.
+    clear(&mut a);
+    write(&mut a, "pri");
+    assert!(shown(&mut a, "printf") && shown(&mut a, "stdio.h"));
+    press(&mut a, Key::Tab);
+    write(&mut a, "%d");
+    press(&mut a, Key::Tab);
+    write(&mut a, ", n");
+    press(&mut a, Key::Tab);
+    write(&mut a, ";");
+    assert_eq!(src(&a), "printf(\"%d\", n);");
+    // Once behind the call, Tab is a tab again.
+    clear(&mut a);
+    write(&mut a, "strl");
+    press(&mut a, Key::Tab);
+    write(&mut a, "s);");
+    press(&mut a, Key::Tab);
+    write(&mut a, "x");
+    assert!(src(&a).starts_with("strlen(s);") && src(&a).ends_with(" x"), "{:?}", src(&a));
+    // Enter after a whole word starts a line.
+    clear(&mut a);
+    write(&mut a, "do");
+    press(&mut a, Key::Enter);
+    write(&mut a, "int");
+    press(&mut a, Key::Enter);
+    assert_eq!(src(&a), "do\nint\n");
+    // Nothing in comments and strings, and nothing for members.
+    for s in ["// pri", "f(\"pri", "p->pri", "p.pri"] {
+        clear(&mut a);
+        write(&mut a, s);
+        assert!(!shown(&mut a, "printf"), "{s}");
+    }
+    // A name that is called already gets no second parentheses.
+    clear(&mut a);
+    a.edit(|b| { b.set_text("(s)"); b.set_sels(vec![relay_core::buffer::Sel::caret(0)]); });
+    write(&mut a, "strl");
+    press(&mut a, Key::Tab);
+    assert_eq!(src(&a), "strlen(s)");
+    // Other languages are as they were.
+    a.open(local(&dir.join("notes.txt")));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| d.d.title == "notes.txt"));
+    for _ in 0..3 { frame(&mut a); }
+    write(&mut a, "pri");
+    assert!(!shown(&mut a, "printf"));
+}
+
+#[test]
 fn any_file_can_be_read_only() {
     use egui::Event;
     let d = tempfile::tempdir().unwrap();

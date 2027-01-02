@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod build;
+pub mod complete;
 pub mod document;
 pub mod engine;
 #[cfg(test)]

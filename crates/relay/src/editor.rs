@@ -6,6 +6,7 @@ use egui::{Align2, Color32, Event, EventFilter, FontId, Galley, Id, ImeEvent, Ke
 use relay_core::buffer::{Buffer, Change, Group, Motion, Sel, char_width};
 use relay_core::git::{GutterHunk, LineMark};
 use relay_core::highlight::LineSpans;
+use relay_core::complete;
 use relay_core::settings::{Snippet, expand_snippet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -26,7 +27,12 @@ enum Drag {
 
 pub struct Complete { items: Vec<Item>, sel: usize, start: usize }
 #[derive(Clone)]
-struct Item { label: String, snippet: Option<String> }
+struct Item { label: String, snippet: Option<String>, note: &'static str }
+impl Item {
+    fn word(s: &str) -> Self { Self { label: s.to_owned(), snippet: None, note: "" } }
+    /// Something known of C. Where its arguments are there already, only the name.
+    fn known(k: &complete::Known, name_only: bool) -> Self { Self { label: k.name.into(), snippet: k.body.clone().filter(|_| !name_only), note: k.note } }
+}
 
 /// Per-tab presentation state of a buffer.
 #[derive(Default)]
@@ -48,6 +54,8 @@ pub struct View {
     stops: Vec<Range<usize>>,
     /// Changes already accounted for when the stops were computed.
     stops_skip: usize,
+    /// The last stop is the end of what was inserted, so that being there is being done.
+    stops_end: bool,
     /// Rows that fit, from the last frame.
     pub rows: f32,
 }
@@ -65,6 +73,8 @@ pub struct Options<'a> {
     pub read_only: bool,
     pub snippets: &'a [Snippet],
     pub syntax: &'a str,
+    /// Headers beside the document.
+    pub headers: &'a [String],
 }
 
 /// Annotations computed outside of the widget.
@@ -337,6 +347,7 @@ pub fn show(ui: &mut Ui, id: Id, b: &mut Buffer, v: &mut View, d: &Decor, o: &Op
     if pressed && !ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary)) {
         response.request_focus();
         v.complete = None;
+        v.stops.clear();
         if visible_mm && mm_rect.contains(pointer) {
             let row = (pointer.y - full.min.y) / 2.0 + mm_top;
             let inside = row >= v.scroll.y && row <= v.scroll.y + v.rows;
@@ -558,6 +569,8 @@ fn keyboard(ui: &Ui, b: &mut Buffer, v: &mut View, o: &Options, now: f64) {
             Event::Text(s) if !o.read_only => {
                 for c in s.chars().filter(|c| !c.is_control()) { b.type_char(c, o.pair); }
                 typed = s.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_');
+                // Names of headers have more than letters in them.
+                typed |= complete::is_c(o.syntax) && complete::include(&before_caret(b)).is_some();
                 if !typed { v.complete = None; }
             }
             Event::Paste(s) if !o.read_only => b.paste(&s),
@@ -595,8 +608,8 @@ fn key_press(b: &mut Buffer, v: &mut View, o: &Options, key: Key, m: Modifiers) 
         Key::ArrowUp if line => Motion::DocStart,
         Key::ArrowDown if line => Motion::DocEnd,
         Key::ArrowUp | Key::ArrowDown if m.command => { v.scroll.y += if key == Key::ArrowUp { -1.0 } else { 1.0 }; return; }
-        Key::ArrowUp => Motion::Up,
-        Key::ArrowDown => Motion::Down,
+        Key::ArrowUp => { v.stops.clear(); Motion::Up }
+        Key::ArrowDown => { v.stops.clear(); Motion::Down }
         Key::Home => if m.command { Motion::DocStart } else { Motion::LineStart },
         Key::End => if m.command { Motion::DocEnd } else { Motion::LineEnd },
         Key::PageUp if !m.command => { v.scroll.y -= page as f32; Motion::Lines(-page) }
@@ -622,6 +635,7 @@ fn key_press(b: &mut Buffer, v: &mut View, o: &Options, key: Key, m: Modifiers) 
         Key::Tab if m.ctrl || m.command => return,
         Key::Tab if m.shift => return b.unindent_lines(),
         Key::Tab => {
+            if v.stops_end && let [end] = &v.stops[..] && b.main().head >= end.end { v.stops.clear(); }
             if !v.stops.is_empty() {
                 let s = v.stops.remove(0);
                 b.set_sels(vec![Sel::new(s.start, s.end)]);
@@ -655,15 +669,40 @@ fn insert_snippet(b: &mut Buffer, v: &mut View, start: usize, body: &str) {
     let mut s: Vec<Range<usize>> = stops.iter().map(|r| r.start + start..r.end + start).collect();
     let first = s.remove(0);
     b.set_sels(vec![Sel::new(first.start, first.end)]);
+    v.stops_end = s.last().is_some_and(|s| s.end == start + text.chars().count());
     v.stops = s;
     v.stops_skip = b.pending_changes();
 }
 
-/// Proposes words from the surrounding text, plus snippets.
+fn before_caret(b: &Buffer) -> String { let h = b.main().head; b.slice(b.line_start(b.line_of(h))..h) }
+
+/// What can follow `#` in C: a directive, or the name of a header. `None` if
+/// the caret is not at such a place.
+fn suggest_directive(b: &Buffer, o: &Options, forced: bool) -> Option<Option<Complete>> {
+    let (h, line) = (b.main().head, before_caret(b));
+    let at = |from: usize| (h - line.chars().count() + from, line.chars().skip(from).collect::<String>().to_lowercase());
+    let (items, start): (Vec<Item>, usize) = if let Some((from, own)) = complete::include(&line) {
+        let (start, name) = at(from);
+        let end = if own { '"' } else { '>' };
+        let closed = b.char_at(h) == Some(end);
+        let all: Vec<&str> = if own { o.headers.iter().map(String::as_str).collect() } else { complete::HEADERS.to_vec() };
+        (all.into_iter().filter(|x| x.to_lowercase().starts_with(&name) && !(closed && x.len() == name.len())).map(|x| Item { label: x.into(), snippet: (!closed).then(|| format!("{}{end}", x.replace('$', "\\$"))), note: "" }).collect(), start)
+    } else {
+        let (start, name) = at(complete::directive(&line)?);
+        if !forced && (name.is_empty() || complete::DIRECTIVES.contains(&name.as_str())) { return Some(None); }
+        (complete::DIRECTIVES.iter().filter(|d| d.starts_with(&name)).map(|d| Item { snippet: (!matches!(*d, "else" | "endif")).then(|| format!("{d} ")), ..Item::word(d) }).collect(), start)
+    };
+    Some((!items.is_empty()).then_some(Complete { items, sel: 0, start }))
+}
+
+/// Proposes words from the surrounding text, plus snippets, and for C what is
+/// known of the language.
 pub fn suggest(b: &Buffer, v: &mut View, o: &Options, forced: bool) {
     v.complete = None;
     let h = b.main().head;
     if b.sels().len() != 1 || !b.main().is_empty() { return; }
+    let c = complete::is_c(o.syntax);
+    if c && let Some(x) = suggest_directive(b, o, forced) { v.complete = x; return; }
     let start = b.word_at(h).start.min(h);
     let prefix = b.slice(start..h);
     if (prefix.chars().count() < 2 && !forced) || prefix.starts_with(|c: char| c.is_ascii_digit()) { return; }
@@ -672,6 +711,11 @@ pub fn suggest(b: &Buffer, v: &mut View, o: &Options, forced: bool) {
     let text = b.slice(range.clone());
     let here = start - range.start;
     let lower = prefix.to_lowercase();
+    // Not in comments and strings, nor for members of a structure.
+    let member = start > 0 && match b.char_at(start - 1) { Some('.') => true, Some('>') => start > 1 && b.char_at(start - 2) == Some('-'), _ => false };
+    let c = c && !member && complete::in_code(&b.slice(range.start..h));
+    // Enter after a finished word is a new line, not the next longer word.
+    if c && !forced && complete::known(&prefix).is_some_and(|k| k.body.is_none()) { return; }
     // Distance to the caret ranks candidates that match equally well.
     let mut found: std::collections::HashMap<&str, usize> = Default::default();
     let mut word: Option<(usize, usize)> = None;
@@ -688,8 +732,23 @@ pub fn suggest(b: &Buffer, v: &mut View, o: &Options, forced: bool) {
     let mut words: Vec<(bool, usize, &str)> = found.into_iter().map(|(w, d)| (!w.starts_with(&prefix), d, w)).collect();
     words.sort_unstable();
     let snippets = o.snippets.iter().filter(|s| (s.syntax.is_empty() || s.syntax == o.syntax) && s.trigger.starts_with(&prefix))
-        .map(|s| Item { label: s.trigger.clone(), snippet: Some(s.body.clone()) });
-    let items: Vec<Item> = snippets.chain(words.into_iter().map(|w| Item { label: w.2.to_owned(), snippet: None })).take(40).collect();
+        .map(|s| Item { label: s.trigger.clone(), snippet: Some(s.body.clone()), note: "snippet" });
+    let mut items: Vec<Item> = snippets.collect();
+    if c {
+        let called = b.char_at(h) == Some('(');
+        // A whole function is only offered where one can begin.
+        let main = !words.iter().any(|w| w.2 == "main") && b.slice(b.line_start(line)..start).trim().is_empty();
+        let usable = |k: &complete::Known| k.name != "main" || main;
+        let all: Vec<&str> = words.iter().map(|w| w.2).collect();
+        items.extend(all.iter().map(|w| complete::known(w).filter(|k| usable(k)).map_or_else(|| Item::word(w), |k| Item::known(k, called))));
+        let rest = |exact: bool| complete::KNOWN.iter().filter(|k| usable(k) && !all.contains(&k.name)).filter(|k| if exact { k.name.starts_with(&prefix) } else { !k.name.starts_with(&prefix) && k.name.to_lowercase().starts_with(&lower) }).map(|k| Item::known(k, called)).collect::<Vec<_>>();
+        items.extend(rest(true));
+        items.extend(rest(false));
+        let mut seen = std::collections::HashSet::new();
+        items.sort_by_key(|i| i.label != prefix && i.note != "snippet");
+        items.retain(|i| (i.label != prefix || i.snippet.is_some()) && seen.insert(i.label.clone()));
+    } else { items.extend(words.into_iter().map(|w| Item::word(w.2))); }
+    items.truncate(40);
     if !items.is_empty() { v.complete = Some(Complete { items, sel: 0, start }); }
 }
 
@@ -731,7 +790,7 @@ fn completion_popup(ui: &Ui, v: &mut View, o: &Options, caret: Rect, area: Rect)
         let row = Rect::from_min_size(r.min + vec2(2.0, 2.0 + (k - top) as f32 * rh), vec2(w - 4.0, rh));
         if k == c.sel { p.rect_filled(row, 3.0, t.selection); }
         p.with_clip_rect(row).text(row.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &item.label, o.font.clone(), t.text);
-        if item.snippet.is_some() { p.text(row.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, "snippet", FontId::proportional(10.0), t.muted); }
+        if !item.note.is_empty() { p.text(row.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, item.note, FontId::proportional(10.0), t.muted); }
     }
 }
 
