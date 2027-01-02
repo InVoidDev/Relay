@@ -49,8 +49,14 @@ pub struct Build {
     cancel: tokio::sync::watch::Sender<bool>,
     run: u64,
     dir: String,
+    /// Where and what it runs. Shown when the mouse rests on the tab.
+    pub command: String,
 }
-impl Build { pub fn cancel(&self) { self.cancel.send_replace(true); } }
+impl Build {
+    pub fn cancel(&self) { self.cancel.send_replace(true); }
+    /// A line of Relay itself, set apart from what the program wrote.
+    fn say(&mut self, s: &str) { self.output.push_str(&format!("{}[{s}]\n", if self.output.is_empty() { "" } else { "\n" })); }
+}
 
 pub fn open(a: &mut App, machine: MachineId, dir: Option<String>) {
     a.ws.layout.terminal = true;
@@ -142,12 +148,12 @@ fn start(a: &mut App, l: Location, p: Plan) {
     let run = a.id();
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let (cancel, cancelled) = tokio::sync::watch::channel(false);
-    a.build = Some(Build { name: p.name, location: l.clone(), output: format!("[{} · {}]\n$ {}\n", a.engine.title(&l.machine), p.dir, p.display), running: true, code: None, started: Instant::now(), cancel, run, dir: p.dir });
+    a.build = Some(Build { name: p.name, location: l.clone(), output: String::new(), command: format!("{} · {}\n{}", a.engine.title(&l.machine), p.dir, p.display), running: true, code: None, started: Instant::now(), cancel, run, dir: p.dir });
     a.ws.layout.terminal = true;
     a.term_active = usize::MAX;
     let m = a.engine.machine(&l.machine);
     a.task(async move { m.spawn(&p.job, tx, cancelled).await }, move |a, r| if let Some(b) = a.all_builds_mut().find(|b| b.run == run) {
-        if let Err(e) = r { b.output.push_str(&format!("\n[could not finish: {e}]\n")); }
+        if let Err(e) = r { b.say(&format!("could not finish: {e}")); }
         b.running = false;
     });
     let post = a.poster();
@@ -169,7 +175,7 @@ fn start(a: &mut App, l: Location, p: Plan) {
                 ProcEvent::Exit(c) => post(Box::new(move |a| {
                     let ended = a.all_builds_mut().find(|b| b.run == run).map(|b| {
                         let how = if *b.cancel.borrow() { "cancelled".into() } else { match c { Some(0) => "finished".into(), Some(c) => format!("failed with exit code {c}"), None => "terminated".into() } };
-                        b.output.push_str(&format!("\n[{how} in {}]\n", relay_core::build::duration(b.started.elapsed())));
+                        b.say(&format!("{how} in {}", relay_core::build::duration(b.started.elapsed())));
                         (b.code, b.running) = (c, false);
                         b.location.clone()
                     });
@@ -210,14 +216,14 @@ pub fn panel(a: &mut App, ui: &mut Ui) {
         ui.add_space(6.0);
         if let Some(b) = &a.build {
             let mark = if b.running { t.modified } else if b.code == Some(0) { t.added } else { t.deleted };
-            let r = tab(ui, &t, show_build, &format!("{} — {}", b.name, a.engine.title(&b.location.machine)), None, mark, !b.running);
+            let r = tab(ui, &t, show_build, &format!("{} — {}", b.name, a.engine.title(&b.location.machine)), (Icon::Dot, mark), !b.running, &b.command);
             if r.0 { a.term_active = usize::MAX; }
             if r.1 { a.build = None; }
         }
         for (i, x) in a.terms.iter().enumerate() {
             let dead = x.error.is_some() || x.term.as_ref().is_some_and(|t| t.exited());
             let icon = if x.machine.is_local() { Icon::Laptop } else { Icon::Server };
-            let r = tab(ui, &t, !show_build && a.term_active == i, &x.name, Some(icon), if dead { t.deleted } else { t.accent }, true);
+            let r = tab(ui, &t, !show_build && a.term_active == i, &x.name, (icon, if dead { t.deleted } else { t.accent }), true, "");
             if r.0 { a.term_active = i; close = None; }
             if r.1 { close = Some(i); }
         }
@@ -314,19 +320,20 @@ fn clipboard_bar(a: &mut App, ui: &mut Ui, area: Rect, id: u64, machine: &Machin
 /// The selected text, if any.
 fn selected(term: &Terminal) -> Option<String> { term.term.lock().selection_to_string().filter(|s| !s.is_empty()) }
 
-fn tab(ui: &mut Ui, t: &Theme, on: bool, name: &str, icon: Option<Icon>, mark: Color32, closable: bool) -> (bool, bool) {
+fn tab(ui: &mut Ui, t: &Theme, on: bool, name: &str, (icon, mark): (Icon, Color32), closable: bool, tip: &str) -> (bool, bool) {
     let g = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.0), if on { t.text } else { t.muted });
     let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 48.0, 22.0), Sense::click());
     let k = crate::motion::hover(ui.ctx(), resp.id, resp.hovered() && !on);
     let sel = crate::motion::slide(ui.ctx(), resp.id.with("on"), on);
     ui.painter().rect_filled(r, 4.0, crate::motion::tint(t.hover, k).lerp_to_gamma(t.selected, sel));
     let i = Rect::from_center_size(r.left_center() + vec2(12.0, 0.0), vec2(12.0, 12.0));
-    icons::paint(ui.painter(), i, icon.unwrap_or(Icon::Dot), mark);
+    icons::paint(ui.painter(), i, icon, mark);
     let y = r.center().y - g.size().y / 2.0;
     ui.painter().galley(egui::pos2(r.min.x + 22.0, y), g, t.text);
     let x = Rect::from_center_size(r.right_center() - vec2(12.0, 0.0), vec2(16.0, 16.0));
     let c = ui.interact(x, resp.id.with("x"), Sense::click());
     if closable && (resp.hovered() || c.hovered()) { icons::paint(ui.painter(), x.shrink(3.5), Icon::Close, if c.hovered() { t.text } else { t.muted }); }
+    let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip) };
     (resp.clicked() && !c.clicked(), closable && (c.clicked() || resp.middle_clicked()))
 }
 
@@ -341,7 +348,7 @@ fn build_output(a: &mut App, ui: &mut Ui) {
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::both().auto_shrink(false).stick_to_bottom(true).show_rows(ui, rh, lines.len(), |ui, r| for l in &lines[r] {
         let m = LINK.captures(l);
-        let g = ui.painter().layout_no_wrap((*l).into(), font.clone(), if l.starts_with('[') || l.starts_with("$ ") { t.muted } else { t.text });
+        let g = ui.painter().layout_no_wrap((*l).into(), font.clone(), if l.starts_with('[') { t.muted } else { t.text });
         let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x.max(ui.available_width()) + 16.0, rh), Sense::click());
         if m.is_some() && resp.hovered() { ui.painter().rect_filled(rect, 0.0, t.hover); ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         ui.painter().galley(rect.min + vec2(10.0, 0.0), g, t.text);

@@ -2248,7 +2248,18 @@ fn short_builds_tell_milliseconds() {
     commands::run(&mut a, Cmd::Build);
     until(&mut a, "the end", |a| a.build.as_ref().is_some_and(|b| !b.running && b.output.trim_end().ends_with(']')));
     let out = a.build.as_ref().unwrap().output.clone();
-    assert!(out.contains("hello") && (out.trim_end().ends_with(" ms]") || out.trim_end().ends_with(" s]")), "{out}");
+    assert!(out.starts_with("hello\n\n[finished in ") && (out.trim_end().ends_with(" ms]") || out.trim_end().ends_with(" s]")), "{out}");
+    // The command is not in the output, only on the tab.
+    let command = &a.build.as_ref().unwrap().command;
+    assert!(command.contains("sh ") && command.contains("run.sh"), "{command}");
+    let command = command.clone();
+    assert!(!texts(&mut a).iter().any(|t| t.0 == command));
+    // Let the panel slide to its place first.
+    steady();
+    for _ in 0..100 { frame(&mut a); }
+    let tab = texts(&mut a).into_iter().find(|t| t.0.starts_with("sh — ")).unwrap().1.center();
+    input(&mut a, vec![egui::Event::PointerMoved(tab)]);
+    assert!((0..200).any(|_| texts(&mut a).iter().any(|t| t.0 == command)), "the tab does not tell its command");
     a.build = None;
     a.set_read_only(&[local(d.path())], true);
     commands::run(&mut a, Cmd::Build);
