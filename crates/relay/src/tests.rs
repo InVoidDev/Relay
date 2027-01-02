@@ -2048,3 +2048,71 @@ fn closing_a_shell_asks_unless_told_not_to() {
         assert!(a.terms.is_empty() && a.dialogs.is_empty() && !a.ws.layout.terminal);
     }
 }
+
+#[test]
+fn any_file_can_be_read_only() {
+    use egui::Event;
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let dir = d.path().join("proj");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir(dir.join("other")).unwrap();
+    for f in ["src/a.txt", "src/b.txt"] { std::fs::write(dir.join(f), "text").unwrap(); }
+    let at = |p: &str| local(&dir.join(p));
+    a.ws.add_root(&local(&dir));
+    a.open(at("src/a.txt"));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| d.d.title == "a.txt"));
+    for _ in 0..3 { frame(&mut a); }
+    let src = |a: &App| a.doc().unwrap().d.buffer.text();
+    assert!(!texts(&mut a).iter().any(|t| t.0 == "Read-Only"));
+    commands::run(&mut a, Cmd::ToggleReadOnly);
+    assert!(a.read_only(&at("src/a.txt")) && !a.read_only(&at("src/b.txt")) && !a.read_only(&at("src")));
+    assert!(texts(&mut a).iter().any(|t| t.0 == "Read-Only"));
+    // Neither typing nor a command nor a suggestion changes it.
+    input(&mut a, vec![Event::Text("x".into())]);
+    commands::run(&mut a, Cmd::DuplicateLine);
+    commands::run(&mut a, Cmd::Autocomplete);
+    assert!(src(&a) == "text" && a.tab().unwrap().view.complete.is_none());
+    // It stays where it is, with the folders around it.
+    for p in ["src/a.txt", "src"] {
+        a.rename(at(p));
+        a.delete(vec![at(p)]);
+        assert!(a.dialogs.is_empty(), "{p}");
+        a.transfer(vec![at(p)], at("other"), true);
+        assert!(a.transfers.is_empty(), "{p}");
+    }
+    assert!(a.toasts.iter().any(|t| t.text.contains("src contains a.txt")));
+    a.delete(vec![at("src/b.txt")]);
+    assert_eq!(a.dialogs.len(), 1, "others can go");
+    a.dialogs.clear();
+    // Marked with changes that are not saved, it is not saved by itself either,
+    // not even while another workspace is shown.
+    commands::run(&mut a, Cmd::ToggleReadOnly);
+    input(&mut a, vec![Event::Text("x".into())]);
+    assert_eq!(src(&a), "xtext");
+    commands::run(&mut a, Cmd::ToggleReadOnly);
+    let (doc, home) = (a.doc_id().unwrap(), a.ws.id.clone());
+    commands::run(&mut a, Cmd::Save);
+    (a.settings.auto_save, a.settings.auto_save_delay_ms) = (relay_core::settings::AutoSave::Delay, 200);
+    let wait = |a: &mut App| for _ in 0..80 { frame(a); std::thread::sleep(Duration::from_millis(5)); };
+    wait(&mut a);
+    a.create_workspace("Other".into());
+    wait(&mut a);
+    assert!(a.docs[&doc].d.dirty() && !a.docs[&doc].d.saving);
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.txt")).unwrap(), "text");
+    a.switch_to(&home);
+    commands::run(&mut a, Cmd::ToggleReadOnly);
+    until(&mut a, "the save", |a| !a.docs[&doc].d.dirty());
+    assert_eq!(std::fs::read_to_string(dir.join("src/a.txt")).unwrap(), "xtext");
+    // A writable file in a read-only folder; the mark follows when it is renamed,
+    // and is there after a restart.
+    a.set_read_only(&[local(&dir)], true);
+    a.set_read_only(&[at("src/b.txt")], false);
+    a.rename(at("src/b.txt"));
+    let Some(crate::dialogs::Dialog::Input { ok: Some(f), .. }) = a.dialogs.pop() else { panic!() };
+    f(&mut a, "c.txt".into());
+    until(&mut a, "the new name", |a| !a.read_only(&at("src/c.txt")));
+    assert!(a.read_only(&at("src/b.txt")) && a.read_only(&at("src/a.txt")) && dir.join("src/c.txt").exists());
+    let w = relay_core::workspace::Store::new(&a.engine.dirs.config).unwrap().load(&home).unwrap();
+    assert!(w.is_read_only(&at("src/a.txt")));
+}

@@ -338,7 +338,32 @@ impl App {
         self.docs.iter().find(|d| d.1.d.location.as_ref() == Some(l)).map(|d| d.0).copied()
     }
     pub fn read_only(&self, l: &Location) -> bool {
-        self.ws.is_read_only(l) || (!l.machine.is_local() && self.engine.host(&l.machine.0).is_some_and(|h| h.read_only))
+        self.ws.is_read_only(l) || self.server_read_only(l)
+    }
+    pub fn server_read_only(&self, l: &Location) -> bool { !l.machine.is_local() && self.engine.host(&l.machine.0).is_some_and(|h| h.read_only) }
+    /// The same for an open document. One that only a waiting workspace shows
+    /// follows the marks of that workspace.
+    fn doc_read_only(&self, id: DocId, l: &Location) -> bool {
+        match self.elsewhere(|t| t.doc() == Some(id)) { Some(r) => self.rooms[&r].ws.is_read_only(l) || self.server_read_only(l), None => self.read_only(l) }
+    }
+    pub fn deny_doc(&mut self, id: DocId) -> bool {
+        let Some(l) = self.docs.get(&id).and_then(|d| d.d.location.clone()) else { return false };
+        let r = self.doc_read_only(id, &l);
+        if r { self.error(format!("{}: {}", l.name(), FsError::ReadOnly)); }
+        r
+    }
+    /// Renaming, moving or deleting changes everything inside as well.
+    pub fn deny_whole(&mut self, l: &Location) -> bool {
+        if self.deny_read_only(l) { return true; }
+        let Some(i) = self.ws.read_only_inside(l) else { return false };
+        self.error(format!("{} contains {}, which is marked read-only in Relay", l.name(), relay_core::path::relative(&i.path, &l.path)));
+        true
+    }
+    pub fn set_read_only(&mut self, items: &[Location], on: bool) {
+        for l in items { self.ws.set_read_only(l, on); }
+        let waiting = on && self.docs.values().any(|d| d.d.dirty() && d.d.location.as_ref().is_some_and(|l| items.iter().any(|i| l.is_within(i))));
+        if waiting { self.info("Changes that are not saved yet stay open. They can be saved once the file is writable again."); }
+        self.save_session();
     }
     pub fn deny_read_only(&mut self, l: &Location) -> bool {
         let r = self.read_only(l);
@@ -782,8 +807,8 @@ impl App {
         if d.d.saving || moving { d.resave = true; d.after_save.extend(then); return; }
         if d.merge.is_some() { return self.info("Resolve or postpone the merge first."); }
         if d.d.conflict.is_some() { return self.open_merge(id); }
-        let Some(l) = d.d.location.clone() else { return self.save_as_then(id, then) };
-        if self.deny_read_only(&l) { return; }
+        if d.d.location.is_none() { return self.save_as_then(id, then); }
+        if self.deny_doc(id) { return; }
         let (trim, eof) = (self.settings.trim_on_save, self.settings.final_newline);
         let d = self.docs.get_mut(&id).unwrap();
         tidy(&mut d.d.buffer, trim, eof);
@@ -1345,7 +1370,7 @@ impl App {
             for id in &ids {
                 let d = &self.docs[id];
                 let ready = d.d.buffer.modified() && !d.d.saving && d.d.pending.is_none() && d.d.conflict.is_none() && !d.d.missing
-                    && d.d.base.is_some() && d.d.location.as_ref().is_some_and(|l| !self.read_only(l));
+                    && d.d.base.is_some() && d.d.location.as_ref().is_some_and(|l| !self.doc_read_only(*id, l));
                 if !ready { continue; }
                 let age = d.changed_at.map_or(Duration::MAX, |t| now.duration_since(t));
                 match self.settings.auto_save {

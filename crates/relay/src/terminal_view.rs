@@ -116,7 +116,8 @@ fn start_shell(a: &mut App, id: u64) {
 pub fn build(a: &mut App, choose: bool) {
     let Some((id, d)) = a.doc_id().zip(a.doc()) else { return };
     let Some(l) = d.d.location.clone() else { return a.note("Save the file before running it") };
-    if a.deny_read_only(&l) { return; }
+    // A build writes beside the file, not into it.
+    if a.deny_read_only(&l.parent().unwrap_or(l.clone())) { return; }
     if !a.engine.state(&l.machine).online() { let t = a.engine.title(&l.machine); return a.error(format!("{} is stored on {t}, which is not connected", l.name())); }
     if a.build.as_ref().is_some_and(|b| b.running) { return a.note("A build is already running"); }
     a.after_save(id, Box::new(move |a| {
@@ -137,6 +138,7 @@ pub fn build(a: &mut App, choose: bool) {
 }
 
 fn start(a: &mut App, l: Location, p: Plan) {
+    if a.deny_read_only(&Location::new(l.machine.clone(), p.dir.clone())) { return; }
     let run = a.id();
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let (cancel, cancelled) = tokio::sync::watch::channel(false);

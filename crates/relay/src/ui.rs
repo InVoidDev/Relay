@@ -60,7 +60,7 @@ const MENUS: &[(&str, &[Item])] = {
     &[
         ("File", &[
             Do(NewFile), Do(OpenFile), Do(AddFolder), Do(ConnectServer), Line,
-            Do(Save), Do(SaveAs), Do(SaveAll), Do(RevertFile), Do(LocalHistory), Line,
+            Do(Save), Do(SaveAs), Do(SaveAll), Do(RevertFile), Do(LocalHistory), Do(ToggleReadOnly), Line,
             Do(CloseTab), Do(ReopenTab), Line, Do(Quit),
         ]),
         ("Edit", &[
@@ -243,9 +243,9 @@ fn document(a: &mut App, ui: &mut Ui, tab: u64, id: u64, v: &mut editor::View, t
     let out = editor::show(ui, egui::Id::unique(("editor", tab)), &mut doc.d.buffer, v, &deco, &o);
     if let Some((i, p)) = out.hunk { a.hunk_popup = Some((id, i, p)); }
     let mut go = None;
-    out.response.context_menu(|ui| for c in [Cmd::Undo, Cmd::Redo, Cmd::SelectAll, Cmd::ToggleComment, Cmd::Build, Cmd::GitDiff, Cmd::LocalHistory, Cmd::RevealInSidebar] {
+    out.response.context_menu(|ui| for c in [Cmd::Undo, Cmd::Redo, Cmd::SelectAll, Cmd::ToggleComment, Cmd::Build, Cmd::GitDiff, Cmd::LocalHistory, Cmd::ToggleReadOnly, Cmd::RevealInSidebar] {
         let title = c.short();
-        if ui.add(Button::new(title).shortcut_text(a.keymap.label(c))).clicked() { go = Some(c); ui.close(); }
+        if ui.add_enabled(c != Cmd::ToggleReadOnly || crate::commands::possible(a, c), Button::new(title).shortcut_text(a.keymap.label(c))).clicked() { go = Some(c); ui.close(); }
     });
     if let Some(c) = go { a.deferred.push(c); }
     if focused_pane { hunk_popup(a, ui, id, t); }
@@ -466,6 +466,13 @@ fn status(a: &mut App, ui: &mut Ui, t: &Theme) {
             if n > 0 { s += &format!(" ({n} selected)"); }
             if ui.add(Button::new(text(s)).frame(false)).clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::GotoLine))); }
         }
+        if let Some(l) = a.doc().and_then(|d| d.d.location.as_ref()).filter(|l| a.read_only(l)) {
+            let server = a.server_read_only(l);
+            ui.add_space(8.0);
+            let b = ui.add_enabled(!server, Button::new(text("Read-Only".into()).color(t.modified)).frame(false));
+            let b = b.on_hover_text("Click to allow changes").on_disabled_hover_text("The whole server is read-only, see SSH Servers");
+            if b.clicked() { act.push(Box::new(|a| crate::commands::run(a, Cmd::ToggleReadOnly))); }
+        }
         if let Some((s, _)) = &a.status { ui.add_space(8.0); ui.label(text(s.clone())); }
         if a.build.as_ref().is_some_and(|b| b.running) { ui.label(text("Building…".into()).color(t.modified)); }
 
@@ -500,11 +507,12 @@ fn status(a: &mut App, ui: &mut Ui, t: &Theme) {
                     if ui.button(*e).clicked() { act.push(Box::new(move |a| reopen(a, id, e))); ui.close(); }
                 }));
                 ui.menu_button("Save with Encoding", |ui| egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| for e in relay_core::text::ENCODINGS {
-                    if ui.selectable_label(f.encoding == *e, *e).clicked() { act.push(Box::new(move |a| { if let Some(d) = a.docs.get_mut(&id) { d.d.format.encoding = e.to_string(); d.d.buffer.mark_unsaved(); } a.save(id) })); ui.close(); }
+                    if ui.selectable_label(f.encoding == *e, *e).clicked() { act.push(Box::new(move |a| { if a.deny_doc(id) { return; }
+                        if let Some(d) = a.docs.get_mut(&id) { d.d.format.encoding = e.to_string(); d.d.buffer.mark_unsaved(); } a.save(id) })); ui.close(); }
                 }));
             });
             let l = ui.add(flat(f.eol.label().into())).on_hover_text("Line endings; click to change");
-            if l.clicked() { act.push(Box::new(move |a| if let Some(d) = a.docs.get_mut(&id) { d.d.format.eol = d.d.format.eol.other(); d.d.buffer.mark_unsaved(); })); }
+            if l.clicked() { act.push(Box::new(move |a| if a.deny_doc(id) {} else if let Some(d) = a.docs.get_mut(&id) { d.d.format.eol = d.d.format.eol.other(); d.d.buffer.mark_unsaved(); })); }
         });
     });
     for f in act { f(a); }

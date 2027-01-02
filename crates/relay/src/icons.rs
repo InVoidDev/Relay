@@ -3,7 +3,7 @@
 use egui::{Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Icon { Server, Laptop, Sidebar, Terminal, ChevronRight, ChevronDown, ChevronUp, Close, Plus, Minus, Refresh, Width, Page, Eye, Dot, Lock, Folder }
+pub enum Icon { Server, Laptop, Sidebar, Terminal, ChevronRight, ChevronDown, ChevronUp, Close, Plus, Minus, Refresh, Width, Page, Eye, Dot, Lock, Unlock, Folder }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
     let s = r.width().min(r.height());
@@ -47,6 +47,7 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         }
         Icon::Dot => { p.circle_filled(c, 3.2 * u, color); }
         Icon::Lock => { boxed((4.0, 7.2), (12.0, 13.2), 1.0); boxed((5.8, 3.2), (10.2, 7.2), 2.0); }
+        Icon::Unlock => { boxed((4.0, 7.2), (12.0, 13.2), 1.0); line((5.8, 7.2), (5.8, 3.2)); line((5.8, 3.2), (10.2, 3.2)); line((10.2, 3.2), (10.2, 4.6)); }
         Icon::Folder => { boxed((2.0, 5.0), (14.0, 12.8), 1.0); line((2.4, 5.0), (3.4, 3.4)); line((3.4, 3.4), (6.6, 3.4)); line((6.6, 3.4), (7.8, 5.0)); }
     }
 }

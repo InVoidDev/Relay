@@ -13,6 +13,14 @@ pub struct Root {
     pub read_only: bool,
 }
 
+/// A file or folder that was made read-only, or writable within a read-only
+/// folder. It holds for everything inside that has no mark of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub at: Location,
+    pub read_only: bool,
+}
+
 /// A machine as a member of a workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
@@ -87,6 +95,8 @@ pub struct Workspace {
     pub id: String,
     pub name: String,
     pub members: Vec<Member>,
+    /// What is read-only besides whole folders of the workspace.
+    pub marks: Vec<Mark>,
     pub layout: Layout,
     /// Hosts that were connected when the workspace was last used.
     pub connected: BTreeSet<MachineId>,
@@ -94,7 +104,7 @@ pub struct Workspace {
 
 impl Default for Workspace {
     fn default() -> Self {
-        Self { id: crate::vault::new_id(), name: "Untitled".into(), members: vec![], layout: Layout::default(), connected: BTreeSet::new() }
+        Self { id: crate::vault::new_id(), name: "Untitled".into(), members: vec![], marks: vec![], layout: Layout::default(), connected: BTreeSet::new() }
     }
 }
 
@@ -120,10 +130,14 @@ impl Workspace {
             m.roots.retain(|r| r.path != l.path);
         }
         self.layout.expanded.retain(|e| !e.is_within(l));
+        // Another folder of the workspace may still show some of it.
+        let roots: Vec<Location> = self.roots().collect();
+        self.marks.retain(|m| !m.at.is_within(l) || roots.iter().any(|r| m.at.is_within(r)));
     }
     pub fn remove_machine(&mut self, m: &MachineId) {
         self.members.retain(|x| x.machine != *m);
         self.layout.expanded.retain(|e| e.machine != *m);
+        self.marks.retain(|k| k.at.machine != *m);
     }
     pub fn roots(&self) -> impl Iterator<Item = Location> + '_ {
         self.members.iter().flat_map(|m| m.roots.iter().map(|r| Location::new(m.machine.clone(), r.path.clone())))
@@ -132,9 +146,33 @@ impl Workspace {
     pub fn root_of(&self, l: &Location) -> Option<Location> {
         self.roots().filter(|r| l.is_within(r)).max_by_key(|r| r.path.len())
     }
+    /// All marks, those of whole folders of the workspace included.
+    fn all_marks(&self) -> impl Iterator<Item = (Location, bool)> + '_ {
+        let roots = self.members.iter().flat_map(|m| m.roots.iter().filter(|r| r.read_only).map(|r| (Location::new(m.machine.clone(), r.path.clone()), true)));
+        roots.chain(self.marks.iter().map(|m| (m.at.clone(), m.read_only)))
+    }
+    /// The nearest mark decides.
     pub fn is_read_only(&self, l: &Location) -> bool {
-        self.members.iter().filter(|m| m.machine == l.machine).flat_map(|m| &m.roots)
-            .any(|r| r.read_only && crate::path::is_within(&l.path, &r.path))
+        self.all_marks().filter(|m| l.is_within(&m.0)).max_by_key(|m| m.0.path.len()).is_some_and(|m| m.1)
+    }
+    /// Something in this folder that is marked read-only by itself.
+    pub fn read_only_inside(&self, l: &Location) -> Option<Location> {
+        self.all_marks().find(|m| m.1 && m.0 != *l && m.0.is_within(l)).map(|m| m.0)
+    }
+    /// A folder made read-only is so with everything in it. Made writable, it
+    /// leaves alone what is marked by itself.
+    pub fn set_read_only(&mut self, l: &Location, on: bool) {
+        self.marks.retain(|m| m.at != *l && !(on && !m.read_only && m.at.is_within(l)));
+        let root = |w: &mut Self, on: bool| w.members.iter_mut().filter(|m| m.machine == l.machine).flat_map(|m| &mut m.roots).filter(|r| r.path == l.path).map(|r| r.read_only = on).count() > 0;
+        root(self, false);
+        // Only what differs from its surroundings needs a mark.
+        if self.is_read_only(l) != on && !(on && root(self, true)) { self.marks.push(Mark { at: l.clone(), read_only: on }); }
+    }
+    /// Takes back every mark in a folder, and its own.
+    pub fn allow_all(&mut self, l: &Location) {
+        self.marks.retain(|m| !m.at.is_within(l));
+        for m in self.members.iter_mut().filter(|m| m.machine == l.machine) { for r in m.roots.iter_mut().filter(|r| crate::path::is_within(&r.path, &l.path)) { r.read_only = false; } }
+        self.set_read_only(l, false);
     }
 }
 
@@ -193,6 +231,41 @@ mod tests {
         assert!(w.is_read_only(&f));
         assert!(!w.is_read_only(&Location::local("/srv/app/x")));
         assert_eq!(s.list(), [(w.id.clone(), "Hybrid".into())]);
+    }
+
+    #[test]
+    fn anything_can_be_read_only() {
+        let mut w = Workspace::default();
+        let at = |p: &str| Location::local(p);
+        w.add_root(&at("/p"));
+        // A file, and nothing beside it.
+        w.set_read_only(&at("/p/src/a.c"), true);
+        assert_eq!(["/p", "/p/src", "/p/src/a.c", "/p/src/a.cc"].map(|p| w.is_read_only(&at(p))), [false, false, true, false]);
+        assert!(!w.is_read_only(&Location::new(MachineId("dev".into()), "/p/src/a.c")));
+        assert_eq!((w.read_only_inside(&at("/p/src")), w.read_only_inside(&at("/p/src/a.c")), w.read_only_inside(&at("/p/lib"))), (Some(at("/p/src/a.c")), None, None));
+        // An exception in a read-only folder, until that is marked anew.
+        w.set_read_only(&at("/p"), true);
+        assert!(w.members[0].roots[0].read_only);
+        w.set_read_only(&at("/p/src"), false);
+        assert_eq!(["/p", "/p/x", "/p/src", "/p/src/b.c", "/p/src/a.c"].map(|p| w.is_read_only(&at(p))), [true, true, false, false, true]);
+        let back: Workspace = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(back, w);
+        w.set_read_only(&at("/p"), true);
+        assert!(w.is_read_only(&at("/p/src/b.c")));
+        // What was marked by itself stays so when its folder is writable again.
+        w.set_read_only(&at("/p"), false);
+        assert_eq!(["/p", "/p/src/b.c", "/p/src/a.c"].map(|p| w.is_read_only(&at(p))), [false, false, true]);
+        w.allow_all(&at("/p"));
+        assert!(!w.is_read_only(&at("/p/src/a.c")) && w.marks.is_empty());
+        // No marks without need, and none of folders that were taken out.
+        w.set_read_only(&at("/p/src"), false);
+        assert!(w.marks.is_empty());
+        w.set_read_only(&at("/p/src"), true);
+        w.add_root(&at("/p/src"));
+        w.remove_root(&at("/p"));
+        assert!(w.is_read_only(&at("/p/src/b.c")));
+        w.remove_root(&at("/p/src"));
+        assert!(w.marks.is_empty());
     }
 
     #[test]

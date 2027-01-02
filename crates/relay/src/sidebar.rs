@@ -193,7 +193,8 @@ impl App {
             ws.layout.expanded = std::mem::take(&mut ws.layout.expanded).into_iter().map(|e| if e.is_within(from) { there(&e) } else { e }).collect();
             tree.dirs = std::mem::take(&mut tree.dirs).into_iter().map(|(l, d)| (if l.is_within(from) { there(&l) } else { l }, d)).collect();
             // A folder of the workspace may be inside of the moved one.
-            if from.machine != to.machine { continue; }
+            if from.machine != to.machine { ws.marks.retain(|m| !m.at.is_within(from)); continue; }
+            for m in ws.marks.iter_mut().filter(|m| m.at.is_within(from)) { m.at = there(&m.at); }
             for r in ws.members.iter_mut().filter(|m| m.machine == from.machine).flat_map(|m| &mut m.roots) {
                 let l = Location::new(from.machine.clone(), r.path.clone());
                 if l.is_within(from) { r.path = there(&l).path; }
@@ -205,12 +206,15 @@ impl App {
     /// Whether this file is on its way to another place.
     pub fn is_moving(&self, l: &Location) -> bool { self.transfers.iter().any(|t| t.moving.iter().any(|m| l.is_within(m))) }
 
+    /// Whether something must stay where it is, for itself or for what is in it.
+    fn fixed(&self, l: &Location) -> bool { self.read_only(l) || self.ws.read_only_inside(l).is_some() }
+
     /// Files were dropped on a folder: within a machine they move; between
     /// machines the user decides.
     fn drop_files(&mut self, items: Vec<Location>, dir: Location) {
         if self.deny_read_only(&dir) { return; }
         if items.iter().all(|l| l.machine == dir.machine) { return self.transfer(items, dir, true); }
-        let fixed = items.iter().any(|l| self.read_only(l));
+        let fixed = items.iter().any(|l| self.fixed(l));
         let mut text = names(&items);
         text.push_str(&format!("\n\n→ {}", self.describe(&dir)));
         if fixed { text.push_str("\n\nThe original is read-only and can only be copied."); }
@@ -230,7 +234,7 @@ impl App {
         if items.is_empty() || self.deny_read_only(&dir) { return; }
         for l in &items {
             if dir.is_within(l) { return self.error(format!("“{}” cannot be put into itself", l.name())); }
-            if remove && self.deny_read_only(l) { return; }
+            if remove && self.deny_whole(l) { return; }
             if self.is_moving(l) { return self.error(format!("“{}” is already being moved", l.name())); }
         }
         if remove && let Some(d) = self.docs.values().find(|d| d.d.saving && d.d.location.as_ref().is_some_and(|x| items.iter().any(|l| x.is_within(l)))) {
@@ -320,8 +324,8 @@ impl App {
             });
         });
     }
-    fn rename(&mut self, l: Location) {
-        if self.deny_read_only(&l) { return; }
+    pub fn rename(&mut self, l: Location) {
+        if self.deny_whole(&l) { return; }
         let old = l.name().to_owned();
         self.input("Rename", "New name", &old.clone(), move |a, name| {
             if name == old { return; }
@@ -335,9 +339,9 @@ impl App {
             });
         });
     }
-    fn delete(&mut self, items: Vec<Location>) {
+    pub fn delete(&mut self, items: Vec<Location>) {
         let items = topmost(items);
-        for l in &items { if self.deny_read_only(l) { return; } }
+        for l in &items { if self.deny_whole(l) { return; } }
         let Some(first) = items.first() else { return };
         let is_dir = |l: &Location| l.parent().and_then(|p| match self.tree.dirs.get(&p) { Some(Ok(e)) => e.iter().find(|e| e.name == l.name()).map(|e| e.kind == Kind::Dir), _ => None }).unwrap_or(true);
         let (title, what, which) = if items.len() == 1 {
@@ -353,6 +357,7 @@ impl App {
                 Err(e) => a.error(format!("Could not delete {}: {e}", l.name())),
                 // Tabs go with their files, unless they hold unsaved work.
                 Ok(()) => {
+                    for w in a.all_ws_mut() { w.marks.retain(|m| !m.at.is_within(&l)); }
                     let gone = |t: &crate::app::Tab| t.viewer().is_some_and(|v| v.location.is_within(&l)) || t.doc().and_then(|d| a.docs.get(&d)).is_some_and(|d| !d.d.dirty() && !d.d.saving && d.d.location.as_ref().is_some_and(|x| x.is_within(&l)));
                     let tabs: Vec<u64> = a.all_tabs().filter(|t| gone(t)).map(|t| t.id).collect();
                     for t in tabs { a.drop_tab(t); }
@@ -544,7 +549,9 @@ fn draw(a: &mut App, ui: &mut Ui, t: &Theme, r: Rect, i: usize, rows: &[Row], ac
             let color = git.map_or(if *root { t.text } else { t.text.gamma_multiply(0.92) }, |s| status_color(t, s));
             let g = p.text(egui::pos2(x + 11.0, c), Align2::LEFT_CENTER, name, font, color);
             if *symlink { p.text(egui::pos2(g.max.x + 5.0, c), Align2::LEFT_CENTER, "↗", FontId::proportional(10.0), t.faint); }
-            if *root && a.ws.is_read_only(at) { icons::paint(&p, Rect::from_center_size(egui::pos2(g.max.x + 11.0, c), vec2(10.0, 10.0)), Icon::Lock, t.muted); }
+            // Where it begins, and what is excepted from it.
+            let (ro, around) = (a.ws.is_read_only(at), !*root && at.parent().is_some_and(|p| a.ws.is_read_only(&p)));
+            if ro != around || (ro && *root) { icons::paint(&p, Rect::from_center_size(egui::pos2(g.max.x + if *symlink { 21.0 } else { 11.0 }, c), vec2(10.0, 10.0)), if ro { Icon::Lock } else { Icon::Unlock }, t.muted); }
             if open.is_some_and(|d| d.dirty()) { p.circle_filled(egui::pos2(r.max.x - 11.0, c), 3.0, t.accent); }
             if *root { resp.clone().on_hover_text(a.describe(at)); }
 
@@ -657,13 +664,13 @@ fn item_menu(a: &App, ui: &mut Ui, at: &Location, dir: bool, root: bool, todo: &
     // The menu of one of several selected files is about all of them.
     let all = if a.tree.selected.len() > 1 && a.tree.selected.contains(at) { topmost(a.tree.selected.clone()) } else { vec![at.clone()] };
     let one = all.len() == 1;
-    let free = |a: &App| all.iter().all(|l| a.engine.state(&l.machine).online() && !a.read_only(l) && a.ws.roots().all(|r| r != *l));
+    let free = |a: &App| all.iter().all(|l| a.engine.state(&l.machine).online() && !a.fixed(l) && a.ws.roots().all(|r| r != *l));
     if !dir && one { let l = k(); item(ui, "Open", true, todo, move |a| a.open(l)); let l = k(); item(ui, "Open to the Side", true, todo, move |a| { a.go_to_side(); a.open_here(vec![l]) }); ui.separator(); }
     let f = folder.clone(); item(ui, "New File…", rw, todo, move |a| a.create(f, false));
     let f = folder.clone(); item(ui, "New Folder…", rw, todo, move |a| a.create(f, true));
     ui.separator();
     if !root {
-        if one { let l = k(); item(ui, "Rename…", rw, todo, move |a| a.rename(l)); }
+        if one { let l = k(); item(ui, "Rename…", rw && !a.fixed(at), todo, move |a| a.rename(l)); }
         let v = all.clone(); item(ui, "Cut", free(a), todo, move |a| a.tree.clip = Some((v, true)));
     }
     let v = all.clone(); item(ui, "Copy", on, todo, move |a| a.tree.clip = Some((v, false)));
@@ -689,9 +696,11 @@ fn item_menu(a: &App, ui: &mut Ui, at: &Location, dir: bool, root: bool, todo: &
     });
     if dir { let l = k(); item(ui, "Refresh", on, todo, move |a| { a.refresh_dir(l.clone()); a.refresh_repo(l) }); }
     ui.separator();
+    let ro = a.read_only(at);
+    let v = all.clone(); item(ui, if ro { "Allow Changes" } else { "Mark Read-Only" }, !a.server_read_only(at), todo, move |a| a.set_read_only(&v, !ro));
+    // Also for marks of files that are not there any more.
+    if dir && !ro && a.ws.read_only_inside(at).is_some() { let l = k(); item(ui, "Allow Changes to Everything Inside", true, todo, move |a| { a.ws.allow_all(&l); a.save_session(); }); }
     if root {
-        let ro = a.ws.is_read_only(at);
-        let l = k(); item(ui, if ro { "Allow Changes" } else { "Mark Read-Only" }, true, todo, move |a| for r in a.ws.member_mut(&l.machine).roots.iter_mut().filter(|r| r.path == l.path) { r.read_only = !ro; });
         if let Some(p) = at.parent() { item(ui, "Show Parent Folder", on, todo, move |a| a.add_root(p)); }
         let l = k(); item(ui, "Remove Folder from Workspace", true, todo, move |a| a.ws.remove_root(&l));
     } else { let ok = free(a); item(ui, "Delete…", ok, todo, move |a| a.delete(all)); }

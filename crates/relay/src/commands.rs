@@ -53,7 +53,9 @@ pub fn run(a: &mut App, c: Cmd) {
             let range = b.line_start(r.start)..b.line_end(r.end.max(1) - 1);
             b.edit_keeping_sels(vec![relay_core::buffer::Edit { range, text: v.join("\n") }]);
         }),
+        ToggleReadOnly => if let Some(l) = a.location().cloned() { let on = !a.read_only(&l); a.set_read_only(&[l], on); },
         Autocomplete => {
+            if a.location().is_some_and(|l| a.read_only(l)) { return; }
             let (theme, settings) = (a.theme.clone(), a.settings.clone());
             if let Some((d, v)) = a.both() {
                 let o = editor::Options { snippets: &settings.snippets, syntax: &d.d.syntax, ..plain_options(&theme, &settings) };
@@ -146,6 +148,7 @@ pub fn run(a: &mut App, c: Cmd) {
         GitDiff => git_diff(a),
         GitRevertFile => {
             let Some((t, base)) = a.doc().and_then(|d| Some((d.d.title.clone(), d.git_base.clone()?))) else { return a.note("This file is not tracked by Git") };
+            if a.doc_id().is_some_and(|d| a.deny_doc(d)) { return; }
             a.confirm("Revert file?", format!("Replace the text of {t} with the last committed version? You can undo this before saving."), "Revert", move |a| a.edit(|b| b.set_text(&base)));
         }
         GitStage => git_file(a, &["add", "--"]),
@@ -218,6 +221,7 @@ pub fn possible(a: &App, c: Cmd) -> bool {
     match c {
         Find | FindNext | FindPrev | GotoLine if pdf => true,
         RevealInSidebar => a.location().is_some(),
+        ToggleReadOnly => a.location().is_some_and(|l| !a.server_read_only(l)),
         Save | SaveAs | Undo | Redo | Indent | Unindent | ToggleComment | DuplicateLine | DeleteLine | JoinLines | MoveLineUp | MoveLineDown | UpperCase | LowerCase
         | SortLines | Autocomplete | FoldToggle | FoldAll | UnfoldAll | SelectAll | SelectWord | SelectAllOccurrences | SelectLine | SelectBrackets | SplitLines
         | AddCaretUp | AddCaretDown | Find | Replace | FindNext | FindPrev | GotoSymbol | GotoLine | MatchBracket | SetSyntax => doc.is_some(),

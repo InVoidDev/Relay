@@ -570,7 +570,7 @@ fn keyboard(ui: &Ui, b: &mut Buffer, v: &mut View, o: &Options, now: f64) {
             Event::Ime(ImeEvent::Preedit { text, .. }) => v.preedit = text,
             Event::Ime(ImeEvent::Commit(s)) if !o.read_only => { v.preedit.clear(); b.insert(&s, Group::Typing); }
             Event::Key { key, pressed: true, modifiers: m, .. } => {
-                if v.complete.is_some() && popup_key(b, v, o, key, m) { v.last_input = now; continue; }
+                if v.complete.is_some() && !o.read_only && popup_key(b, v, o, key, m) { v.last_input = now; continue; }
                 key_press(b, v, o, key, m);
                 typed = key == Key::Backspace && v.complete.is_some();
             }

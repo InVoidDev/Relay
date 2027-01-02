@@ -29,6 +29,7 @@ commands! {
     ReopenTab "Mod+Shift+T" "File: Reopen Closed Tab",
     RevertFile "" "File: Revert to Saved",
     LocalHistory "" "File: Local History…",
+    ToggleReadOnly "" "File: Toggle Read-Only",
     Quit "Mod+Q" "File: Quit",
     Undo "Mod+Z" "Edit: Undo",
     Redo "Mod+Shift+Z Mod+Y" "Edit: Redo",

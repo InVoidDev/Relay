@@ -76,7 +76,7 @@ pub enum FsError {
     Exists,
     #[error("not connected")]
     Disconnected,
-    #[error("this machine or folder is marked read-only in Relay")]
+    #[error("marked read-only in Relay")]
     ReadOnly,
     #[error("file is too large ({} MB). The limit can be changed under Settings, Files", .0 >> 20)]
     TooLarge(u64),
