@@ -169,7 +169,7 @@ fn start(a: &mut App, l: Location, p: Plan) {
                 ProcEvent::Exit(c) => post(Box::new(move |a| {
                     let ended = a.all_builds_mut().find(|b| b.run == run).map(|b| {
                         let how = if *b.cancel.borrow() { "cancelled".into() } else { match c { Some(0) => "finished".into(), Some(c) => format!("failed with exit code {c}"), None => "terminated".into() } };
-                        b.output.push_str(&format!("\n[{how} in {:.1} s]\n", b.started.elapsed().as_secs_f32()));
+                        b.output.push_str(&format!("\n[{how} in {}]\n", relay_core::build::duration(b.started.elapsed())));
                         (b.code, b.running) = (c, false);
                         b.location.clone()
                     });

@@ -2116,3 +2116,26 @@ fn any_file_can_be_read_only() {
     let w = relay_core::workspace::Store::new(&a.engine.dirs.config).unwrap().load(&home).unwrap();
     assert!(w.is_read_only(&at("src/a.txt")));
 }
+
+#[cfg(unix)]
+#[test]
+fn short_builds_tell_milliseconds() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = start(d.path());
+    let f = d.path().join("run.sh");
+    std::fs::write(&f, "echo hello\n").unwrap();
+    a.settings.build_systems = vec![relay_core::build::BuildSystem { name: "sh".into(), cmd: "sh $file".into(), extensions: vec!["sh".into()], ..Default::default() }];
+    a.open(local(&f));
+    until(&mut a, "the file", |a| a.doc().is_some_and(|d| d.d.title == "run.sh"));
+    // A read-only file can be run, unlike one in a read-only folder.
+    commands::run(&mut a, Cmd::ToggleReadOnly);
+    commands::run(&mut a, Cmd::Build);
+    until(&mut a, "the end", |a| a.build.as_ref().is_some_and(|b| !b.running && b.output.trim_end().ends_with(']')));
+    let out = a.build.as_ref().unwrap().output.clone();
+    assert!(out.contains("hello") && (out.trim_end().ends_with(" ms]") || out.trim_end().ends_with(" s]")), "{out}");
+    a.build = None;
+    a.set_read_only(&[local(d.path())], true);
+    commands::run(&mut a, Cmd::Build);
+    for _ in 0..20 { frame(&mut a); }
+    assert!(a.build.is_none());
+}

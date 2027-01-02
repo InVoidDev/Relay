@@ -57,6 +57,11 @@ pub fn builtin() -> Vec<BuildSystem> {
         .collect()
 }
 
+/// How long something took, exact enough for what is over at once.
+pub fn duration(d: std::time::Duration) -> String {
+    match d.as_millis() { 0 => "less than 1 ms".into(), n @ 1..1000 => format!("{n} ms"), _ => format!("{:.1} s", d.as_secs_f32()) }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub name: String,
@@ -226,6 +231,12 @@ mod tests {
                 assert!(!dir.join("ran").exists(), "{cmd} with {e:?}");
             }
         }
+    }
+
+    #[test]
+    fn short_runs_are_told_in_milliseconds() {
+        let f = |us| duration(std::time::Duration::from_micros(us));
+        assert_eq!([f(300), f(1_000), f(42_900), f(999_999), f(1_000_000), f(61_250_000)], ["less than 1 ms", "1 ms", "42 ms", "999 ms", "1.0 s", "61.2 s"]);
     }
 
     #[test]
